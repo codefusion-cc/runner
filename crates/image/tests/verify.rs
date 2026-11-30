@@ -813,6 +813,82 @@ fn a_folder_gives_only_its_own_plain_files() {
     }
 }
 
+/// The signed files of the published release `image-2026.11.30-183`, and the release key that signed them (the key
+/// in `trusted-key.txt` when it was published). A machine must keep accepting what is already out there, whatever
+/// the Ed25519 library underneath.
+const PUBLISHED_VERSION: &str = "image-2026.11.30-183";
+const PUBLISHED_KEY: &str = "cS6ZMhItowz3Hund61ewWf06-YirWquU2M6DZTv8awI";
+
+fn published() -> MemFiles {
+    let mut files = MemFiles::new();
+    for (name, bytes) in [
+        (
+            MANIFEST_NAME,
+            &include_bytes!("fixtures/image-2026.11.30-183/image.json")[..],
+        ),
+        (
+            SUMS_NAME,
+            include_bytes!("fixtures/image-2026.11.30-183/SHA256SUMS"),
+        ),
+        (
+            SIGNATURE_NAME,
+            include_bytes!("fixtures/image-2026.11.30-183/SHA256SUMS.sig"),
+        ),
+    ] {
+        files.insert(name, bytes);
+    }
+    files
+}
+
+fn check_published(files: &MemFiles, key: &str) -> Result<(), ImageError> {
+    verify(
+        files,
+        &cf_image::parse_public_key(key).unwrap(),
+        PUBLISHED_VERSION,
+        0,
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn a_published_release_signature_still_verifies_and_its_changes_do_not() {
+    // The signature, the list and the manifest hold; the first thing missing is the kernel this test leaves out.
+    assert_eq!(
+        check_published(&published(), PUBLISHED_KEY),
+        Err(ImageError::Missing("Image".into()))
+    );
+    assert_eq!(
+        check_published(&published(), &public_key_text(&key(7))),
+        Err(ImageError::BadSignature)
+    );
+    for name in [SUMS_NAME, SIGNATURE_NAME] {
+        for at in [0, 40, 85] {
+            let mut files = published();
+            files.get_mut(name).unwrap()[at] ^= 1;
+            let error = check_published(&files, PUBLISHED_KEY).unwrap_err();
+            assert!(
+                matches!(error, ImageError::BadSignature | ImageError::SignatureMalformed),
+                "{name} byte {at}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keys_and_signatures_are_written_as_before() {
+    // Ed25519 signs deterministically, so a fixed key and release give fixed bytes. These were made before the move
+    // to ed25519-dalek 3; a release key or signature written in another form would no longer match.
+    let release = good();
+    assert_eq!(
+        public_key_text(&release.key),
+        "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+    );
+    assert_eq!(
+        text_of(&release, SIGNATURE_NAME),
+        "Z-lZvTBIjxAK2-9vTqI-0AimI2dqGaIAFy7w7ACvhN6_-oJW2zLR_GpAeBu2yUzc_d_ZT1cq1kLcosGJtn4aDQ"
+    );
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
