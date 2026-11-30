@@ -194,6 +194,20 @@ pub trait Hosts: Send + Sync {
     fn lost_with_job(&self, _repo: &str, _scale_set_id: i64) -> usize {
         0
     }
+
+    /// Where the answers [`Hosts::ended_unheard`] counts stand now: counts GitHub gives from now on are newer than
+    /// each of them.
+    fn unheard_mark(&self) -> u64 {
+        0
+    }
+
+    /// How many jobs of this repository's scale set ended without a word of GitHub's messages, by answers newer than
+    /// `after` (a [`Hosts::unheard_mark`]): the sweep found the registration gone under a machine that came up, so the
+    /// one job was over. Counts GitHub gave at `after` may still name them, and no machine is started in their place
+    /// until newer counts come. The older ones are forgotten.
+    fn ended_unheard(&self, _repo: &str, _scale_set_id: i64, _after: u64) -> usize {
+        0
+    }
 }
 
 impl<T: Hosts> Hosts for std::sync::Arc<T> {
@@ -215,6 +229,14 @@ impl<T: Hosts> Hosts for std::sync::Arc<T> {
 
     fn lost_with_job(&self, repo: &str, scale_set_id: i64) -> usize {
         (**self).lost_with_job(repo, scale_set_id)
+    }
+
+    fn unheard_mark(&self) -> u64 {
+        (**self).unheard_mark()
+    }
+
+    fn ended_unheard(&self, repo: &str, scale_set_id: i64, after: u64) -> usize {
+        (**self).ended_unheard(repo, scale_set_id, after)
     }
 
     fn start(&self, spec: RunnerSpec) -> impl Future<Output = Result<String, HostError>> + Send {

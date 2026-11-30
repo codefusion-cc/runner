@@ -1267,6 +1267,79 @@ async fn a_machine_lost_under_its_job_is_counted_until_github_lets_the_job_go() 
     w.assert_nothing_left();
 }
 
+/// A job whose end only GitHub's answer about the registration told (its messages went with a session) is over, and
+/// the scaler's counts from before that answer still name it: it counts against those, and not against counts that
+/// came after. A job whose end GitHub's messages told, and a removal with no job, count against none.
+#[tokio::test]
+async fn a_job_over_by_githubs_answer_alone_counts_against_counts_from_before_the_answer_only() {
+    let mut w = World::new(4);
+    // One came up, ran a job nobody heard of, and went.
+    let unheard = w.start().await;
+    w.parts.vms.ready(job_name(&unheard));
+    pass(&w.m, 1);
+    w.parts.vms.end(job_name(&unheard), End::Ok);
+    // One ran a job GitHub told of, start and end.
+    let told = w.start().await;
+    w.github(EventKind::Started, &told, "");
+    w.github(EventKind::Completed, &told, "succeeded");
+    w.parts.vms.end(job_name(&told), End::Ok);
+    // One came up and took no job, and one holds a job nobody heard of yet.
+    let idle = w.start().await;
+    w.parts.vms.ready(job_name(&idle));
+    let busy = w.start().await;
+    w.parts.vms.ready(job_name(&busy));
+    pass(&w.m, 2);
+    let before = w.m.unheard_mark();
+    assert_eq!(
+        w.m.ended_unheard(REPO, SET, before),
+        0,
+        "nothing is over by an answer yet"
+    );
+    // GitHub removed the registrations of the first two with their jobs, removes the idle one at the Runner's request,
+    // and keeps the busy one's.
+    for (runner, answer) in [
+        (&unheard, Answer::Gone),
+        (&told, Answer::Gone),
+        (&idle, Answer::Removed),
+        (&busy, Answer::Busy),
+    ] {
+        if !matches!(answer, Answer::Busy) {
+            w.registered.remove(runner);
+        }
+        w.m.answered(runner, answer);
+    }
+    assert_eq!(w.m.ended_unheard(REPO, SET, before), 1);
+    assert_eq!(
+        w.m.ended_unheard(REPO, SET, before),
+        1,
+        "asking forgets nothing counts still name"
+    );
+    assert_eq!(
+        w.m.ended_unheard(REPO, SET + 1, before),
+        0,
+        "for this scale set only"
+    );
+    assert_eq!(
+        w.m.ended_unheard("org/other", SET, before),
+        0,
+        "not for another repository's scale set that has the same number"
+    );
+    let after = w.m.unheard_mark();
+    assert_eq!(w.m.ended_unheard(REPO, SET + 1, after), 0);
+    assert_eq!(
+        w.m.ended_unheard(REPO, SET, before),
+        1,
+        "another scale set's newer counts forget nothing of this one's"
+    );
+    // The same answer again is no second job.
+    w.m.answered(&unheard, Answer::Gone);
+    assert_eq!(w.m.unheard_mark(), after, "no newer answer");
+    assert_eq!(w.m.ended_unheard(REPO, SET, before), 1);
+    // Counts that came after the answer no longer name the job, and it is forgotten.
+    assert_eq!(w.m.ended_unheard(REPO, SET, after), 0);
+    assert_eq!(w.m.ended_unheard(REPO, SET, before), 0);
+}
+
 #[tokio::test]
 async fn a_machine_that_dies_before_it_was_seen_up_but_took_a_job_is_lost_and_not_a_failed_start() {
     let mut w = World::new(2);
