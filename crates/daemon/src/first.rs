@@ -9,7 +9,8 @@
 //! itself, its health and every hold still count, and nothing that runs is stopped for it. A host whose settings name
 //! no such label sees no change.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use cf_budget::{Host, Size, Turn};
 
@@ -29,74 +30,115 @@ pub fn goes_first(first_labels: &[String], labels: &[String]) -> bool {
 /// has ([`Machines::first_offer`]). Which job is put first is the job's own labels' word ([`Turn::first`], set by the
 /// scaler): GitHub may hand this scale set a job that asks for only some of its labels, and that one takes its turn
 /// as any other.
-pub struct First<H, V>(pub Arc<Machines<H, V>>);
+pub struct First<H, V> {
+    machines: Arc<Machines<H, V>>,
+    /// The places in line of jobs not put first that GitHub handed this scale set. While one waits, its polls offer
+    /// what any scale set's do: the room beyond the counts would draw more of them to a full host, each to wait here
+    /// while another host could run it.
+    plain: Mutex<BTreeSet<Ticket>>,
+}
+
+impl<H: Host + Send + 'static, V: Vms + 'static> First<H, V> {
+    /// The slots of `machines` for one scale set whose jobs go first.
+    pub fn new(machines: Arc<Machines<H, V>>) -> Self {
+        Self {
+            machines,
+            plain: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn plain(&self) -> std::sync::MutexGuard<'_, BTreeSet<Ticket>> {
+        self.plain.lock().expect("plain")
+    }
+}
 
 impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
     fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.0.reserve_with(size, false, true)
+        self.machines.reserve_with(size, false, true)
     }
 
     fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.0.reserve_with(size, true, true)
+        self.machines.reserve_with(size, true, true)
     }
 
     fn release(&self, ticket: Ticket) {
-        self.0.release(ticket);
+        self.machines.release(ticket);
     }
 
     fn claim_in_turn(&self, size: Size, promised: Option<Ticket>, turn: Turn) -> Claim {
         if turn.first {
-            return self.0.claim_in_turn(size, promised, turn);
+            return self.machines.claim_turn(size, promised, turn);
         }
         // The promise may be room beyond the counts, which only a job put first takes: this one asks as any job.
         if let Some(ticket) = promised {
-            self.0.release(ticket);
+            self.machines.release(ticket);
         }
-        self.0.claim_in_turn(size, None, turn)
+        let claim = self.machines.claim_in_turn(size, None, turn);
+        if let Claim::Waits { ticket, .. } = &claim {
+            self.plain().insert(*ticket);
+        }
+        claim
     }
 
     fn set_turn(&self, ticket: Ticket, turn: Turn) {
-        self.0.set_turn(ticket, turn);
+        let mut plain = self.plain();
+        if turn.first {
+            plain.remove(&ticket);
+        } else if self.machines.waits(ticket) {
+            plain.insert(ticket);
+        }
+        drop(plain);
+        self.machines.place_turn(ticket, turn);
     }
 
     fn ready(&self, ticket: Ticket) -> bool {
-        self.0.ready(ticket)
+        self.machines.ready(ticket)
     }
 
     fn withdraw(&self, ticket: Ticket) {
-        self.0.withdraw(ticket);
+        self.plain().remove(&ticket);
+        self.machines.withdraw(ticket);
     }
 
     fn open_slots(&self, size: Size) -> usize {
-        self.0.open_slots(size)
+        self.machines.open_slots(size)
     }
 
     fn offer_room(&self, set: &SetKey, size: Size) -> usize {
-        self.0.first_offer(set, size)
+        let plain_waits = {
+            let mut plain = self.plain();
+            plain.retain(|&ticket| self.machines.waits(ticket));
+            !plain.is_empty()
+        };
+        if plain_waits {
+            self.machines.offer_room(set, size)
+        } else {
+            self.machines.first_offer(set, size)
+        }
     }
 
     fn withdraw_offer(&self, set: &SetKey) {
-        self.0.withdraw_offer(set);
+        self.machines.withdraw_offer(set);
     }
 
     fn offer_not_sent(&self, set: &SetKey) {
-        self.0.offer_not_sent(set);
+        self.machines.offer_not_sent(set);
     }
 
     fn state(&self) -> (bool, String) {
-        self.0.state()
+        self.machines.state()
     }
 
     fn held(&self) -> bool {
-        self.0.held()
+        self.machines.held()
     }
 
     fn mark_docker(&self, ticket: Ticket) {
-        self.0.mark_docker(ticket);
+        self.machines.mark_docker(ticket);
     }
 
     fn docker_room(&self) -> usize {
-        self.0.docker_room()
+        self.machines.docker_room()
     }
 }
 

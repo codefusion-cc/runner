@@ -53,7 +53,7 @@ fn ended(w: &World, runner: &str) {
 #[tokio::test]
 async fn both_slots_full_with_a_line_a_job_put_first_is_offered_room_and_gets_a_machine_and_nothing_stops() {
     let (mut w, running, line) = full_with_a_line().await;
-    let ops = First(w.m.clone());
+    let ops = First::new(w.m.clone());
     let set = (REPO.to_string(), SET);
     assert_eq!(
         w.m.offer_room(&set, Size::G2),
@@ -86,7 +86,7 @@ async fn both_slots_full_with_a_line_a_job_put_first_is_offered_room_and_gets_a_
 #[tokio::test]
 async fn a_job_put_first_that_was_promised_room_gets_it_while_the_line_waits() {
     let (w, _, _) = full_with_a_line().await;
-    let ops = First(w.m.clone());
+    let ops = First::new(w.m.clone());
     assert_eq!(
         w.m.reserve(Size::G2).map_err(|e| e.0),
         Err("assigned-first".into())
@@ -101,7 +101,7 @@ async fn a_job_put_first_that_was_promised_room_gets_it_while_the_line_waits() {
 #[tokio::test]
 async fn two_jobs_put_first_at_once_the_second_takes_the_next_slot_before_the_line() {
     let (mut w, running, line) = full_with_a_line().await;
-    let ops = First(w.m.clone());
+    let ops = First::new(w.m.clone());
     let Claim::Start(first) = ops.claim_in_turn(Size::G2, None, put_first()) else {
         panic!("the first starts at once");
     };
@@ -148,7 +148,7 @@ async fn without_a_job_put_first_the_line_takes_every_slot_that_frees_and_no_thi
 #[tokio::test]
 async fn a_paused_host_offers_a_scale_set_whose_jobs_go_first_nothing() {
     let (w, _, _) = full_with_a_line().await;
-    let ops = First(Arc::clone(&w.m));
+    let ops = First::new(Arc::clone(&w.m));
     w.m.pause(true);
     pass(&w.m, 1);
     assert!(ops.held());
@@ -159,7 +159,7 @@ async fn a_paused_host_offers_a_scale_set_whose_jobs_go_first_nothing() {
 #[tokio::test]
 async fn a_job_that_asks_for_only_some_of_the_labels_takes_no_room_beyond_the_counts() {
     let (w, _, line) = full_with_a_line().await;
-    let ops = First(w.m.clone());
+    let ops = First::new(w.m.clone());
     // GitHub hands the scale set's offer to a job of its repository that asks for `[cf-2g]` alone.
     let promised = ops.reserve(Size::G2).expect("the offer's promise");
     let plain = Turn {
@@ -180,7 +180,7 @@ async fn a_job_that_asks_for_only_some_of_the_labels_takes_no_room_beyond_the_co
 #[tokio::test]
 async fn with_nothing_of_its_own_queued_it_offers_what_any_scale_set_does_and_asks_again_when_a_job_comes() {
     let (w, _, _) = full_with_a_line().await;
-    let ops = First(w.m.clone());
+    let ops = First::new(w.m.clone());
     assert_eq!(
         ops.offer_room(&ops_set(), Size::G2),
         1,
@@ -197,4 +197,88 @@ async fn with_nothing_of_its_own_queued_it_offers_what_any_scale_set_does_and_as
     w.m.set_demand([(ops_set(), true)].into());
     assert!(w.nudges() > nudges, "its poll asks again at once");
     assert_eq!(ops.offer_room(&ops_set(), Size::G2), 1);
+}
+
+#[tokio::test]
+async fn a_job_without_the_label_put_first_that_waits_draws_no_more_jobs_to_a_full_host() {
+    let (w, _, _) = full_with_a_line().await;
+    let ops = First::new(w.m.clone());
+    let plain = Turn {
+        repo: "acme/hosts".into(),
+        ..Turn::default()
+    };
+    // Nobody could read the queue: the poll offers the room beyond the counts, and GitHub hands it a `[cf-2g]` job.
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2), 1);
+    let promised = ops.reserve(Size::G2).expect("the offer's promise");
+    let Claim::Waits { ticket, .. } = ops.claim_in_turn(Size::G2, Some(promised), plain.clone()) else {
+        panic!("it waits behind the line");
+    };
+    assert_eq!(
+        ops.offer_room(&ops_set(), Size::G2),
+        0,
+        "while it waits, the room beyond the counts draws no more of them to a full host"
+    );
+
+    // Its place comes to stand for a job put first: that one starts beyond the counts at once.
+    ops.set_turn(ticket, put_first());
+    pass(&w.m, 1);
+    assert!(w.m.ready(ticket), "the place put first starts");
+    w.m.withdraw(ticket);
+
+    // Another such job, taken back by GitHub: the room is offered again.
+    let Claim::Waits { ticket, .. } = ops.claim_in_turn(Size::G2, None, plain) else {
+        panic!("it waits behind the line");
+    };
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2), 0);
+    ops.withdraw(ticket);
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2), 1);
+}
+
+/// A scale set that does not go first may still be handed a job whose labels name `cf-ops`: GitHub matches labels
+/// without regard to case, and a set's own label may be one GitHub takes for it (`cf-opſ`). Its turn says first, but
+/// only a scale set the host put first gives room beyond the counts.
+#[tokio::test]
+async fn a_job_put_first_in_a_scale_set_that_does_not_go_first_takes_its_turn_as_any_other() {
+    let (w, _, line) = full_with_a_line().await;
+    match w.m.claim_in_turn(Size::G2, None, put_first()) {
+        Claim::Waits { ticket, why } => {
+            assert_eq!(why, "assigned-first", "behind the line, as any job");
+            assert!(!w.m.ready(ticket));
+            w.m.set_turn(ticket, put_first());
+            pass(&w.m, 1);
+            assert!(
+                !w.m.ready(ticket),
+                "a new turn puts it first no more than its claim did"
+            );
+        }
+        other => panic!("expected a job that waits, got {other:?}"),
+    }
+    assert_eq!(w.slots(), 2, "no machine beyond the counts");
+    assert!(!line.iter().any(|ticket| w.m.ready(*ticket)));
+}
+
+#[tokio::test]
+async fn a_place_put_first_that_comes_to_stand_for_a_job_not_put_first_draws_no_more_jobs() {
+    let (mut w, _, _) = full_with_a_line().await;
+    let ops = First::new(w.m.clone());
+    let Claim::Start(first) = ops.claim_in_turn(Size::G2, None, put_first()) else {
+        panic!("the first starts at once");
+    };
+    let first = w.start_on(first).await.expect("its machine");
+    let Claim::Waits { ticket, .. } = ops.claim_in_turn(Size::G2, None, put_first()) else {
+        panic!("the second waits");
+    };
+    // GitHub gave the job put first to another machine: the place stands for a `[cf-2g]` job of the set.
+    let plain = Turn {
+        repo: "acme/hosts".into(),
+        ..Turn::default()
+    };
+    ops.set_turn(ticket, plain);
+    ended(&w, &first);
+    assert!(!w.m.ready(ticket), "it waits behind the line");
+    assert_eq!(
+        ops.offer_room(&ops_set(), Size::G2),
+        0,
+        "the room beyond the counts draws no more of them while it waits"
+    );
 }

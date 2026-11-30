@@ -1967,6 +1967,86 @@ async fn a_job_put_first_gets_a_machine_beside_a_full_host_while_the_repositorie
     }
 }
 
+/// A host with two slots and `cf-ops` put first, both slots taken by jobs that run, and a hosts workflow that asks
+/// for `[cf-2g, cf-ops]`. Says the two that run.
+async fn full_with_ops(rig: &mut Rig) -> [String; 2] {
+    rig.stop_pump().await;
+    rig.service = Arc::new(service_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            Some(&rig.updates),
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        |config| {
+            config.policy.host_labels = vec!["cf-macos".into(), "cf-ops".into()];
+            config.policy.first_labels = vec!["cf-ops".into()];
+        },
+    ));
+    rig.pump();
+    rig.service.discover().await;
+    let others = [rig.job_running().await, rig.job_running().await];
+    rig.github.set_workflow(
+        REPO,
+        "hosts.yml",
+        "on: push\njobs:\n  plan:\n    runs-on: [cf-2g, cf-ops]\n    steps: []\n",
+    );
+    others
+}
+
+/// A `[cf-2g, cf-ops]` job GitHub holds back while its scale set offers the room beyond the counts of a full host
+/// gets an Actions runner of its own in that room, as a held job of a host with a free slot does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_put_first_that_github_holds_from_a_full_host_gets_an_actions_runner_of_its_own() {
+    let mut rig = Rig::new(2).await;
+    let others = full_with_ops(&mut rig).await;
+    let ops = held_jobs(&rig, &[&["cf-2g", "cf-ops"]]).await[0];
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own: Vec<String> = rig
+        .github
+        .plain_runners()
+        .into_iter()
+        .map(|(name, _, labels)| {
+            assert_eq!(labels, ["cf-2g", "cf-ops"], "{name}");
+            name
+        })
+        .collect();
+    assert_eq!(own.len(), 1, "one Actions runner of its own: {own:?}");
+    rig.settles("its machine beside the two", || rig.standing().len() == 3)
+        .await;
+    rig.github.runner_online(&own[0]);
+    rig.github.start_job(&own[0]);
+    assert_eq!(rig.github.job_state(ops), Some(JobState::Running(own[0].clone())));
+    let standing = rig.standing();
+    assert!(
+        others.iter().all(|runner| standing.contains(runner)),
+        "nothing stopped: {standing:?}"
+    );
+}
+
+/// The same, with a `[cf-2g]` job of the repository queued too: an Actions runner with all the set's labels could take
+/// that one, which this host serves, and the room beyond the counts is for jobs put first alone. None starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_job_put_first_gets_none_of_its_own_while_a_job_with_fewer_labels_waits() {
+    let mut rig = Rig::new(2).await;
+    full_with_ops(&mut rig).await;
+    held_jobs(&rig, &[&["cf-2g", "cf-ops"], &["cf-2g"]]).await;
+    for _ in 0..2 {
+        rig.later(Duration::from_secs(130));
+        rig.service.look_at_queue().await;
+    }
+    assert_eq!(rig.github.plain_runners(), vec![], "none of its own");
+    assert_eq!(rig.standing().len(), 2, "no machine beyond the counts");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_survey_says_what_would_be_served_and_what_cannot_be_read_and_changes_nothing_at_github() {
     let rig = Rig::new(3).await;

@@ -1926,6 +1926,12 @@ fn facts(record: &Record) -> MachineFacts {
     }
 }
 
+/// A turn as a scale set that does not go first may give it: GitHub matches labels without regard to case, so such
+/// a set may be handed a job that names a label put first, and only [`crate::first::First`] gives that room.
+fn not_first(turn: Turn) -> Turn {
+    Turn { first: false, ..turn }
+}
+
 /// Why a Docker job's slot is refused: as many Docker jobs as the Mac allows hold one.
 pub const DOCKER_FULL: &str = "docker-full";
 
@@ -1985,6 +1991,55 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         self.holds(&mut inner, now);
         usize::from(inner.budget.fits_first(now, size).is_ok())
     }
+
+    /// Whether the job of this ticket waits in line for room.
+    pub(crate) fn waits(&self, ticket: Ticket) -> bool {
+        self.lock().waiting.contains(&ticket)
+    }
+
+    /// [`Slots::claim_in_turn`] with the turn as given: [`Turn::first`] only through [`crate::first::First`].
+    pub(crate) fn claim_turn(&self, size: Size, promised: Option<Ticket>, turn: Turn) -> Claim {
+        let mut inner = self.lock();
+        let now = inner.host.now();
+        self.holds(&mut inner, now);
+        if let Some(ticket) = promised {
+            if inner.budget.confirm_in_turn(ticket, &turn).is_ok() {
+                return Claim::Start(ticket);
+            }
+            inner.grants.remove(&ticket);
+        }
+        let claim = match inner.budget.assign_in_turn(now, size, turn) {
+            Assigned::Start(grant) => {
+                inner.started(size);
+                inner.breaker.admit(now.elapsed);
+                inner.grants.insert(grant.slot, grant);
+                Claim::Start(grant.slot)
+            }
+            Assigned::Waits { slot, why } => {
+                inner.waiting.insert(slot);
+                // Room is made for it, if it is one to make room for, before another job asks.
+                self.holds(&mut inner, now);
+                Claim::Waits {
+                    ticket: slot,
+                    why: why.name().to_string(),
+                }
+            }
+            Assigned::Never(refusal) => return Claim::Never(refusal.name().to_string()),
+        };
+        // The slot this job took, or the next one that opens and is now the waiting job's, is one the other scale
+        // sets' polls may still offer.
+        let told = Self::owed(&inner, now, true);
+        drop(inner);
+        if told {
+            self.ring();
+        }
+        claim
+    }
+
+    /// [`Slots::set_turn`] with the turn as given: [`Turn::first`] only through [`crate::first::First`].
+    pub(crate) fn place_turn(&self, ticket: Ticket, turn: Turn) {
+        let _ = self.lock().budget.set_turn(ticket, turn);
+    }
 }
 
 impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
@@ -2033,45 +2088,11 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
     }
 
     fn claim_in_turn(&self, size: Size, promised: Option<Ticket>, turn: Turn) -> Claim {
-        let mut inner = self.lock();
-        let now = inner.host.now();
-        self.holds(&mut inner, now);
-        if let Some(ticket) = promised {
-            if inner.budget.confirm_in_turn(ticket, &turn).is_ok() {
-                return Claim::Start(ticket);
-            }
-            inner.grants.remove(&ticket);
-        }
-        let claim = match inner.budget.assign_in_turn(now, size, turn) {
-            Assigned::Start(grant) => {
-                inner.started(size);
-                inner.breaker.admit(now.elapsed);
-                inner.grants.insert(grant.slot, grant);
-                Claim::Start(grant.slot)
-            }
-            Assigned::Waits { slot, why } => {
-                inner.waiting.insert(slot);
-                // Room is made for it, if it is one to make room for, before another job asks.
-                self.holds(&mut inner, now);
-                Claim::Waits {
-                    ticket: slot,
-                    why: why.name().to_string(),
-                }
-            }
-            Assigned::Never(refusal) => return Claim::Never(refusal.name().to_string()),
-        };
-        // The slot this job took, or the next one that opens and is now the waiting job's, is one the other scale
-        // sets' polls may still offer.
-        let told = Self::owed(&inner, now, true);
-        drop(inner);
-        if told {
-            self.ring();
-        }
-        claim
+        self.claim_turn(size, promised, not_first(turn))
     }
 
     fn set_turn(&self, ticket: Ticket, turn: Turn) {
-        let _ = self.lock().budget.set_turn(ticket, turn);
+        self.place_turn(ticket, not_first(turn));
     }
 
     fn ready(&self, ticket: Ticket) -> bool {
