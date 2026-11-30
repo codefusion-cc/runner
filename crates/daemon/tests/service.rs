@@ -3359,6 +3359,66 @@ async fn a_job_that_comes_after_an_end_only_the_sweep_heard_gets_its_machine() {
         .await;
 }
 
+/// A job ends here and GitHub hands the next one, which waited for the full Mac, to the scale set; both messages go
+/// with a session GitHub forgets. The session opens again before the wait for GitHub's word is over, and its counts
+/// name only the next job. Then the sweep finds the first one's registration gone: those counts came after its end,
+/// so the next job still gets its machine (the script of a property run that failed on CI for PR #101).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_counted_after_an_end_only_the_sweep_heard_gets_its_machine() {
+    let rig = Rig::new(1).await;
+    rig.service.discover().await;
+    rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() == 1)
+        .await;
+    let runner = rig.standing()[0].clone();
+    let set = rig.github.scale_sets()[0].id;
+    let next = rig.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
+    let poll = format!("GET /svc/_apis/runtime/runnerscalesets/{set}/messages");
+    let polls = rig.github.count(&poll);
+    rig.github.delay(&poll, Duration::from_secs(3), 1);
+    rig.settles("a poll that hangs", || rig.github.count(&poll) > polls)
+        .await;
+    rig.github.start_job(&runner);
+    rig.github.complete_job(&runner, "succeeded");
+    assert_eq!(
+        rig.github.job_state(next),
+        Some(JobState::Acquired(set)),
+        "GitHub handed the next job to the scale set when the first ended"
+    );
+    rig.github.lose_session(set);
+    rig.parts.vms.end(job_name(&runner), End::Ok);
+    rig.settles("the machine to be gone", || rig.standing().is_empty())
+        .await;
+    rig.settles("a session again", || {
+        rig.github
+            .scale_sets()
+            .iter()
+            .any(|s| s.id == set && s.has_session)
+    })
+    .await;
+    // The new session's counts are in, and its polls go on.
+    let polls = rig.github.count(&poll);
+    rig.settles("a poll of the new session", || rig.github.count(&poll) > polls)
+        .await;
+    assert_eq!(rig.parts.vms.started().len(), 1, "no machine before the sweep");
+    rig.later(RESULT_WAIT + Duration::from_secs(1));
+    pass(&rig.machines, RESULT_WAIT.as_secs() + 1);
+    rig.settles("the sweep to find the registration gone", || {
+        !rig.parts
+            .store
+            .load()
+            .iter()
+            .any(|record| record.runner == runner)
+    })
+    .await;
+    rig.settles("the job at the console", || heard(&rig, &runner) == (true, true))
+        .await;
+    rig.settles("a machine for the next job", || {
+        rig.parts.vms.started().len() == 2
+    })
+    .await;
+}
+
 /// GitHub holds a job back and never looks again: nothing the Runner does makes it, so nothing is tried over and
 /// over. Each scale set's session opens once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

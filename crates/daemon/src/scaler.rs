@@ -112,8 +112,11 @@ pub struct Scaler<J, R, H> {
     /// How many Actions runners the scale set's assigned jobs need now: the service's count, less the jobs that ended
     /// since without a new one. None before the first report.
     wanted: Option<usize>,
-    /// The [`Hosts::unheard_mark`] when the service's count last came.
+    /// The [`Hosts::unheard_mark`] when the service's count last came, or the newer one a quiet wait since proved
+    /// those counts as new as ([`cf_scaleset::Scaler::heard_nothing`]).
     counted_mark: Option<u64>,
+    /// The [`Hosts::unheard_mark`] when the last wait for the service's messages began.
+    asked_mark: u64,
 }
 
 impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
@@ -147,6 +150,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             room: Arc::new(Mutex::new(Room::None)),
             wanted: None,
             counted_mark: None,
+            asked_mark: 0,
         }
     }
 
@@ -482,8 +486,8 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             }
         }
         let active = self.active();
-        // A job whose end only GitHub's answer about the registration told is in counts from before that answer: its
-        // Actions runner is gone, and no job is left to take.
+        // A job whose end only GitHub's answer about the registration told may be in counts from before that answer:
+        // its Actions runner is gone, and no job is left to take. Counts a quiet wait since proved newer name none.
         let over = self.counted_mark.map_or(0, |at| {
             self.hosts
                 .ended_unheard(&self.config.repo, self.config.scale_set_id, at)
@@ -669,12 +673,24 @@ impl<J: Jobs, R: Registry, H: Hosts> cf_scaleset::Scaler for Scaler<J, R, H> {
         // After the Actions runners started: a job assigned late still finds the slot promised to it.
         self.converge().await?;
         self.expire_promises();
-        Ok(self.capacity())
+        let capacity = self.capacity();
+        // The next wait begins after this: a job's end the sweep found from here on is newer than it.
+        self.asked_mark = self.hosts.unheard_mark();
+        Ok(capacity)
     }
 
     fn not_sent(&mut self) {
         self.slots
             .offer_not_sent(&(self.config.repo.clone(), self.config.scale_set_id));
+    }
+
+    /// A job whose end only the sweep found had its end message lost with a session: one in this session would have
+    /// ended the wait. So the counts in hand, all of this session (each session's first message brings its own),
+    /// came after each such end found before the wait began, and name none of them.
+    fn heard_nothing(&mut self) {
+        if let Some(counted) = &mut self.counted_mark {
+            *counted = (*counted).max(self.asked_mark);
+        }
     }
 }
 
