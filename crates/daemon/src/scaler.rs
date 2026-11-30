@@ -112,6 +112,8 @@ pub struct Scaler<J, R, H> {
     /// How many Actions runners the scale set's assigned jobs need now: the service's count, less the jobs that ended
     /// since without a new one. None before the first report.
     wanted: Option<usize>,
+    /// The [`Hosts::unheard_mark`] when the service's count last came.
+    counted_mark: Option<u64>,
 }
 
 impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
@@ -144,6 +146,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             last: Arc::new(Mutex::new(None)),
             room: Arc::new(Mutex::new(Room::None)),
             wanted: None,
+            counted_mark: None,
         }
     }
 
@@ -333,6 +336,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
                 let gone = self.pending.len().saturating_sub(stats.unstarted());
                 self.pending.drain(..gone);
                 self.wanted = Some(stats.assigned());
+                self.counted_mark = Some(self.hosts.unheard_mark());
                 *self.last.lock().expect("statistics") = Some(stats);
             }
             // Without new counts the old ones still name the jobs that just ended, and an Actions runner would start
@@ -478,9 +482,15 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             }
         }
         let active = self.active();
+        // A job whose end only GitHub's answer about the registration told is in counts from before that answer: its
+        // Actions runner is gone, and no job is left to take.
+        let over = self.counted_mark.map_or(0, |at| {
+            self.hosts
+                .ended_unheard(&self.config.repo, self.config.scale_set_id, at)
+        });
         // The jobs the Actions runners that wait for one take first, then those the places in line stand for.
         let taken = self.idle() + self.waiting.len();
-        for n in 0..assigned.saturating_sub(active + self.waiting.len()) {
+        for n in 0..assigned.saturating_sub(active + over + self.waiting.len()) {
             let promised = (!self.promised.is_empty()).then(|| self.promised.remove(0).ticket);
             let turn = self.turn_for(taken + n);
             let claim = self.slots.claim_in_turn(self.config.size, promised, turn);
