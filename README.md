@@ -99,6 +99,9 @@ A configuration file says what the Mac is:
   on a Mac, `["cf-linux"]` on Linux) and `only_labels` (labels of `labels` the host is kept for: it then serves only
   the jobs that ask for one of them, so a host with `"labels": ["cf-linux", "cf-ops"], "only_labels": ["cf-ops"]`
   is always free for `runs-on: [cf-2g, cf-ops]`, and the tests go elsewhere).
+- Optional: `first_labels` (`["cf-ops"]`): host labels whose jobs go first. A job that asks for one starts before
+  every job in line and, when the host's slots are full, on one machine beyond `max_machines` and the memory and CPU
+  caps. It never stops a running job and never takes the memory the Mac keeps for itself. `[]` turns it off.
 - Optional, for a host with a small disk, in GB of 2^30 bytes at the file system of `state_dir`: `disk_hold_gb` (no
   job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped; 5, and never
   above `disk_hold_gb`, which lowers it when set alone) and `job_disk_gb` (each job's disk, 4 to 512; 40). A hold the

@@ -139,6 +139,13 @@ pub struct Config {
     /// Left out, it serves every job its labels allow.
     #[serde(default)]
     pub only_labels: Vec<String>,
+    /// Host labels whose jobs go first (`runs-on: [cf-2g, cf-ops]`): short, light jobs such as the plan and apply of
+    /// the hosts' infrastructure. Such a job goes before every other job that waits for room here, and may take one
+    /// machine of its size beyond `max_jobs`, `ci_memory_gb`, `ci_cpus` and the cap, never past the memory the host
+    /// keeps for itself; nothing that runs is stopped for it. Left out, `["cf-ops"]`, which changes nothing on a host
+    /// that serves no such job; `[]` puts no job first.
+    #[serde(default = "first_labels")]
+    pub first_labels: Vec<String>,
     /// What jobs the host is for; left out, `shared`.
     #[serde(default)]
     pub class: Class,
@@ -181,6 +188,10 @@ const fn deadline_minutes() -> u64 {
 
 const fn docker_max_jobs() -> usize {
     1
+}
+
+fn first_labels() -> Vec<String> {
+    vec!["cf-ops".into()]
 }
 
 fn labels() -> Vec<String> {
@@ -340,6 +351,17 @@ impl Config {
             }
             if self.only_labels[..i].contains(label) {
                 return Err(format!("only_labels: `{label}` is listed twice"));
+            }
+        }
+        for (i, label) in self.first_labels.iter().enumerate() {
+            if !cf_workflows::is_host_label(label) {
+                return Err(format!(
+                    "first_labels: `{label}` is no host label: {}",
+                    cf_workflows::HOST_LABEL_RULE
+                ));
+            }
+            if self.first_labels[..i].contains(label) {
+                return Err(format!("first_labels: `{label}` is listed twice"));
             }
         }
         for (label, vcpus) in &self.vcpus {
@@ -1098,6 +1120,34 @@ mod tests {
             Some("only_labels: `cf-2g` is not one of the host's labels"),
             "a size is no host label"
         );
+    }
+
+    #[test]
+    fn cf_ops_jobs_go_first_unless_the_file_names_other_labels_or_none() {
+        assert_eq!(with(|_| ()).expect("config").first_labels, ["cf-ops"]);
+        let set = |first: serde_json::Value| with(|v| v["first_labels"] = first);
+        assert_eq!(
+            set(serde_json::json!([])).expect("set").first_labels,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            set(serde_json::json!(["cf-deploy", "cf-ops"]))
+                .expect("set")
+                .first_labels,
+            ["cf-deploy", "cf-ops"],
+            "a label the host does not have is fine: no such job comes"
+        );
+        assert_eq!(
+            set(serde_json::json!(["cf-ops", "cf-ops"])).err().as_deref(),
+            Some("first_labels: `cf-ops` is listed twice")
+        );
+        for wrong in ["cf-2g", "ops", "CF-OPS", ""] {
+            let refused = set(serde_json::json!([wrong])).err().unwrap_or_default();
+            assert!(
+                refused.starts_with(&format!("first_labels: `{wrong}` is no host label")),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

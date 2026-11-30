@@ -25,6 +25,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
+use crate::first::{self, First};
 use crate::held::{self, HeldSet, OwnRunners, SetView};
 use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
@@ -3086,7 +3087,16 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                 .await;
                 let session = client.open_session(set.id).await?;
                 tracing::info!(set = %name, "a session is open: the Runner listens for this scale set's jobs");
-                let slots: Arc<dyn Slots> = machines.clone();
+                let slots: Arc<dyn Slots> = if first::goes_first(&shared.config.policy.first_labels, &labels) {
+                    tracing::info!(
+                        set = %name, labels = %labels.join(","),
+                        "this scale set's jobs go first: before every other job in line, with room for one machine \
+                         beyond the counts"
+                    );
+                    Arc::new(First(machines.clone()))
+                } else {
+                    machines.clone()
+                };
                 let mut scaler = Scaler::new(
                     ScalerConfig {
                         scale_set_id: set.id,
@@ -3094,6 +3104,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                         machine: shared.config.machine.clone(),
                         size,
                         docker,
+                        first_labels: shared.config.policy.first_labels.clone(),
                     },
                     session.clone(),
                     registry,

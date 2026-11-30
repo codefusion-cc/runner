@@ -8,7 +8,9 @@
 //! - Every VM counts with its **full size from the moment its slot is reserved**, not with what it uses now.
 //!   Virtualization.framework gives nothing back while a VM lives, so what a guest touched once stays taken.
 //! - No claim is granted that takes the sum of VM sizes over the cap in force, or the sum of vCPUs over the CPU
-//!   cap. Nothing is overcommitted.
+//!   cap. Nothing is overcommitted. One exception, which the owner names: a job put first ([`Turn::first`]) may take
+//!   one machine of its size beyond the cap, the CPU cap, `ci_bytes` and `max_machines`
+//!   ([`Budget::claim_first`]), so it never waits for a slot. The floor and the level below hold for it as for any.
 //! - No claim is granted unless the Mac would keep its floor available even if every VM, the new one included,
 //!   grew to its full size: `available - (promised - resident) - new >= floor`. What a VM holds counts as held
 //!   only once a reading taken after that measurement shows it gone from `available`; less than before counts

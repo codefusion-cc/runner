@@ -21,6 +21,7 @@ pub fn turn_of(job: &JobBase) -> Turn {
         urgent: deploys(job) || on_main(job),
         repo: job.repository(),
         refusable: false,
+        first: false,
     }
 }
 

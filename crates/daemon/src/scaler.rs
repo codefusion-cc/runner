@@ -5,6 +5,7 @@ use cf_ghapp::Clock;
 use cf_scaleset::{Error, JobBase, Message, Statistics};
 use time::OffsetDateTime;
 
+use crate::first::goes_first;
 use crate::machines::Answer;
 use crate::names::runner_name;
 use crate::roster::{JobInfo, Roster, Runner};
@@ -58,6 +59,8 @@ pub struct ScalerConfig {
     pub size: Size,
     /// Whether its jobs get a Docker daemon (`cf-docker`).
     pub docker: bool,
+    /// The labels whose jobs go first ([`crate::first`]): a job that asks for one of them is put first in line.
+    pub first_labels: Vec<String>,
 }
 
 /// A slot promised to a job this scaler acquired.
@@ -564,9 +567,11 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
 
     /// The turn of the `at`th job GitHub assigned that no Actions runner here started.
     fn turn_for(&self, at: usize) -> Turn {
+        let job = self.pending.get(at);
         Turn {
             repo: self.config.repo.clone(),
-            ..self.pending.get(at).map(turn_of).unwrap_or_default()
+            first: job.is_some_and(|job| goes_first(&self.config.first_labels, &job.request_labels)),
+            ..job.map(turn_of).unwrap_or_default()
         }
     }
 

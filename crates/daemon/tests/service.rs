@@ -1859,6 +1859,114 @@ async fn a_host_kept_for_a_label_serves_only_the_jobs_that_ask_for_it() {
     );
 }
 
+/// The mini of 2026-11-30: two slots full of other jobs, and GitHub's rate limit on the App's installation keeps
+/// every look at the repositories failing. With `first_labels: ["cf-ops"]` a `[cf-2g, cf-ops]` job gets a third
+/// machine at once and both others go on; with no label put first its scale set offers no room and the job waits at
+/// GitHub, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_put_first_gets_a_machine_beside_a_full_host_while_the_repositories_cannot_be_read() {
+    for first in [true, false] {
+        let mut rig = Rig::new(2).await;
+        rig.stop_pump().await;
+        rig.service = Arc::new(service_with(
+            &rig.github,
+            &rig.console,
+            &rig.parts,
+            &rig.machines,
+            &rig.token,
+            &rig.battery,
+            (
+                &rig.outbox,
+                Some(&rig.updates),
+                &rig.settings,
+                rig.folder.path(),
+                rig.update_limit,
+            ),
+            |config| {
+                config.policy.host_labels = vec!["cf-macos".into(), "cf-ops".into()];
+                config.policy.first_labels = if first { vec!["cf-ops".into()] } else { vec![] };
+            },
+        ));
+        rig.pump();
+        rig.service.discover().await;
+        // Other jobs fill both slots before the hosts workflow comes: the fake's `offers_room` reads any scale set
+        // of the repository, whatever labels it serves.
+        let others = [rig.job_running().await, rig.job_running().await];
+        rig.github.set_workflow(
+            REPO,
+            "hosts.yml",
+            "on: push\njobs:\n  plan:\n    runs-on: [cf-2g, cf-ops]\n    steps: []\n",
+        );
+        rig.service.discover().await;
+        until("a session for both scale sets", || {
+            let sets = rig.github.scale_sets();
+            sets.len() == 2 && sets.iter().all(|s| s.has_session)
+        })
+        .await;
+
+        let limited = json!({"message": "API rate limit exceeded for installation ID 1."});
+        for matcher in [
+            "GET /installation/repositories",
+            "contents/.github/workflows",
+            "git/trees",
+        ] {
+            rig.github
+                .fail(matcher, Reply::status_json(403, &limited), usize::MAX);
+        }
+        rig.service.discover().await;
+        assert!(rig.service.discovery_error().is_some(), "first={first}");
+        assert_eq!(
+            rig.service.sets().len(),
+            2,
+            "first={first}: both sets are still served"
+        );
+
+        if !first {
+            // Setting off: the scale set offers what any does on a full host, nothing, and its job waits at GitHub.
+            let from = rig.rounds();
+            rig.settles("30 rounds", || rig.rounds() >= from + 30).await;
+            assert!(!rig.github.offers_room(REPO), "no room beyond the counts");
+            let ops = rig.github.queue_job(REPO, &["cf-2g", "cf-ops"], "plan");
+            let from = rig.rounds();
+            rig.settles("30 rounds", || rig.rounds() >= from + 30).await;
+            assert_eq!(
+                rig.github.job_state(ops),
+                Some(JobState::Available),
+                "it waits at GitHub"
+            );
+            let mut standing = rig.standing();
+            standing.sort();
+            let mut others = others.to_vec();
+            others.sort();
+            assert_eq!(standing, others, "no third machine, nothing stopped");
+            continue;
+        }
+        // The other scale set is full: only the one put first offers room.
+        rig.settles("room for the job put first", || rig.github.offers_room(REPO))
+            .await;
+        let ops = rig.github.queue_job(REPO, &["cf-2g", "cf-ops"], "plan");
+        rig.settles("a machine for the job put first", || rig.standing().len() == 3)
+            .await;
+        let standing = rig.standing();
+        assert!(
+            others.iter().all(|runner| standing.contains(runner)),
+            "nothing stopped: {standing:?}"
+        );
+        let third = standing
+            .iter()
+            .find(|runner| !others.contains(runner))
+            .expect("the third")
+            .clone();
+        rig.github.start_job(&third);
+        assert_eq!(rig.github.job_state(ops), Some(JobState::Running(third.clone())));
+        assert_eq!(
+            rig.machines.snapshot().budget.slots.len(),
+            3,
+            "no slot lost or doubled"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_survey_says_what_would_be_served_and_what_cannot_be_read_and_changes_nothing_at_github() {
     let rig = Rig::new(3).await;

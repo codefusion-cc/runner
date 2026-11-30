@@ -381,6 +381,8 @@ struct Inner<H> {
     passed_over: BTreeMap<SetKey, PassedOver>,
     /// Whether each scale set has jobs queued at GitHub, as the queue was last read; one not named is not known.
     demand: BTreeMap<SetKey, bool>,
+    /// The scale sets whose jobs go first ([`crate::first::First`]) that asked for room.
+    first_sets: BTreeSet<SetKey>,
     /// For which size room is made.
     making: Making,
     /// The slots of Docker jobs; one given back leaves at the next count.
@@ -499,6 +501,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 standing: BTreeMap::new(),
                 passed_over: BTreeMap::new(),
                 demand: BTreeMap::new(),
+                first_sets: BTreeSet::new(),
                 making: Making::default(),
                 docker: BTreeSet::new(),
                 // A failure the Runner before found holds until a check passes: nothing Docker comes meanwhile. A
@@ -695,9 +698,13 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             .iter()
             .any(|(id, &wants)| wants && inner.demand.get(id) != Some(&true));
         let others_offer = inner.standing.keys().any(|id| demand.get(id) == Some(&false));
+        // A scale set whose jobs go first offers its own room only while it has jobs queued: its poll asks again.
+        let first_queued = demand.iter().any(|(id, &wants)| {
+            wants && inner.demand.get(id) != Some(&true) && inner.first_sets.contains(id)
+        });
         inner.demand = demand;
         drop(inner);
-        if queued_now && others_offer {
+        if (queued_now && others_offer) || first_queued {
             self.ring();
         }
     }
@@ -1922,16 +1929,9 @@ fn facts(record: &Record) -> MachineFacts {
 /// Why a Docker job's slot is refused: as many Docker jobs as the Mac allows hold one.
 pub const DOCKER_FULL: &str = "docker-full";
 
-impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
-    fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_for(size, false)
-    }
-
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_for(size, true)
-    }
-
-    fn reserve_for(&self, size: Size, docker: bool) -> Result<Ticket, Refusal> {
+impl<H: Host + Send, V: Vms> Machines<H, V> {
+    /// [`Slots::reserve_for`], for a job put first ([`cf_budget::Turn::first`]) when `first` says so.
+    pub(crate) fn reserve_with(&self, size: Size, docker: bool, first: bool) -> Result<Ticket, Refusal> {
         let mut inner = self.lock();
         if docker && inner.docker_held() >= self.config.docker_max_jobs {
             return Err(Refusal(DOCKER_FULL.to_string()));
@@ -1941,7 +1941,12 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         if !inner.breaker.admit(now.elapsed) {
             return Err(Refusal(Hold::StartFailures.name().to_string()));
         }
-        match inner.budget.claim(now, size) {
+        let claimed = if first {
+            inner.budget.claim_first(now, size)
+        } else {
+            inner.budget.claim(now, size)
+        };
+        match claimed {
             Ok(grant) => {
                 inner.started(size);
                 inner.grants.insert(grant.slot, grant);
@@ -1960,6 +1965,39 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
                 Err(Refusal(refusal.name().to_string()))
             }
         }
+    }
+
+    /// [`Slots::offer_room`] for a scale set whose jobs go first ([`crate::first::First`]): while it has jobs queued,
+    /// or nobody could read whether it has, it offers the room a job put first has
+    /// ([`cf_budget::Budget::fits_first`]), 1 or 0, which it shares with no other scale set's poll. Without jobs
+    /// queued it offers what any scale set does: GitHub may hand it a job that asks for only some of its labels,
+    /// which is not put first.
+    pub(crate) fn first_offer(&self, set: &SetKey, size: Size) -> usize {
+        let mut inner = self.lock();
+        inner.first_sets.insert(set.clone());
+        if !inner.demand.get(set).copied().unwrap_or(true) {
+            drop(inner);
+            return self.offer_room(set, size);
+        }
+        inner.standing.remove(set);
+        inner.passed_over.remove(set);
+        let now = inner.host.now();
+        self.holds(&mut inner, now);
+        usize::from(inner.budget.fits_first(now, size).is_ok())
+    }
+}
+
+impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
+    fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
+        self.reserve_for(size, false)
+    }
+
+    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
+        self.reserve_for(size, true)
+    }
+
+    fn reserve_for(&self, size: Size, docker: bool) -> Result<Ticket, Refusal> {
+        self.reserve_with(size, docker, false)
     }
 
     fn mark_docker(&self, ticket: Ticket) {
