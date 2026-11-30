@@ -1936,7 +1936,7 @@ fn not_first(turn: Turn) -> Turn {
 pub const DOCKER_FULL: &str = "docker-full";
 
 impl<H: Host + Send, V: Vms> Machines<H, V> {
-    /// [`Slots::reserve_for`], for a job put first ([`cf_budget::Turn::first`]) when `first` says so.
+    /// [`Slots::reserve_for`], and for a job put first ([`cf_budget::Turn::first`]) when `first` says so.
     pub(crate) fn reserve_with(&self, size: Size, docker: bool, first: bool) -> Result<Ticket, Refusal> {
         let mut inner = self.lock();
         if docker && inner.docker_held() >= self.config.docker_max_jobs {
@@ -2044,15 +2044,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
 
 impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
     fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_for(size, false)
+        self.reserve_with(size, false, false)
     }
 
     fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_for(size, true)
-    }
-
-    fn reserve_for(&self, size: Size, docker: bool) -> Result<Ticket, Refusal> {
-        self.reserve_with(size, docker, false)
+        self.reserve_with(size, true, false)
     }
 
     fn mark_docker(&self, ticket: Ticket) {

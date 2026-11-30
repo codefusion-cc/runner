@@ -547,9 +547,7 @@ impl Budget {
     /// [`Settings::reservation_ttl`] unless [`Budget::confirm`] comes first.
     pub fn claim(&mut self, now: Now, size: Size) -> Result<Grant, Refusal> {
         self.fits(now, size)?;
-        let expires = now.elapsed.plus(self.settings.reservation_ttl);
-        let slot = self.next_id();
-        Ok(self.insert(slot, size, Some(expires), Origin::Claimed))
+        Ok(self.reserved(now, size))
     }
 
     /// Takes a job that GitHub assigned without asking: a poll with spare capacity can get one while the Mac is
@@ -692,9 +690,14 @@ impl Budget {
     /// owner's counts ([`Budget::fits_first`]).
     pub fn claim_first(&mut self, now: Now, size: Size) -> Result<Grant, Refusal> {
         self.fits_first(now, size)?;
+        Ok(self.reserved(now, size))
+    }
+
+    /// A slot of `size` reserved now, which runs out after [`Settings::reservation_ttl`] unless confirmed.
+    fn reserved(&mut self, now: Now, size: Size) -> Grant {
         let expires = now.elapsed.plus(self.settings.reservation_ttl);
         let slot = self.next_id();
-        Ok(self.insert(slot, size, Some(expires), Origin::Claimed))
+        self.insert(slot, size, Some(expires), Origin::Claimed)
     }
 
     /// Whether [`Budget::claim_first`] would grant a slot of `size` now. The cap, the CPUs, CI's memory and the most
@@ -959,17 +962,8 @@ impl Budget {
     /// Whether a job put first ([`Turn::first`]) may go before what waits: only the jobs put first that wait and hold
     /// up those behind them go before it.
     fn first_in_turn(&self, now: Now) -> Result<(), Refusal> {
-        let waiting = self
-            .waiting
-            .iter()
-            .filter(|waiter| waiter.turn.first)
-            .filter(|waiter| self.settings.can_run(waiter.size).is_ok())
-            .filter(|waiter| self.holds_up(now, waiter))
-            .count();
-        match waiting {
-            0 => Ok(()),
-            waiting => Err(Refusal::AssignedFirst { waiting }),
-        }
+        self.held_up_by(now, |waiter| waiter.turn.first)
+            .map_or(Ok(()), Err)
     }
 
     /// Whether a slot of `size` may go before what waits: room made for another size is why it may not, more than
@@ -993,10 +987,16 @@ impl Budget {
     /// Nor does one that the host itself keeps out ([`Budget::holds_up`]).
     fn assigned_first(&self, now: Now, size: Option<Size>) -> Option<Refusal> {
         let made = size.filter(|&size| self.making_room == Some(size));
+        self.held_up_by(now, |waiter| made.is_none_or(|made| waiter.size == made))
+    }
+
+    /// How many of the waiting jobs that `counts` takes go first: those the settings still run and that hold up
+    /// those behind them ([`Budget::holds_up`]).
+    fn held_up_by(&self, now: Now, counts: impl Fn(&Waiter) -> bool) -> Option<Refusal> {
         let waiting = self
             .waiting
             .iter()
-            .filter(|waiter| made.is_none_or(|made| waiter.size == made))
+            .filter(|waiter| counts(waiter))
             .filter(|waiter| self.settings.can_run(waiter.size).is_ok())
             .filter(|waiter| self.holds_up(now, waiter))
             .count();

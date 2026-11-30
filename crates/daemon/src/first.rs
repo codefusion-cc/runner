@@ -81,13 +81,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
     }
 
     fn set_turn(&self, ticket: Ticket, turn: Turn) {
-        let mut plain = self.plain();
-        if turn.first {
-            plain.remove(&ticket);
-        } else if self.machines.waits(ticket) {
-            plain.insert(ticket);
+        {
+            let mut plain = self.plain();
+            if turn.first {
+                plain.remove(&ticket);
+            } else if self.machines.waits(ticket) {
+                plain.insert(ticket);
+            }
         }
-        drop(plain);
         self.machines.place_turn(ticket, turn);
     }
 

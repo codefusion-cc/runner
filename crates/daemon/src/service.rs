@@ -1663,7 +1663,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 }
                 // It carries all the set's labels, so GitHub could give it a job that asks for only some of them
                 // and that this host serves not, or with a machine of another size. One whose jobs go first runs in
-                // the room beyond the counts, which no such job may take, served here or not.
+                // the room beyond the counts ([`First`]), which no such job may take, served here or not.
                 let first = first::goes_first(&shared.config.policy.first_labels, &set.labels);
                 let others = queued.jobs.iter().map(|(name, other)| {
                     let served = sets

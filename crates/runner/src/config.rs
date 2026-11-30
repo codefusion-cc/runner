@@ -190,6 +190,22 @@ const fn docker_max_jobs() -> usize {
     1
 }
 
+/// Refuses a list of `key` that names a label twice or one that is no host label.
+fn host_labels(key: &str, labels: &[String]) -> Result<(), String> {
+    for (i, label) in labels.iter().enumerate() {
+        if !cf_workflows::is_host_label(label) {
+            return Err(format!(
+                "{key}: `{label}` is no host label: {}",
+                cf_workflows::HOST_LABEL_RULE
+            ));
+        }
+        if labels[..i].contains(label) {
+            return Err(format!("{key}: `{label}` is listed twice"));
+        }
+    }
+    Ok(())
+}
+
 fn first_labels() -> Vec<String> {
     vec!["cf-ops".into()]
 }
@@ -334,17 +350,7 @@ impl Config {
         if self.labels.len() > 8 {
             return Err("labels: 8 at most".into());
         }
-        for (i, label) in self.labels.iter().enumerate() {
-            if !cf_workflows::is_host_label(label) {
-                return Err(format!(
-                    "labels: `{label}` is no host label: {}",
-                    cf_workflows::HOST_LABEL_RULE
-                ));
-            }
-            if self.labels[..i].contains(label) {
-                return Err(format!("labels: `{label}` is listed twice"));
-            }
-        }
+        host_labels("labels", &self.labels)?;
         for (i, label) in self.only_labels.iter().enumerate() {
             if !self.labels.contains(label) {
                 return Err(format!("only_labels: `{label}` is not one of the host's labels"));
@@ -353,17 +359,7 @@ impl Config {
                 return Err(format!("only_labels: `{label}` is listed twice"));
             }
         }
-        for (i, label) in self.first_labels.iter().enumerate() {
-            if !cf_workflows::is_host_label(label) {
-                return Err(format!(
-                    "first_labels: `{label}` is no host label: {}",
-                    cf_workflows::HOST_LABEL_RULE
-                ));
-            }
-            if self.first_labels[..i].contains(label) {
-                return Err(format!("first_labels: `{label}` is listed twice"));
-            }
-        }
+        host_labels("first_labels", &self.first_labels)?;
         for (label, vcpus) in &self.vcpus {
             if Size::from_label(label).is_none() {
                 return Err(format!("vcpus: `{label}` is no size"));

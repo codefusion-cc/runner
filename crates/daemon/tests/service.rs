@@ -1867,36 +1867,9 @@ async fn a_host_kept_for_a_label_serves_only_the_jobs_that_ask_for_it() {
 async fn a_job_put_first_gets_a_machine_beside_a_full_host_while_the_repositories_cannot_be_read() {
     for first in [true, false] {
         let mut rig = Rig::new(2).await;
-        rig.stop_pump().await;
-        rig.service = Arc::new(service_with(
-            &rig.github,
-            &rig.console,
-            &rig.parts,
-            &rig.machines,
-            &rig.token,
-            &rig.battery,
-            (
-                &rig.outbox,
-                Some(&rig.updates),
-                &rig.settings,
-                rig.folder.path(),
-                rig.update_limit,
-            ),
-            |config| {
-                config.policy.host_labels = vec!["cf-macos".into(), "cf-ops".into()];
-                config.policy.first_labels = if first { vec!["cf-ops".into()] } else { vec![] };
-            },
-        ));
-        rig.pump();
-        rig.service.discover().await;
         // Other jobs fill both slots before the hosts workflow comes: the fake's `offers_room` reads any scale set
         // of the repository, whatever labels it serves.
-        let others = [rig.job_running().await, rig.job_running().await];
-        rig.github.set_workflow(
-            REPO,
-            "hosts.yml",
-            "on: push\njobs:\n  plan:\n    runs-on: [cf-2g, cf-ops]\n    steps: []\n",
-        );
+        let others = full_with_ops(&mut rig, first).await;
         rig.service.discover().await;
         until("a session for both scale sets", || {
             let sets = rig.github.scale_sets();
@@ -1967,9 +1940,9 @@ async fn a_job_put_first_gets_a_machine_beside_a_full_host_while_the_repositorie
     }
 }
 
-/// A host with two slots and `cf-ops` put first, both slots taken by jobs that run, and a hosts workflow that asks
-/// for `[cf-2g, cf-ops]`. Says the two that run.
-async fn full_with_ops(rig: &mut Rig) -> [String; 2] {
+/// A host with two slots and `cf-ops` put first, or no label when `first` is false, both slots taken by jobs that
+/// run, and a hosts workflow that asks for `[cf-2g, cf-ops]`. Says the two that run.
+async fn full_with_ops(rig: &mut Rig, first: bool) -> [String; 2] {
     rig.stop_pump().await;
     rig.service = Arc::new(service_with(
         &rig.github,
@@ -1987,7 +1960,7 @@ async fn full_with_ops(rig: &mut Rig) -> [String; 2] {
         ),
         |config| {
             config.policy.host_labels = vec!["cf-macos".into(), "cf-ops".into()];
-            config.policy.first_labels = vec!["cf-ops".into()];
+            config.policy.first_labels = if first { vec!["cf-ops".into()] } else { vec![] };
         },
     ));
     rig.pump();
@@ -2006,7 +1979,7 @@ async fn full_with_ops(rig: &mut Rig) -> [String; 2] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_put_first_that_github_holds_from_a_full_host_gets_an_actions_runner_of_its_own() {
     let mut rig = Rig::new(2).await;
-    let others = full_with_ops(&mut rig).await;
+    let others = full_with_ops(&mut rig, true).await;
     let ops = held_jobs(&rig, &[&["cf-2g", "cf-ops"]]).await[0];
     rig.later(Duration::from_secs(130));
     rig.service.look_at_queue().await;
@@ -2037,7 +2010,7 @@ async fn a_job_put_first_that_github_holds_from_a_full_host_gets_an_actions_runn
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_job_put_first_gets_none_of_its_own_while_a_job_with_fewer_labels_waits() {
     let mut rig = Rig::new(2).await;
-    full_with_ops(&mut rig).await;
+    full_with_ops(&mut rig, true).await;
     held_jobs(&rig, &[&["cf-2g", "cf-ops"], &["cf-2g"]]).await;
     for _ in 0..2 {
         rig.later(Duration::from_secs(130));
