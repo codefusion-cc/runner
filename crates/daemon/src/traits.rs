@@ -204,7 +204,8 @@ pub trait Hosts: Send + Sync {
     /// How many jobs of this repository's scale set ended without a word of GitHub's messages, by answers newer than
     /// `after` (a [`Hosts::unheard_mark`]): the sweep found the registration gone under a machine that came up, so the
     /// one job was over. Counts GitHub gave at `after` may still name them, and no machine is started in their place
-    /// until newer counts come. The older ones are forgotten.
+    /// until newer counts come, or a wait for messages that began after them ends with nothing. The older ones are
+    /// forgotten.
     fn ended_unheard(&self, _repo: &str, _scale_set_id: i64, _after: u64) -> usize {
         0
     }
