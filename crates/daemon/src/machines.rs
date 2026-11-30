@@ -315,6 +315,18 @@ struct PassedOver {
     asked: SystemTime,
 }
 
+/// A job of a scale set's Actions runner whose end GitHub's messages never told: the sweep found the registration
+/// gone under a machine that came up. `mark` orders it among such answers ([`Hosts::unheard_mark`]).
+#[derive(Clone, Debug)]
+struct EndedUnheard {
+    repo: String,
+    scale_set_id: i64,
+    mark: u64,
+}
+
+/// How many [`EndedUnheard`] are kept at most, for scale sets whose scaler never asks again.
+const ENDED_UNHEARD_KEPT: usize = 64;
+
 /// How long a poll's offer stands at most, on the wall clock a poll ends by: the service ends a long poll after about
 /// a minute, and the listener's own timeout is a little longer. An offer whose listener stopped asking holds no room
 /// past it.
@@ -366,6 +378,10 @@ struct Inner<H> {
     stuck: BTreeSet<String>,
     /// Actions runners that lost a process for memory and are gone.
     recent_oom: VecDeque<String>,
+    /// Jobs whose end only GitHub's answer about a registration told, the newest last ([`Hosts::ended_unheard`]).
+    ended_unheard: VecDeque<EndedUnheard>,
+    /// The mark of the newest of them.
+    unheard_mark: u64,
     /// How long the Mac had slept in all when the machines were last told of its sleep.
     asleep: Millis,
     /// When the Mac was last looked at.
@@ -523,6 +539,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 host_error: None,
                 stuck: BTreeSet::new(),
                 recent_oom: VecDeque::new(),
+                ended_unheard: VecDeque::new(),
+                unheard_mark: 0,
             }),
             vms,
             config,
@@ -1417,6 +1435,21 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         } else {
             // A machine that stands holds the job now; one that is gone, when it went.
             let at = job.record.ended.as_ref().map_or_else(|| self.wall(), |e| e.at);
+            // The end of a job GitHub's messages never told: counts the scaler heard before this answer may still
+            // name it.
+            if unregistered && job.record.github.as_ref().is_none_or(|g| g.result.is_none()) {
+                if inner.ended_unheard.len() >= ENDED_UNHEARD_KEPT {
+                    inner.ended_unheard.pop_front();
+                }
+                inner.unheard_mark += 1;
+                let mark = inner.unheard_mark;
+                inner.ended_unheard.push_back(EndedUnheard {
+                    repo: repo.clone(),
+                    scale_set_id: set,
+                    mark,
+                });
+            }
+            let job = inner.jobs.get_mut(&name).expect("just found");
             let inferred = job.record.github.is_none();
             if inferred {
                 tracing::info!(%runner, ?answer, "GitHub's answer says the Actions runner took a job nobody heard of");
@@ -2354,6 +2387,20 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
                     }
             })
             .count()
+    }
+
+    fn unheard_mark(&self) -> u64 {
+        self.lock().unheard_mark
+    }
+
+    fn ended_unheard(&self, repo: &str, scale_set_id: i64, after: u64) -> usize {
+        let mut inner = self.lock();
+        let of = |ended: &EndedUnheard| ended.repo == repo && ended.scale_set_id == scale_set_id;
+        // Counts heard after the answer no longer name the job, and a scaler's counts only get newer.
+        inner
+            .ended_unheard
+            .retain(|ended| !of(ended) || ended.mark > after);
+        inner.ended_unheard.iter().filter(|ended| of(ended)).count()
     }
 
     async fn start(&self, spec: RunnerSpec) -> Result<String, HostError> {
