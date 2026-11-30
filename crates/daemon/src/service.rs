@@ -3172,6 +3172,10 @@ impl<S: cf_scaleset::Scaler, F: Fn(Option<usize>) + Send + Sync> cf_scaleset::Sc
     fn not_sent(&mut self) {
         self.0.not_sent();
     }
+
+    fn heard_nothing(&mut self) {
+        self.0.heard_nothing();
+    }
 }
 
 /// Why the console's scale set calls did not answer, in words for the owner: an older console without them, GitHub
