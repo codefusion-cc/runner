@@ -397,6 +397,8 @@ struct Inner<H> {
     passed_over: BTreeMap<SetKey, PassedOver>,
     /// Whether each scale set has jobs queued at GitHub, as the queue was last read; one not named is not known.
     demand: BTreeMap<SetKey, bool>,
+    /// The scale sets whose jobs go first ([`crate::first::First`]) that asked for room.
+    first_sets: BTreeSet<SetKey>,
     /// For which size room is made.
     making: Making,
     /// The slots of Docker jobs; one given back leaves at the next count.
@@ -515,6 +517,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 standing: BTreeMap::new(),
                 passed_over: BTreeMap::new(),
                 demand: BTreeMap::new(),
+                first_sets: BTreeSet::new(),
                 making: Making::default(),
                 docker: BTreeSet::new(),
                 // A failure the Runner before found holds until a check passes: nothing Docker comes meanwhile. A
@@ -713,9 +716,13 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             .iter()
             .any(|(id, &wants)| wants && inner.demand.get(id) != Some(&true));
         let others_offer = inner.standing.keys().any(|id| demand.get(id) == Some(&false));
+        // A scale set whose jobs go first offers its own room only while it has jobs queued: its poll asks again.
+        let first_queued = demand.iter().any(|(id, &wants)| {
+            wants && inner.demand.get(id) != Some(&true) && inner.first_sets.contains(id)
+        });
         inner.demand = demand;
         drop(inner);
-        if queued_now && others_offer {
+        if (queued_now && others_offer) || first_queued {
             self.ring();
         }
     }
@@ -1952,19 +1959,18 @@ fn facts(record: &Record) -> MachineFacts {
     }
 }
 
+/// A turn as a scale set that does not go first may give it: GitHub matches labels without regard to case, so such
+/// a set may be handed a job that names a label put first, and only [`crate::first::First`] gives that room.
+fn not_first(turn: Turn) -> Turn {
+    Turn { first: false, ..turn }
+}
+
 /// Why a Docker job's slot is refused: as many Docker jobs as the Mac allows hold one.
 pub const DOCKER_FULL: &str = "docker-full";
 
-impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
-    fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_for(size, false)
-    }
-
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_for(size, true)
-    }
-
-    fn reserve_for(&self, size: Size, docker: bool) -> Result<Ticket, Refusal> {
+impl<H: Host + Send, V: Vms> Machines<H, V> {
+    /// [`Slots::reserve_for`], and for a job put first ([`cf_budget::Turn::first`]) when `first` says so.
+    pub(crate) fn reserve_with(&self, size: Size, docker: bool, first: bool) -> Result<Ticket, Refusal> {
         let mut inner = self.lock();
         if docker && inner.docker_held() >= self.config.docker_max_jobs {
             return Err(Refusal(DOCKER_FULL.to_string()));
@@ -1974,7 +1980,12 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         if !inner.breaker.admit(now.elapsed) {
             return Err(Refusal(Hold::StartFailures.name().to_string()));
         }
-        match inner.budget.claim(now, size) {
+        let claimed = if first {
+            inner.budget.claim_first(now, size)
+        } else {
+            inner.budget.claim(now, size)
+        };
+        match claimed {
             Ok(grant) => {
                 inner.started(size);
                 inner.grants.insert(grant.slot, grant);
@@ -1995,39 +2006,32 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         }
     }
 
-    fn mark_docker(&self, ticket: Ticket) {
+    /// [`Slots::offer_room`] for a scale set whose jobs go first ([`crate::first::First`]): while it has jobs queued,
+    /// or nobody could read whether it has, it offers the room a job put first has
+    /// ([`cf_budget::Budget::fits_first`]), 1 or 0, which it shares with no other scale set's poll. Without jobs
+    /// queued it offers what any scale set does: GitHub may hand it a job that asks for only some of its labels,
+    /// which is not put first.
+    pub(crate) fn first_offer(&self, set: &SetKey, size: Size) -> usize {
         let mut inner = self.lock();
-        inner.docker.insert(ticket);
-        if inner.docker_held() > self.config.docker_max_jobs {
-            tracing::info!(
-                held = inner.docker.len(),
-                "GitHub assigned a Docker job past the cap; it runs as any assigned job"
-            );
-        }
-    }
-
-    fn docker_room(&self) -> usize {
-        self.config
-            .docker_max_jobs
-            .saturating_sub(self.lock().docker_held())
-    }
-
-    fn release(&self, ticket: Ticket) {
-        let mut inner = self.lock();
-        if inner.jobs.values().any(|job| job.slot == Some(ticket)) {
-            // A machine holds it: the slot goes back when the machine is gone, and not before.
-            return;
-        }
-        inner.grants.remove(&ticket);
-        inner.ready.remove(&ticket);
-        if inner.budget.release(ticket).is_ok() {
-            inner.breaker.unused();
+        inner.first_sets.insert(set.clone());
+        if !inner.demand.get(set).copied().unwrap_or(true) {
             drop(inner);
-            self.ring();
+            return self.offer_room(set, size);
         }
+        inner.standing.remove(set);
+        inner.passed_over.remove(set);
+        let now = inner.host.now();
+        self.holds(&mut inner, now);
+        usize::from(inner.budget.fits_first(now, size).is_ok())
     }
 
-    fn claim_in_turn(&self, size: Size, promised: Option<Ticket>, turn: Turn) -> Claim {
+    /// Whether the job of this ticket waits in line for room.
+    pub(crate) fn waits(&self, ticket: Ticket) -> bool {
+        self.lock().waiting.contains(&ticket)
+    }
+
+    /// [`Slots::claim_in_turn`] with the turn as given: [`Turn::first`] only through [`crate::first::First`].
+    pub(crate) fn claim_turn(&self, size: Size, promised: Option<Ticket>, turn: Turn) -> Claim {
         let mut inner = self.lock();
         let now = inner.host.now();
         self.holds(&mut inner, now);
@@ -2065,8 +2069,59 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         claim
     }
 
-    fn set_turn(&self, ticket: Ticket, turn: Turn) {
+    /// [`Slots::set_turn`] with the turn as given: [`Turn::first`] only through [`crate::first::First`].
+    pub(crate) fn place_turn(&self, ticket: Ticket, turn: Turn) {
         let _ = self.lock().budget.set_turn(ticket, turn);
+    }
+}
+
+impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
+    fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
+        self.reserve_with(size, false, false)
+    }
+
+    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
+        self.reserve_with(size, true, false)
+    }
+
+    fn mark_docker(&self, ticket: Ticket) {
+        let mut inner = self.lock();
+        inner.docker.insert(ticket);
+        if inner.docker_held() > self.config.docker_max_jobs {
+            tracing::info!(
+                held = inner.docker.len(),
+                "GitHub assigned a Docker job past the cap; it runs as any assigned job"
+            );
+        }
+    }
+
+    fn docker_room(&self) -> usize {
+        self.config
+            .docker_max_jobs
+            .saturating_sub(self.lock().docker_held())
+    }
+
+    fn release(&self, ticket: Ticket) {
+        let mut inner = self.lock();
+        if inner.jobs.values().any(|job| job.slot == Some(ticket)) {
+            // A machine holds it: the slot goes back when the machine is gone, and not before.
+            return;
+        }
+        inner.grants.remove(&ticket);
+        inner.ready.remove(&ticket);
+        if inner.budget.release(ticket).is_ok() {
+            inner.breaker.unused();
+            drop(inner);
+            self.ring();
+        }
+    }
+
+    fn claim_in_turn(&self, size: Size, promised: Option<Ticket>, turn: Turn) -> Claim {
+        self.claim_turn(size, promised, not_first(turn))
+    }
+
+    fn set_turn(&self, ticket: Ticket, turn: Turn) {
+        self.place_turn(ticket, not_first(turn));
     }
 
     fn ready(&self, ticket: Ticket) -> bool {

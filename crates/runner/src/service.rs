@@ -315,6 +315,7 @@ fn service(
             docker_max_jobs: config.docker_max_jobs,
             host_labels: config.labels.clone(),
             only_labels: config.only_labels.clone(),
+            first_labels: config.first_labels.clone(),
             trusted: config.trusted_policy(),
         },
         console: console(config)?,

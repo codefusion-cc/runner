@@ -25,6 +25,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
+use crate::first::{self, First};
 use crate::held::{self, HeldSet, OwnRunners, SetView};
 use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
@@ -1661,12 +1662,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     continue;
                 }
                 // It carries all the set's labels, so GitHub could give it a job that asks for only some of them
-                // and that this host serves not, or with a machine of another size.
+                // and that this host serves not, or with a machine of another size. One whose jobs go first runs in
+                // the room beyond the counts ([`First`]), which no such job may take, served here or not.
+                let first = first::goes_first(&shared.config.policy.first_labels, &set.labels);
                 let others = queued.jobs.iter().map(|(name, other)| {
                     let served = sets
                         .iter()
                         .find(|served| served.name == *name)
-                        .map(|served| served.size);
+                        .map(|served| served.size)
+                        .filter(|_| !first);
                     (other.repo.as_str(), other.labels.as_slice(), served)
                 });
                 if held::narrower_waits(&set.repo, &set.labels, state.size, others) {
@@ -1681,7 +1685,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     );
                     continue;
                 }
-                if let Some(ticket) = self.own_slot(state.size, state.docker) {
+                if let Some(ticket) = self.own_slot(state.size, state.docker, first) {
                     held.own.tried(now, &set.name, String::new());
                     starts.push((state, set, ticket));
                 }
@@ -1729,11 +1733,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
-    /// A slot for an Actions runner of a scale set's own, as the budget gives one to any job it is offered: none
-    /// while the host is paused, full, or someone works on it.
-    fn own_slot(&self, size: Size, docker: bool) -> Option<Ticket> {
+    /// A slot for an Actions runner of a scale set's own, as the budget gives one to any job it is offered, or to
+    /// a job put first when `first` says so ([`Machines::reserve_with`]): none while the host is paused, full, or
+    /// someone works on it.
+    fn own_slot(&self, size: Size, docker: bool, first: bool) -> Option<Ticket> {
         let machines = &*self.shared.machines;
-        let promised = machines.reserve_for(size, docker).ok()?;
+        let promised = machines.reserve_with(size, docker, first).ok()?;
         match machines.claim(size, Some(promised)) {
             Claim::Start(ticket) => {
                 if docker {
@@ -1825,7 +1830,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         else {
             return;
         };
-        let Some(ticket) = self.own_slot(size, false) else {
+        let Some(ticket) = self.own_slot(size, false, false) else {
             return;
         };
         let Some(client) = self.client_for(&repo).await else {
@@ -3086,7 +3091,16 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                 .await;
                 let session = client.open_session(set.id).await?;
                 tracing::info!(set = %name, "a session is open: the Runner listens for this scale set's jobs");
-                let slots: Arc<dyn Slots> = machines.clone();
+                let slots: Arc<dyn Slots> = if first::goes_first(&shared.config.policy.first_labels, &labels) {
+                    tracing::info!(
+                        set = %name, labels = %labels.join(","),
+                        "this scale set's jobs go first: before every other job in line, with room for one machine \
+                         beyond the counts"
+                    );
+                    Arc::new(First::new(machines.clone()))
+                } else {
+                    machines.clone()
+                };
                 let mut scaler = Scaler::new(
                     ScalerConfig {
                         scale_set_id: set.id,
@@ -3094,6 +3108,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                         machine: shared.config.machine.clone(),
                         size,
                         docker,
+                        first_labels: shared.config.policy.first_labels.clone(),
                     },
                     session.clone(),
                     registry,

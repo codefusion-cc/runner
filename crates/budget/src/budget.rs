@@ -20,6 +20,10 @@ pub struct Turn {
     /// takes jobs and under the limits in force (the in-use ones while the person is there), never as a job that is
     /// already the Mac's. Waiting, it is passed over while it does not fit so, and those behind it go on.
     pub refusable: bool,
+    /// A job of a scale set the owner put first (the Runner's `first_labels`): short and light, such as the plan and
+    /// apply of a host's infrastructure. It goes before every other job that waits, and it may take one machine of
+    /// its size beyond the owner's counts ([`Budget::claim_first`]), so it never waits for a slot behind them.
+    pub first: bool,
 }
 
 /// One assigned job that waits for room.
@@ -543,9 +547,7 @@ impl Budget {
     /// [`Settings::reservation_ttl`] unless [`Budget::confirm`] comes first.
     pub fn claim(&mut self, now: Now, size: Size) -> Result<Grant, Refusal> {
         self.fits(now, size)?;
-        let expires = now.elapsed.plus(self.settings.reservation_ttl);
-        let slot = self.next_id();
-        Ok(self.insert(slot, size, Some(expires), Origin::Claimed))
+        Ok(self.reserved(now, size))
     }
 
     /// Takes a job that GitHub assigned without asking: a poll with spare capacity can get one while the Mac is
@@ -574,9 +576,12 @@ impl Budget {
             return Assigned::Never(never);
         }
         let slot = self.next_id();
-        let fits = self
-            .in_turn(now, size)
-            .and_then(|()| self.waiter_fits(now, size, &turn));
+        let in_turn = if turn.first {
+            self.first_in_turn(now)
+        } else {
+            self.in_turn(now, size)
+        };
+        let fits = in_turn.and_then(|()| self.waiter_fits(now, size, &turn));
         match fits {
             Ok(()) => {
                 self.started(&turn);
@@ -600,14 +605,16 @@ impl Budget {
         }
     }
 
-    /// The jobs that wait, in the order they start: first those of the size room is made for
-    /// ([`Budget::make_room`]); then those that waited [`DEFER_LIMIT`] or longer, oldest first; then the urgent ones
+    /// The jobs that wait, in the order they start: first those put first ([`Turn::first`]), oldest first; then those
+    /// of the size room is made for ([`Budget::make_room`]); then those that waited [`DEFER_LIMIT`] or longer, oldest
+    /// first; then the urgent ones
     /// ([`Turn::urgent`]); then the rest. Within the urgent ones and within the rest, the repository that started a
     /// job least recently goes first, then the job that came first. A job the settings have since ruled out is not
     /// in it: it holds nobody up.
     ///
-    /// No job waits for ever while room is made for no size: each one that waits reaches the group of the overdue
-    /// after [`DEFER_LIMIT`], and nothing that comes later goes before it then, unless the host itself keeps it
+    /// No job waits for ever while room is made for no size and no job put first keeps coming: each one that waits
+    /// reaches the group of the overdue after [`DEFER_LIMIT`], and nothing that comes later goes before it then but a
+    /// job put first, unless the host itself keeps it
     /// out ([`Budget::holds_up`]): then those behind start while it keeps its place, and it holds them up again
     /// once only our jobs are in its way. Room is made for as long as the caller says.
     pub fn line(&self, now: Now) -> Vec<SlotId> {
@@ -624,11 +631,12 @@ impl Budget {
                 let waiter = &self.waiting[index];
                 let overdue = now.elapsed.since(waiter.since) >= DEFER_LIMIT;
                 let made = self.making_room == Some(waiter.size);
-                let (kind, repo) = match (made, overdue, waiter.turn.urgent) {
-                    (true, _, _) => (0, None),
-                    (false, true, _) => (1, None),
-                    (false, false, true) => (2, Some(last.get(&waiter.turn.repo).copied())),
-                    (false, false, false) => (3, Some(last.get(&waiter.turn.repo).copied())),
+                let (kind, repo) = match (waiter.turn.first, made, overdue, waiter.turn.urgent) {
+                    (true, ..) => (0, None),
+                    (false, true, _, _) => (1, None),
+                    (false, false, true, _) => (2, None),
+                    (false, false, false, true) => (3, Some(last.get(&waiter.turn.repo).copied())),
+                    (false, false, false, false) => (4, Some(last.get(&waiter.turn.repo).copied())),
                 };
                 (kind, repo, index)
             })
@@ -675,6 +683,31 @@ impl Budget {
         let reading = self.takes_jobs(now)?;
         self.in_turn(now, size)?;
         self.admits(reading, profile_for(&self.settings, Some(reading)), size)
+    }
+
+    /// [`Budget::claim`] for a job put first ([`Turn::first`]): it goes before the assigned jobs that wait, but
+    /// those put first, and past room made for another size, and it may take one machine of its size beyond the
+    /// owner's counts ([`Budget::fits_first`]).
+    pub fn claim_first(&mut self, now: Now, size: Size) -> Result<Grant, Refusal> {
+        self.fits_first(now, size)?;
+        Ok(self.reserved(now, size))
+    }
+
+    /// A slot of `size` reserved now, which runs out after [`Settings::reservation_ttl`] unless confirmed.
+    fn reserved(&mut self, now: Now, size: Size) -> Grant {
+        let expires = now.elapsed.plus(self.settings.reservation_ttl);
+        let slot = self.next_id();
+        self.insert(slot, size, Some(expires), Origin::Claimed)
+    }
+
+    /// Whether [`Budget::claim_first`] would grant a slot of `size` now. The cap, the CPUs, CI's memory and the most
+    /// machines each count one machine of `size` more than the settings say, so a job put first never waits for a
+    /// slot behind the others; the memory the Mac keeps for itself (the floor), its health, the holds and the person
+    /// being there count as for any claim. Nothing that runs is stopped for it.
+    pub fn fits_first(&self, now: Now, size: Size) -> Result<(), Refusal> {
+        let reading = self.takes_jobs(now)?;
+        self.first_in_turn(now)?;
+        self.admits_first(reading, profile_for(&self.settings, Some(reading)), size)
     }
 
     /// The job for a reserved slot arrived: the reservation no longer runs out. Confirming twice is fine (GitHub
@@ -866,16 +899,17 @@ impl Budget {
     fn assigned_fits(&self, now: Now, size: Size) -> Result<(), Refusal> {
         let reading = self.health(now)?;
         self.made_for(size)?;
-        let limits = Profile {
-            floor_bytes: profile_for(&self.settings, Some(reading)).floor_bytes,
-            ..self.settings.away
-        };
-        self.admits(reading, &limits, size)
+        self.admits(reading, &self.assigned_limits(reading), size)
     }
 
     /// Whether a job of this turn may start now: an assigned one as [`Budget::assigned_fits`] says, one that may be
     /// turned away ([`Turn::refusable`]) as a claim would be, under the limits in force.
     fn waiter_fits(&self, now: Now, size: Size, turn: &Turn) -> Result<(), Refusal> {
+        if turn.first {
+            // Room made for another size holds back none put first: it is short and goes first.
+            let reading = self.health(now)?;
+            return self.admits_first(reading, &self.assigned_limits(reading), size);
+        }
         if !turn.refusable {
             return self.assigned_fits(now, size);
         }
@@ -893,6 +927,43 @@ impl Budget {
             &self.charges(),
             size,
         )
+    }
+
+    /// [`Budget::admits`] with one machine of `size` more allowed than the counts say: the cap, the CPUs, CI's memory
+    /// and the most machines. The floor and the memory the Mac has are not raised.
+    fn admits_first(&self, reading: &HostReading, limits: &Profile, size: Size) -> Result<(), Refusal> {
+        let (settings, limits) = self.raised(limits, size);
+        admit(&settings, &limits, reading.available_bytes, &self.charges(), size)
+    }
+
+    /// The settings and limits with room for one machine of `size` more.
+    fn raised(&self, limits: &Profile, size: Size) -> (Settings, Profile) {
+        let mut settings = self.settings.clone();
+        settings.max_machines = settings.max_machines.map(|cap| cap.saturating_add(1));
+        settings.ci_bytes = settings
+            .ci_bytes
+            .map(|bytes| bytes.saturating_add(self.settings.host_bytes(size)));
+        let limits = Profile {
+            cap_bytes: limits.cap_bytes.saturating_add(size.vm_bytes()),
+            cpus: limits.cpus.saturating_add(self.settings.vcpus_of(size)),
+            ..*limits
+        };
+        (settings, limits)
+    }
+
+    /// The limits an assigned job starts under: the widest cap and CPUs the Mac has, and the floor in force.
+    fn assigned_limits(&self, reading: &HostReading) -> Profile {
+        Profile {
+            floor_bytes: profile_for(&self.settings, Some(reading)).floor_bytes,
+            ..self.settings.away
+        }
+    }
+
+    /// Whether a job put first ([`Turn::first`]) may go before what waits: only the jobs put first that wait and hold
+    /// up those behind them go before it.
+    fn first_in_turn(&self, now: Now) -> Result<(), Refusal> {
+        self.held_up_by(now, |waiter| waiter.turn.first)
+            .map_or(Ok(()), Err)
     }
 
     /// Whether a slot of `size` may go before what waits: room made for another size is why it may not, more than
@@ -916,10 +987,16 @@ impl Budget {
     /// Nor does one that the host itself keeps out ([`Budget::holds_up`]).
     fn assigned_first(&self, now: Now, size: Option<Size>) -> Option<Refusal> {
         let made = size.filter(|&size| self.making_room == Some(size));
+        self.held_up_by(now, |waiter| made.is_none_or(|made| waiter.size == made))
+    }
+
+    /// How many of the waiting jobs that `counts` takes go first: those the settings still run and that hold up
+    /// those behind them ([`Budget::holds_up`]).
+    fn held_up_by(&self, now: Now, counts: impl Fn(&Waiter) -> bool) -> Option<Refusal> {
         let waiting = self
             .waiting
             .iter()
-            .filter(|waiter| made.is_none_or(|made| waiter.size == made))
+            .filter(|waiter| counts(waiter))
             .filter(|waiter| self.settings.can_run(waiter.size).is_ok())
             .filter(|waiter| self.holds_up(now, waiter))
             .count();
@@ -940,10 +1017,7 @@ impl Budget {
         let limits = if waiter.turn.refusable {
             *profile_for(&self.settings, Some(reading))
         } else {
-            Profile {
-                floor_bytes: profile_for(&self.settings, Some(reading)).floor_bytes,
-                ..self.settings.away
-            }
+            self.assigned_limits(reading)
         };
         // What our machines hold of the host's memory comes back when they end. One nobody measured yet counts with
         // all it may hold: it may already hold it (one adopted after a restart, one that just started), and

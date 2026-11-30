@@ -88,6 +88,9 @@ pub struct ServePolicy {
     pub host_labels: Vec<String>,
     /// The host labels it keeps itself for: when not empty, only a set that asks for one of them is served.
     pub only_labels: Vec<String>,
+    /// Labels whose scale sets' jobs go first ([`crate::first`]): before every other job in line, with room for one
+    /// machine of their size beyond the counts. Empty: none does.
+    pub first_labels: Vec<String>,
     /// A trusted host's rules (`cf_trusted`): it serves their repository alone, with no scale set but one Actions
     /// runner of the label `trusted` at a time, and its machines refuse every job the rules do not accept. None on a
     /// shared host.
@@ -103,6 +106,7 @@ impl Default for ServePolicy {
             docker_max_jobs: 1,
             host_labels: Vec::new(),
             only_labels: Vec::new(),
+            first_labels: Vec::new(),
             trusted: None,
         }
     }

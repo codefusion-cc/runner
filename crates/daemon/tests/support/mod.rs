@@ -467,6 +467,7 @@ pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
             machine: MACHINE.into(),
             size: SIZE,
             docker,
+            first_labels: vec![],
         },
         parts.session.clone(),
         SetRegistry::of_set(parts.client.clone(), parts.set.id),
