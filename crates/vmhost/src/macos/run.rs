@@ -127,6 +127,22 @@ fn claim(
     written
 }
 
+/// Writes the machine's process into the job's folder, or fails the job: the machine is then killed by the caller.
+fn name_machine(
+    folder: &Path,
+    process: Option<Owner>,
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), RunError> {
+    let path = folder.join(MACHINE_FILE);
+    match process {
+        Some(process) => write(&path, process.label().as_bytes())
+            .map_err(|error| RunError::Io(path.display().to_string(), error)),
+        None => Err(RunError::MacOs(
+            "the machine's process cannot be found, which its job's folder must name".into(),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_in(
     vmm: &dyn Vmm,
@@ -261,8 +277,13 @@ fn run_in(
             return Ok(state);
         }
     };
-    if let Some(process) = vm.process() {
-        let _ = write_private(&folder.join(MACHINE_FILE), process.label().as_bytes());
+    // A machine its folder does not name is one neither the sweep nor `clear_job` could end once this is gone.
+    if let Err(error) = name_machine(folder, vm.process(), write_private) {
+        vm.kill();
+        drop(vm);
+        done.store(true, Ordering::Relaxed);
+        let _ = fs::remove_file(&state_path);
+        return Err(error);
     }
     let boot_ms = Some(started.elapsed().as_millis() as u64);
     let running = Instant::now();
@@ -412,6 +433,25 @@ fn share_job(share: &Path, workload: &mut Workload) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine the folder cannot name fails the job, whether its process is unknown or the write fails.
+    #[test]
+    fn a_machine_that_cannot_be_named_fails_the_job() {
+        let dir = std::env::temp_dir();
+        let me = Owner::this().expect("this process");
+        let wrote = std::cell::Cell::new(false);
+        let write = |_: &Path, _: &[u8]| {
+            wrote.set(true);
+            Ok(())
+        };
+        assert!(name_machine(&dir, Some(me), write).is_ok());
+        assert!(wrote.get());
+        assert!(name_machine(&dir, None, |_, _| Ok(())).is_err());
+        let full = name_machine(&dir, Some(me), |_, _| {
+            Err(std::io::Error::other("the disk is full"))
+        });
+        assert!(full.unwrap_err().to_string().contains("the disk is full"));
+    }
 
     /// A folder with no owner in it would be taken for one a stopped Runner left, and removed under the running job.
     #[test]

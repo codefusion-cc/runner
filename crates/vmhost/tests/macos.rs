@@ -982,3 +982,25 @@ fn a_guest_flooding_its_console_is_ended() {
     );
     assert!(!job.store.job("job-1").exists(), "the job's folder is left");
 }
+
+/// A machine whose process cannot be named in the job's folder is one neither the sweep nor `clear_job` could end
+/// once its vm-host is gone: it is killed at once and the job fails, as one whose owner cannot be written does.
+#[test]
+fn a_machine_whose_process_cannot_be_found_is_killed_and_the_job_fails() {
+    let job = job();
+    let vmm = FakeVmm::new([Script::Machine {
+        powers_off_after: None,
+        heeds_request: true,
+        stop: Stop::Obeys,
+    }]);
+    vmm.run_in(None);
+    let started = Instant::now();
+    let failed = job.run(&vmm, Duration::from_secs(20), &AtomicBool::new(false));
+    assert!(started.elapsed() < Duration::from_secs(5), "ran on");
+    let error = failed.expect_err("a job whose machine cannot be named");
+    assert!(error.to_string().contains("machine"), "{error}");
+    assert_eq!(vmm.kills(), 1);
+    assert!(!job.store.job("job-1").exists(), "the job's folder is left");
+    assert!(!job.layout.state("job-1").exists(), "the state is left");
+    assert!(!job.layout.socket("job-1").exists());
+}

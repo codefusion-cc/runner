@@ -108,7 +108,8 @@ impl FakeVmm {
         self.kills.load(Ordering::SeqCst)
     }
 
-    /// The process each machine of this monitor runs in from now on ([`Vm::process`]); `None`, the start, for none.
+    /// The process each machine of this monitor runs in from now on ([`Vm::process`]), from the start this one;
+    /// `None` for one that cannot be found.
     pub fn run_in(&self, process: Option<Owner>) {
         *self.process.lock().unwrap() = process;
     }
@@ -138,6 +139,7 @@ impl FakeVmm {
     pub fn new(scripts: impl IntoIterator<Item = Script>) -> Self {
         Self {
             scripts: Mutex::new(scripts.into_iter().collect()),
+            process: Arc::new(Mutex::new(Owner::this())),
             ..Self::default()
         }
     }
