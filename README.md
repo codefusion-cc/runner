@@ -254,8 +254,8 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
 - `store`: an absolute folder on an APFS volume, which may be another volume than `state_dir`'s. It holds
   `images/<version>/` and each running job's `jobs/<job>/`. The disk settings hold for its volume too: each clone
   may grow to its image's whole size, so a macOS job starts only with that much free above the hold, besides what
-  running ones may still grow by, and its vm-host reports the blocks its clones take, so the job that fills the
-  volume is the one stopped.
+  running ones may still grow by, and its vm-host reports the blocks its clones own (APFS's private size, not those
+  still shared with the image), so the job that fills the volume is the one stopped.
 - `image`: the image every macOS job runs. `image_sha256`: the SHA-256 of that image's `manifest.json`, which names
   every other file's: the owner's word for which image it is. `max_jobs`: 1 or 2 (1).
 - `cpus`: each macOS machine's vCPUs, whatever its size: from 2 to the CPUs CI may use on the host (`ci_cpus`, or
