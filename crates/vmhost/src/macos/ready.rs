@@ -17,6 +17,9 @@ pub struct MacOsSettings {
     pub store: PathBuf,
     /// The installed image every macOS job runs.
     pub image: String,
+    /// The SHA-256 of that image's `manifest.json`, which names every other file's: the owner's word for which
+    /// image this is, which an install and every look check.
+    pub image_sha256: String,
     /// How many macOS machines run at once: 1 or 2.
     pub max_jobs: usize,
 }
@@ -53,8 +56,8 @@ pub fn volume_mounted(path: &Path, volumes: &Path) -> Result<(), String> {
 }
 
 /// Whether a macOS job can start here now, and the image it would run: the store's volume is mounted, the store is
-/// there and the Runner user's alone (0700), the image is installed and verified, and its macOS is no newer than
-/// `host`'s. The error says what is missing, in words for the console.
+/// there and the Runner user's alone (0700), the image is installed and verified with the manifest the settings
+/// name, and its macOS is no newer than `host`'s. The error says what is missing, in words for the console.
 pub fn check(settings: &MacOsSettings, volumes: &Path, host: Option<&str>) -> Result<Manifest, String> {
     volume_mounted(&settings.store, volumes)?;
     let store = MacStore::new(&settings.store);
@@ -68,7 +71,7 @@ pub fn check(settings: &MacOsSettings, volumes: &Path, host: Option<&str>) -> Re
             settings.store.display()
         ));
     }
-    let manifest = store.installed(&settings.image)?;
+    let manifest = store.installed_as(&settings.image, &settings.image_sha256)?;
     not_newer_than_host(&manifest.macos_version, host)?;
     Ok(manifest)
 }

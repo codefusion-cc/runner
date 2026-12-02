@@ -35,9 +35,10 @@ const VERIFIED: &str = "verified";
 /// A manifest is small; one larger than this is no manifest.
 const MANIFEST_MAX: u64 = 64 << 10;
 
-/// What a macOS image is, as its `manifest.json` says.
+/// What a macOS image is, as its `manifest.json` says. The settings name the manifest by its SHA-256, which makes it
+/// and every file it names the owner's. Other fields are read past: the IPSW's hash an image builder writes is
+/// nothing an install here can check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// The image's version, the name it is installed under.
     pub version: String,
@@ -45,8 +46,6 @@ pub struct Manifest {
     pub macos_version: String,
     /// Its build, such as `25G83`.
     pub macos_build: String,
-    /// The SHA-256 of the IPSW it was installed from.
-    pub ipsw_sha256: String,
     /// The version of GitHub's Actions runner baked into it.
     pub runner_version: String,
     /// Every file of the image but the manifest, by name.
@@ -63,7 +62,8 @@ pub struct FileEntry {
     pub size: u64,
 }
 
-fn is_sha256(text: &str) -> bool {
+/// Whether a text is a SHA-256 as manifests and settings write one: 64 lowercase hex digits.
+pub fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -90,9 +90,6 @@ impl Manifest {
                 "{MANIFEST}: macos_build and runner_version are plain names"
             ));
         }
-        if !is_sha256(&manifest.ipsw_sha256) {
-            return Err(format!("{MANIFEST}: ipsw_sha256 is not 64 lowercase hex digits"));
-        }
         let named: Vec<&str> = manifest.files.keys().map(String::as_str).collect();
         let mut wanted = IMAGE_FILES.to_vec();
         wanted.sort_unstable();
@@ -108,6 +105,18 @@ impl Manifest {
         }
         Ok(manifest)
     }
+}
+
+/// Refuses a manifest whose SHA-256 is not the one the settings name (`macos.image_sha256`).
+fn named(bytes: &[u8], wanted: &str) -> Result<(), String> {
+    let found = hex(&Sha256::digest(bytes));
+    if found != wanted {
+        return Err(format!(
+            "this {MANIFEST} has the SHA-256 {found}, and the settings' macos.image_sha256 names {wanted}: the image \
+             is not the one the settings name"
+        ));
+    }
+    Ok(())
 }
 
 /// A macOS version as numbers: `26.6.2` is `[26, 6, 2]`, and a missing part is 0.
@@ -248,15 +257,29 @@ impl MacStore {
         Ok(manifest)
     }
 
-    /// Installs the bundle in `bundle` as `version`: refuses a bundle with a file the manifest does not name, one
+    /// [`MacStore::installed`], and its manifest the one the settings name by its SHA-256.
+    pub fn installed_as(&self, version: &str, manifest_sha256: &str) -> Result<Manifest, String> {
+        let manifest = self.installed(version)?;
+        named(&read_small(&self.image(version).join(MANIFEST))?, manifest_sha256)?;
+        Ok(manifest)
+    }
+
+    /// Installs the bundle in `bundle` as `version`, its manifest the one whose SHA-256 is `manifest_sha256`: refuses a bundle with a file the manifest does not name, one
     /// it names missing, anything that is not a plain file (a link, a folder), a version other than its manifest's
     /// and an image newer than `host`'s macOS. Each file is cloned into the store when it is on the same volume and
     /// copied otherwise, its bytes hashed in the store, so what is checked is what stays. One install at a time.
-    pub fn install(&self, bundle: &Path, version: &str, host: Option<&str>) -> Result<Installed, String> {
+    pub fn install(
+        &self,
+        bundle: &Path,
+        version: &str,
+        manifest_sha256: &str,
+        host: Option<&str>,
+    ) -> Result<Installed, String> {
         if !cf_image::store::is_version(version) {
             return Err(format!("{version:?} is not a version an image may have"));
         }
         let manifest_bytes = read_small(&bundle.join(MANIFEST))?;
+        named(&manifest_bytes, manifest_sha256)?;
         let manifest = Manifest::parse(&manifest_bytes)?;
         if manifest.version != version {
             return Err(format!(
@@ -434,6 +457,11 @@ fn clone(from: &Path, to: &Path) -> bool {
     false
 }
 
+/// Bytes in lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The SHA-256 of what `from` holds, in hex, written on to `out` when there is one.
 fn hash(mut from: fs::File, mut out: Option<fs::File>) -> Result<String, String> {
     let mut digest = Sha256::new();
@@ -452,9 +480,5 @@ fn hash(mut from: fs::File, mut out: Option<fs::File>) -> Result<String, String>
     if let Some(out) = out {
         out.sync_all().map_err(|error| error.to_string())?;
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex(&digest.finalize()))
 }

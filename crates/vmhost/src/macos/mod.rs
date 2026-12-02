@@ -19,7 +19,7 @@ pub use ready::{APPLE_LIMIT, MacOsSettings, VOLUMES, check, volume_mounted};
 pub use run::{MacWaits, blocked_networks, run_macos};
 pub use store::{
     AUX, DISK, FileEntry, HARDWARE_MODEL, IMAGE_FILES, Installed, MANIFEST, MacStore, Manifest, host_version,
-    not_newer_than_host, parse_version,
+    is_sha256, not_newer_than_host, parse_version,
 };
 pub use sweep::{MACHINE_FILE, OWNER_FILE, clear_job, remove_job_folder, sweep};
 

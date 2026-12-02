@@ -183,6 +183,9 @@ pub struct MacOsConfig {
     pub store: PathBuf,
     /// The installed macOS image every macOS job runs (`codefusion-runner macos-image install`).
     pub image: String,
+    /// The SHA-256 of that image's `manifest.json` (`shasum -a 256 manifest.json`), 64 lowercase hex digits: an
+    /// install of a bundle whose manifest is another is refused, and so is a store that holds another.
+    pub image_sha256: String,
     /// The most macOS jobs at once: 1 or 2, Apple's limit; left out for 1.
     #[serde(default = "macos_max_jobs")]
     pub max_jobs: usize,
@@ -194,6 +197,7 @@ impl MacOsConfig {
         cf_vmhost::macos::MacOsSettings {
             store: self.store.clone(),
             image: self.image.clone(),
+            image_sha256: self.image_sha256.clone(),
             max_jobs: self.max_jobs,
         }
     }
@@ -212,6 +216,12 @@ impl MacOsConfig {
         }
         if !cf_image::store::is_version(&self.image) {
             return Err(format!("macos.image: `{}` is no version", self.image));
+        }
+        if !cf_vmhost::macos::is_sha256(&self.image_sha256) {
+            return Err(
+                "macos.image_sha256: the SHA-256 of the image's manifest.json, 64 lowercase hex digits"
+                    .into(),
+            );
         }
         if !(1..=cf_vmhost::macos::APPLE_LIMIT).contains(&self.max_jobs) {
             return Err("macos.max_jobs: 1 or 2; Apple runs two macOS machines on a Mac at most".into());
@@ -1091,6 +1101,7 @@ mod tests {
         v["macos"] = serde_json::json!({
             "store": "/Volumes/External/codefusion-runner/macos",
             "image": "v1",
+            "image_sha256": "ab".repeat(32),
         });
     }
 
@@ -1155,6 +1166,15 @@ mod tests {
         );
         refused(&|v| v["macos"]["image"] = "../v1".into(), "macos.image");
         refused(&|v| v["macos"]["image"] = "".into(), "macos.image");
+        refused(
+            &|v| v["macos"]["image_sha256"] = "AB".repeat(32).into(),
+            "macos.image_sha256",
+        );
+        refused(
+            &|v| v["macos"]["image_sha256"] = "ab".repeat(31).into(),
+            "macos.image_sha256",
+        );
+        refused(&|v| v["macos"]["image_sha256"] = "".into(), "macos.image_sha256");
         refused(&|v| v["macos"]["cache"] = true.into(), "unknown field `cache`");
         refused(
             &|v| {

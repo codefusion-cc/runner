@@ -247,7 +247,8 @@ after 10 s more, before the daemon's own kill. A machine that does not start (Ap
 else, an image this Mac cannot run) fails the job with the framework's reason, once.
 
 ```json
-"macos": { "store": "/Volumes/External/codefusion-runner/macos", "image": "v1", "max_jobs": 1 }
+"macos": { "store": "/Volumes/External/codefusion-runner/macos", "image": "v1",
+           "image_sha256": "<shasum -a 256 manifest.json>", "max_jobs": 1 }
 ```
 
 - `store`: an absolute folder on an APFS volume, which may be another volume than `state_dir`'s. It holds
@@ -255,9 +256,11 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   may grow to its image's whole size, so a macOS job starts only with that much free above the hold, besides what
   running ones may still grow by, and its vm-host reports the blocks its clones take, so the job that fills the
   volume is the one stopped.
-- `image`: the image every macOS job runs. `max_jobs`: 1 or 2 (1).
+- `image`: the image every macOS job runs. `image_sha256`: the SHA-256 of that image's `manifest.json`, which names
+  every other file's: the owner's word for which image it is. `max_jobs`: 1 or 2 (1).
 - The host adds `cf-macos-gpu` to its `labels` itself, and offers it only while the store's volume is mounted, the
-  store is the Runner user's alone (0700), and the image is installed, verified and no newer than the Mac's macOS.
+  store is the Runner user's alone (0700), and the image is installed, verified, the one `image_sha256` names and no
+  newer than the Mac's macOS.
   It looks every 30 seconds; while something is missing the console's report says what in `status.macosGpu`
   (`{"ok": false, "why": "the volume /Volumes/External of the macOS store is not mounted"}`, `{"ok": true, "image":
   "v1 (macOS 26.1)"}` once offered).
@@ -266,10 +269,11 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   the same for a job the moment it sees its vm-host gone.
 
 An image is a folder with `disk.img`, `aux.img`, `hardware-model.bin` and `manifest.json`: `{"version", "macos_version",
-"macos_build", "ipsw_sha256", "runner_version", "files": {"<name>": {"sha256", "size"}}}`. `macos-image install`
-clones each file into the store when the folder is on the same volume and copies it otherwise, checking its size
-and SHA-256 as it goes. It refuses a file the manifest does not name, one missing, a link, a mismatch and an image
-newer than the Mac. One install runs at a time.
+"macos_build", "runner_version", "files": {"<name>": {"sha256", "size"}}}`; other fields are read past.
+`macos-image install` refuses a manifest whose SHA-256 is not the settings' `image_sha256`, then clones each file
+into the store when the folder is on the same volume and copies it otherwise, checking its size and SHA-256 as it
+goes. It refuses a file the manifest does not name, one missing, a link, a mismatch and an image newer than the Mac.
+One install runs at a time.
 
 ```sh
 codefusion-runner macos-image install <folder> --version v1 --config <file>

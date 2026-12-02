@@ -23,6 +23,7 @@ fn settings(max_jobs: usize) -> MacOsSettings {
     MacOsSettings {
         store: PathBuf::from("/Volumes/External/codefusion-runner/macos"),
         image: "v1".into(),
+        image_sha256: "ab".repeat(32),
         max_jobs,
     }
 }

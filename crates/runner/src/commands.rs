@@ -180,7 +180,13 @@ fn macos_install(folder: &str, version: &str, config: &str) -> Result<(), String
         .macos
         .ok_or("the settings have no `macos`: name the store there first")?;
     volume_mounted(&macos.store, Path::new(VOLUMES))?;
-    match MacStore::new(&macos.store).install(Path::new(folder), version, host_version().as_deref())? {
+    let installed = MacStore::new(&macos.store).install(
+        Path::new(folder),
+        version,
+        &macos.image_sha256,
+        host_version().as_deref(),
+    )?;
+    match installed {
         Installed::New(manifest) => println!(
             "ok: macOS image {} (macOS {} {}) installed in {}",
             manifest.version,

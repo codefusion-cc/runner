@@ -7338,6 +7338,7 @@ async fn macos_runner(rig: &mut Rig, store: &std::path::Path, volumes: &std::pat
             config.policy.macos = Some(cf_vmhost::macos::MacOsSettings {
                 store,
                 image: "v1".into(),
+                image_sha256: sha256_hex(macos_manifest().as_bytes()),
                 max_jobs: 1,
             });
             config.macos_host = (volumes, Some("26.1".into()));
@@ -7353,26 +7354,44 @@ fn serves_macos(service: &TestService) -> bool {
         .any(|set| set.labels.iter().any(|label| label == "cf-macos-gpu"))
 }
 
-/// An installed macOS image `v1` in a store at `store`.
-fn install_macos_image(store: &std::path::Path) {
+fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
-    let bundle = store.with_file_name("bundle");
-    std::fs::create_dir_all(&bundle).expect("a bundle");
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The manifest of the macOS image `v1` [`install_macos_image`] installs.
+fn macos_manifest() -> String {
     let mut files = serde_json::Map::new();
     for name in cf_vmhost::macos::IMAGE_FILES {
         let bytes = format!("the bytes of {name}").into_bytes();
-        std::fs::write(bundle.join(name), &bytes).expect("a file");
-        let sha256: String = sha2::Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        files.insert(name.into(), json!({ "sha256": sha256, "size": bytes.len() }));
+        files.insert(
+            name.into(),
+            json!({ "sha256": sha256_hex(&bytes), "size": bytes.len() }),
+        );
     }
-    let manifest = json!({ "version": "v1", "macos_version": "26.0", "macos_build": "25A354",
-        "ipsw_sha256": "b".repeat(64), "runner_version": "2.330.0", "files": files });
-    std::fs::write(bundle.join("manifest.json"), manifest.to_string()).expect("a manifest");
+    json!({ "version": "v1", "macos_version": "26.0", "macos_build": "25A354",
+        "runner_version": "2.330.0", "files": files })
+    .to_string()
+}
+
+/// An installed macOS image `v1` in a store at `store`.
+fn install_macos_image(store: &std::path::Path) {
+    let bundle = store.with_file_name("bundle");
+    std::fs::create_dir_all(&bundle).expect("a bundle");
+    for name in cf_vmhost::macos::IMAGE_FILES {
+        std::fs::write(bundle.join(name), format!("the bytes of {name}")).expect("a file");
+    }
+    std::fs::write(bundle.join("manifest.json"), macos_manifest()).expect("a manifest");
     cf_vmhost::macos::MacStore::new(store)
-        .install(&bundle, "v1", Some("26.1"))
+        .install(
+            &bundle,
+            "v1",
+            &sha256_hex(macos_manifest().as_bytes()),
+            Some("26.1"),
+        )
         .expect("installed");
 }
 

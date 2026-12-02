@@ -57,12 +57,23 @@ fn bundle(dir: &Path, macos: &str) -> PathBuf {
     bundle
 }
 
+/// The SHA-256 of a bundle's manifest as it is now: the owner's word for it.
+fn sha_of(bundle: &Path) -> String {
+    hex(&fs::read(bundle.join(MANIFEST)).unwrap())
+}
+
+/// The SHA-256 of the manifest of the bundle [`installed`] installs.
+fn installed_sha() -> String {
+    let dir = tempfile::tempdir().unwrap();
+    sha_of(&bundle(dir.path(), "26.0"))
+}
+
 /// A store under `dir` with `v1` installed.
 fn installed(dir: &Path) -> MacStore {
     let store = MacStore::new(dir.join("store"));
     let bundle = bundle(dir, "26.0");
     assert!(matches!(
-        store.install(&bundle, "v1", HOST),
+        store.install(&bundle, "v1", &sha_of(&bundle), HOST),
         Ok(Installed::New(_))
     ));
     store
@@ -85,7 +96,8 @@ fn an_install_verifies_every_file_into_a_store_of_this_user_alone_and_a_second_c
     }
     let manifest = store.installed("v1").unwrap();
     assert_eq!(manifest.macos_version, "26.0");
-    let again = store.install(&dir.path().join("bundle"), "v1", HOST).unwrap();
+    let bundle = dir.path().join("bundle");
+    let again = store.install(&bundle, "v1", &sha_of(&bundle), HOST).unwrap();
     assert_eq!(again, Installed::Already(manifest));
     assert!(store.installed("v2").unwrap_err().contains("not installed"));
 }
@@ -96,7 +108,9 @@ fn refused(change: impl FnOnce(&Path), version: &str, host: Option<&str>, words:
     let bundle = bundle(dir.path(), "26.0");
     change(&bundle);
     let store = MacStore::new(dir.path().join("store"));
-    let error = store.install(&bundle, version, host).unwrap_err();
+    let error = store
+        .install(&bundle, version, &sha_of(&bundle), host)
+        .unwrap_err();
     assert!(error.contains(words), "{error:?} does not say {words:?}");
     assert!(store.installed(version).is_err());
     if store.images().exists() {
@@ -165,9 +179,10 @@ fn an_image_newer_than_the_hosts_macos_is_refused_and_one_as_new_is_not() {
     refused(|_| {}, "v1", None, "could not be read");
     let dir = tempfile::tempdir().unwrap();
     let store = MacStore::new(dir.path().join("store"));
+    let bundle = bundle(dir.path(), "26.0");
     assert!(
         store
-            .install(&bundle(dir.path(), "26.0"), "v1", Some("26.0"))
+            .install(&bundle, "v1", &sha_of(&bundle), Some("26.0"))
             .is_ok()
     );
 }
@@ -200,6 +215,7 @@ fn settings(store: &Path) -> MacOsSettings {
     MacOsSettings {
         store: store.to_path_buf(),
         image: "v1".into(),
+        image_sha256: installed_sha(),
         max_jobs: 1,
     }
 }
@@ -854,4 +870,39 @@ fn a_running_macos_job_says_what_its_clones_take_of_the_disk() {
     assert_eq!(said, blocks);
     assert!(said > 0);
     job.left_clean(&state);
+}
+
+/// The settings name the image by its manifest's SHA-256: an install of a bundle whose manifest is another refuses
+/// it, whatever else in it checks out, and a store whose installed manifest is another is not ready.
+#[test]
+fn an_image_is_installed_and_offered_only_when_its_manifest_is_the_one_the_settings_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = bundle(dir.path(), "26.0");
+    let store = MacStore::new(dir.path().join("store"));
+    let other = "0".repeat(64);
+    let error = store.install(&bundle, "v1", &other, HOST).unwrap_err();
+    assert!(
+        error.contains(&format!("manifest.json has the SHA-256 {}", sha_of(&bundle)))
+            && error.contains(&format!("macos.image_sha256 names {other}")),
+        "{error}"
+    );
+    assert!(store.installed("v1").is_err(), "a refused install left an image");
+    assert!(matches!(
+        store.install(&bundle, "v1", &sha_of(&bundle), HOST),
+        Ok(Installed::New(_))
+    ));
+
+    let volumes = dir.path().join("Volumes");
+    fs::create_dir_all(&volumes).unwrap();
+    let path = dir.path().join("store");
+    assert_eq!(
+        macos::check(&settings(&path), &volumes, HOST).unwrap().version,
+        "v1"
+    );
+    let named_other = MacOsSettings {
+        image_sha256: other.clone(),
+        ..settings(&path)
+    };
+    let error = macos::check(&named_other, &volumes, HOST).unwrap_err();
+    assert!(error.contains("not the one the settings name"), "{error}");
 }
