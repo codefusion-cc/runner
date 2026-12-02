@@ -59,7 +59,7 @@ pfctl -q -f "$rules" || off "pf refused the rules"
 pfctl -q -e 2>/dev/null
 pfctl -s info | grep -q 'Status: Enabled' || off "pf is not on"
 loaded=$(pfctl -sr 2>/dev/null | shasum -a 256)
-pfctl -sr 2>/dev/null | grep -q '^block drop out quick inet to <blocked>' || off "pf did not load the rules"
+pfctl -sr 2>/dev/null | grep -qx 'block drop out quick inet from any to <blocked>' || off "pf did not load the rules"
 
 # The folder is root's until the config is in it, so nothing can be planted in it on the way.
 install -d -o root -g wheel -m 700 /var/run/cf-job || off "no job folder"
