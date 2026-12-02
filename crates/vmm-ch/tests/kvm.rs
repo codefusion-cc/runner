@@ -93,6 +93,7 @@ mod linux {
             network: Network::None,
             console: base.path().join(format!("{name}.console")),
             layer_bytes: None,
+            macos: None,
         };
         let spec = |initramfs: &Path, name: &str| spec_of(&kernel, initramfs, name);
         let checks: [(&str, &Check); 6] = [
