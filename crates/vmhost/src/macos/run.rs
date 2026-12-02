@@ -25,16 +25,18 @@ use std::time::{Duration, Instant};
 /// How a macOS job is ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacWaits {
-    /// From asking the guest to shut down (the deadline, a stop) to stopping the machine by force.
+    /// From asking the guest to shut down at the deadline or on a cancel to stopping the machine by force. A stop
+    /// from the daemon gives the grace it names instead, no later than the deadline and this.
     pub request: Duration,
     /// From the forced stop to killing the framework's process.
     pub stop: Duration,
 }
 
 impl MacWaits {
-    /// The waits of a job under the Runner's `limits`: the guest gets a Linux job's grace to shut down, and the
-    /// machine a stop's slack to end once stopped. The daemon kills a vm-host it asked to stop only after the grace,
-    /// the slack and `limits.kill` more, which leaves the kill of a machine that hangs and the folder's removal time.
+    /// The waits of a job under the Runner's `limits`: the guest gets a Linux job's deadline grace to shut down, and
+    /// the machine a stop's slack to end once stopped. The daemon kills a vm-host it asked to stop only after the
+    /// grace, the slack and `limits.kill` more, which leaves the kill of a machine that hangs and the folder's removal
+    /// time.
     pub fn of(limits: &Limits) -> Self {
         Self {
             request: limits.deadline_grace,
@@ -50,7 +52,7 @@ const TICK: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone, Copy)]
 enum Ending {
     Running,
-    /// The guest was asked to shut down, at this time.
+    /// The guest was asked to shut down, until this time.
     Asked(StopReason, Instant),
     /// The machine was stopped by force, at this time: for a stop, or for a console past its cap.
     Stopped(Option<StopReason>, Instant),
@@ -192,14 +194,14 @@ fn run_in(
     };
     publish(&snapshot(Stage::Booting, None, None));
     let listener = bind_control(&socket_path, &state_path)?;
-    let (sender, asked) = mpsc::sync_channel::<StopReason>(16);
+    let (sender, asked) = mpsc::sync_channel::<(StopReason, Duration)>(16);
     let done = Arc::new(AtomicBool::new(false));
     control::serve(
         listener,
         published.clone(),
         move |event| {
-            if let Event::StopAsked { reason, .. } = event {
-                let _ = sender.try_send(reason);
+            if let Event::StopAsked { reason, grace } = event {
+                let _ = sender.try_send((reason, grace));
             }
         },
         done.clone(),
@@ -229,7 +231,7 @@ fn run_in(
     let stop_before = cancel
         .load(Ordering::Relaxed)
         .then_some(StopReason::Cancelled)
-        .or_else(|| asked.try_recv().ok());
+        .or_else(|| asked.try_recv().ok().map(|(reason, _)| reason));
     if let Some(reason) = stop_before {
         let state = snapshot(
             Stage::Ended,
@@ -306,32 +308,36 @@ fn run_in(
                 other => other,
             };
         }
-        let asked_now = if cancel.load(Ordering::Relaxed) {
-            Some(StopReason::Cancelled)
-        } else if running.elapsed() >= limits.deadline {
-            Some(StopReason::Timeout)
-        } else {
-            asked.try_recv().ok()
-        };
+        // The waits run out on the tick after the one that started them: a guest asked with no grace gets one look.
         ending = match ending {
-            Ending::Running => match asked_now {
-                Some(reason) => {
-                    if vm.request_stop().is_ok() {
-                        Ending::Asked(reason, now)
-                    } else {
-                        force(vm.as_ref(), Some(reason), now)
-                    }
-                }
-                None => Ending::Running,
-            },
-            Ending::Asked(reason, at) if now.duration_since(at) >= waits.request => {
-                force(vm.as_ref(), Some(reason), now)
-            }
+            Ending::Asked(reason, until) if now >= until => force(vm.as_ref(), Some(reason), now),
             Ending::Stopped(reason, at) if now.duration_since(at) >= waits.stop => {
                 vm.kill();
                 Ending::Killed(reason)
             }
             other => other,
+        };
+        let asked_now = if cancel.load(Ordering::Relaxed) {
+            Some((StopReason::Cancelled, waits.request))
+        } else if running.elapsed() >= limits.deadline {
+            Some((StopReason::Timeout, waits.request))
+        } else {
+            asked.try_recv().ok()
+        };
+        // As a Linux job's stop: the guest has the grace it was given, and no stop gives it longer than the deadline
+        // would have. The first reason is the job's; a later stop can only make the end sooner.
+        let latest = now.max(running + limits.deadline) + waits.request;
+        let until = asked_now.map(|(reason, grace)| (reason, (now + grace).min(latest)));
+        ending = match (ending, until) {
+            (Ending::Running, Some((reason, until))) => {
+                if vm.request_stop().is_ok() {
+                    Ending::Asked(reason, until)
+                } else {
+                    force(vm.as_ref(), Some(reason), now)
+                }
+            }
+            (Ending::Asked(reason, at), Some((_, sooner))) => Ending::Asked(reason, at.min(sooner)),
+            (other, _) => other,
         };
         let stage = match ending {
             Ending::Running => Stage::Running,

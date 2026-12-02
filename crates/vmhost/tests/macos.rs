@@ -1004,3 +1004,86 @@ fn a_machine_whose_process_cannot_be_found_is_killed_and_the_job_fails() {
     assert!(!job.layout.state("job-1").exists(), "the state is left");
     assert!(!job.layout.socket("job-1").exists());
 }
+
+/// A stop's grace is the guest's to shut down in, as a Linux job's is, not the vm-host's own wait: the daemon kills a
+/// vm-host it stopped after the grace it sent, and a machine stopped later would outlive its vm-host. A later stop
+/// that ends sooner wins.
+#[test]
+fn a_stop_gives_the_guest_the_grace_it_names() {
+    let ask = |layout: Layout, grace_ms: u64| {
+        std::thread::spawn(move || {
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_secs(5) {
+                let stop = Request::Stop {
+                    reason: StopReason::EvictedDisk,
+                    grace_ms,
+                };
+                if let Ok(state) = control::ask(&layout, "job-1", &stop, Duration::from_secs(1))
+                    && state.stage == Stage::Running
+                {
+                    return Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("never running");
+        })
+    };
+    let long = MacWaits {
+        request: Duration::from_secs(20),
+        stop: Duration::from_millis(300),
+    };
+    let run = |job: &Job, vmm: &FakeVmm| {
+        run_macos(
+            vmm,
+            &job.layout,
+            request("job-1", job.store.root()),
+            quick(Duration::from_secs(60)),
+            long,
+            HOST,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    let deaf = || {
+        FakeVmm::new([Script::Machine {
+            powers_off_after: None,
+            heeds_request: false,
+            stop: Stop::Obeys,
+        }])
+    };
+    for grace_ms in [0, 800] {
+        let job = job();
+        let vmm = deaf();
+        let asker = ask(job.layout.clone(), grace_ms);
+        let state = run(&job, &vmm);
+        let took = asker.join().unwrap().elapsed();
+        let grace = Duration::from_millis(grace_ms);
+        assert!(
+            took + Duration::from_millis(100) >= grace && took < grace + Duration::from_secs(2),
+            "a stop with {grace:?} of grace ended after {took:?}"
+        );
+        assert_eq!(ended(&state).0, End::EvictedDisk);
+        assert_eq!((vmm.requests(), vmm.stops()), (1, 1));
+        job.left_clean(&state);
+    }
+
+    // A stop with 10 seconds, then one with none: the sooner end holds, with the first stop's reason.
+    let job = job();
+    let vmm = deaf();
+    let first = ask(job.layout.clone(), 10_000);
+    let layout = job.layout.clone();
+    let second = std::thread::spawn(move || {
+        let at = first.join().unwrap();
+        let stop = Request::Stop {
+            reason: StopReason::Cancelled,
+            grace_ms: 0,
+        };
+        control::ask(&layout, "job-1", &stop, Duration::from_secs(1)).unwrap();
+        at
+    });
+    let state = run(&job, &vmm);
+    let took = second.join().unwrap().elapsed();
+    assert!(took < Duration::from_secs(3), "the sooner stop waited {took:?}");
+    assert_eq!(ended(&state).0, End::EvictedDisk);
+    job.left_clean(&state);
+}
