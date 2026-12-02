@@ -26,6 +26,14 @@ variable "runner_sha256" {
   type = string
 }
 
+variable "zstd_version" {
+  type = string
+}
+
+variable "zstd_sha256" {
+  type = string
+}
+
 source "tart-cli" "tart" {
   vm_base_name = var.base
   vm_name      = var.vm_name
@@ -64,6 +72,24 @@ build {
       "rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress /tmp/updates.txt",
       "xcode-select -p",
       "git --version",
+    ]
+  }
+
+  # zstd, which actions/cache and heimforge's hand-off action need, as on GitHub's Mac runners. Built from its
+  # pinned and checked release, since the image has no Homebrew.
+  provisioner "shell" {
+    inline = [
+      "set -e",
+      "cd /tmp",
+      "curl -fsSL -o zstd.tar.gz https://github.com/facebook/zstd/releases/download/v${var.zstd_version}/zstd-${var.zstd_version}.tar.gz",
+      "echo '${var.zstd_sha256}  zstd.tar.gz' | shasum -a 256 -c -",
+      "tar -xzf zstd.tar.gz",
+      "make -s -j4 -C zstd-${var.zstd_version}/programs zstd-release >/dev/null",
+      "sudo install -d -m 755 /usr/local/bin",
+      "sudo install -m 755 -o root -g wheel zstd-${var.zstd_version}/programs/zstd /usr/local/bin/zstd",
+      "sudo ln -sf zstd /usr/local/bin/unzstd && sudo ln -sf zstd /usr/local/bin/zstdcat",
+      "rm -rf /tmp/zstd.tar.gz /tmp/zstd-${var.zstd_version}",
+      "/usr/local/bin/zstd --version",
     ]
   }
 

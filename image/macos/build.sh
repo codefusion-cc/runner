@@ -14,6 +14,8 @@ TART_SHA256=a95dda214b5f676298430d665a8174992e6b300dd20c653385b60481ae819ddf
 PACKER_VERSION=1.16.3
 PACKER_SHA256=ff6184d8c9c633c177d6b6e96965cf735fdfb797d9401d14ab0d7644850a2e08
 RUNNER_VERSION=2.338.2
+ZSTD_VERSION=1.5.7
+ZSTD_SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
 RUNNER_SHA256=25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388
 
 WORK=${1:?usage: build.sh <work folder> [version]}
@@ -85,7 +87,7 @@ tart delete "$NAME" 2>/dev/null || true
 trap 'tart delete "$NAME" 2>/dev/null || true' EXIT
 say "stage 2: $NAME from $BASE"
 packer build -var "base=$BASE" -var "vm_name=$NAME" -var "runner_version=$RUNNER_VERSION" \
-  -var "runner_sha256=$RUNNER_SHA256" macos.pkr.hcl
+  -var "runner_sha256=$RUNNER_SHA256" -var "zstd_version=$ZSTD_VERSION" -var "zstd_sha256=$ZSTD_SHA256" macos.pkr.hcl
 
 say "bundle $VERSION"
 VM=$TART_HOME/vms/$NAME OUT=$WORK/bundles/$VERSION
