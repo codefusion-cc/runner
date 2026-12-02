@@ -77,6 +77,17 @@ fn no_options(args: &[String]) -> Result<()> {
 }
 
 fn build(root: &Path) -> Result<()> {
+    let entitlements = root.join("crates/runner/runner.entitlements");
+    // Read and tried before the long build: a host whose identity cannot sign learns it now.
+    let signer = if cfg!(target_os = "macos") {
+        Some(sign::Signer::prepare(
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            &entitlements,
+            &root.join("target/signing"),
+        )?)
+    } else {
+        None
+    };
     guest::build(root)?;
     if cfg!(target_os = "linux") {
         cloud_hypervisor::fetch(root)?;
@@ -89,16 +100,11 @@ fn build(root: &Path) -> Result<()> {
         "codefusion-runner",
     ]))?;
     let binary = root.join("target/release/codefusion-runner");
-    if !cfg!(target_os = "macos") {
+    let Some(signer) = signer else {
         println!("built {}", binary.display());
         return Ok(());
-    }
-    let identity = sign::identity_of(std::env::var_os("HOME").as_deref().map(Path::new))?;
-    let how = sign::sign(
-        identity.as_ref(),
-        &root.join("crates/runner/runner.entitlements"),
-        &binary,
-    )?;
+    };
+    let how = signer.sign(&entitlements, &binary)?;
     println!("built and {how} {}", binary.display());
     Ok(())
 }

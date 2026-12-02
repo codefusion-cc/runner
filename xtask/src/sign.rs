@@ -10,13 +10,16 @@
 //!  "keychain_password_file": "/path/to/password"}
 //! ```
 //!
-//! `keychain` and `keychain_password_file` are optional: a keychain that is already unlocked needs no password. A
-//! file that is there but cannot be read or used fails the build: falling back to ad hoc would bring the prompts back
-//! without a word.
+//! `keychain` and `keychain_password_file` are optional: a keychain that is already unlocked needs no password. The
+//! password file is this user's alone (mode 0600). A locked keychain is unlocked just for each `codesign` and locked
+//! again right after, so a build that is killed midway leaves it locked. A file that is there but cannot be read or
+//! used fails the build: falling back to ad hoc would bring the prompts back without a word.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use cf_secret::Secret;
 
 use crate::Result;
 
@@ -65,7 +68,16 @@ pub fn parse(text: &str) -> std::result::Result<Identity, String> {
     let text_of = |name: &str| -> std::result::Result<Option<String>, String> {
         match object.get(name) {
             None => Ok(None),
-            Some(serde_json::Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.clone())),
+            Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+                if text.trim() != text {
+                    Err(format!("`{name}` has spaces around it"))
+                } else if text.starts_with('-') {
+                    // `codesign --sign -` signs ad hoc: the prompts would come back with the build saying otherwise.
+                    Err(format!("`{name}` starts with `-`"))
+                } else {
+                    Ok(Some(text.clone()))
+                }
+            }
             Some(_) => Err(format!("`{name}` is not a non-empty string")),
         }
     };
@@ -107,40 +119,197 @@ pub fn codesign_args(identity: Option<&Identity>, entitlements: &Path, binary: &
     args
 }
 
-/// Signs `binary`, after unlocking the identity's keychain when it names a password file. Says how it signed.
-pub fn sign(identity: Option<&Identity>, entitlements: &Path, binary: &Path) -> Result<&'static str> {
-    if let Some(identity) = identity {
-        unlock(identity)?;
-    }
-    crate::run_command(Command::new("codesign").args(codesign_args(identity, entitlements, binary)))?;
-    Ok(match identity {
-        None => "ad hoc signed",
-        Some(_) => "signed with the host's identity",
-    })
+/// What signs the build: ad hoc, or the host's identity.
+#[derive(Debug)]
+pub struct Signer {
+    identity: Option<Identity>,
+    password: Option<Secret<String>>,
 }
 
-fn unlock(identity: &Identity) -> Result<()> {
-    let (Some(keychain), Some(file)) = (&identity.keychain, &identity.keychain_password_file) else {
-        return Ok(());
-    };
-    let password = std::fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
-    let password = password.trim_end_matches(['\r', '\n']);
-    let status = Command::new("security")
-        .arg("unlock-keychain")
-        .arg("-p")
-        .arg(password)
-        .arg(keychain)
-        .status()?;
-    // Not `run_command`: its error prints the command, and the command holds the password.
-    if status.success() {
+impl Signer {
+    /// The signer `home`'s config names, tried on a copy of `/bin/echo` in `scratch`: a config, password or key that
+    /// cannot sign shows here, before the long build, not after it.
+    pub fn prepare(home: Option<&Path>, entitlements: &Path, scratch: &Path) -> Result<Signer> {
+        let identity = identity_of(home)?;
+        let password = match identity
+            .as_ref()
+            .and_then(|identity| identity.keychain_password_file.as_deref())
+        {
+            Some(file) => Some(password_in(file)?),
+            None => None,
+        };
+        let signer = Signer { identity, password };
+        let Some(identity) = &signer.identity else {
+            return Ok(signer);
+        };
+        std::fs::create_dir_all(scratch).map_err(|error| format!("{}: {error}", scratch.display()))?;
+        let check = scratch.join("signing-check");
+        std::fs::copy("/bin/echo", &check).map_err(|error| format!("{}: {error}", check.display()))?;
+        let tried = signer.sign(entitlements, &check);
+        let _ = std::fs::remove_file(&check);
+        tried.map_err(|error| {
+            format!(
+                "{error}; the identity `{}` cannot sign. Is it in the keychain, and does its key let codesign use it \
+                 without asking (`security set-key-partition-list -S apple-tool:,apple: -s <keychain>`)?",
+                identity.identity
+            )
+        })?;
+        Ok(signer)
+    }
+
+    /// Signs `binary` with the entitlements, the keychain unlocked for just this. Says how it signed.
+    pub fn sign(&self, entitlements: &Path, binary: &Path) -> Result<&'static str> {
+        let _relock = self.open_keychain()?;
+        crate::run_command(Command::new("codesign").args(codesign_args(
+            self.identity.as_ref(),
+            entitlements,
+            binary,
+        )))?;
+        Ok(match self.identity {
+            None => "ad hoc signed",
+            Some(_) => "signed with the host's identity",
+        })
+    }
+
+    /// Unlocks the named keychain when it is locked, returning what locks it again. One that is already unlocked
+    /// stays as its user left it.
+    fn open_keychain(&self) -> Result<Option<keychain::Relock>> {
+        let Some(path) = self
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.keychain.as_deref())
+        else {
+            return Ok(None);
+        };
+        if keychain::unlocked(path)? {
+            return Ok(None);
+        }
+        let Some(password) = &self.password else {
+            // codesign would ask for the password in a dialog nobody answers, and the update would hang.
+            return Err(format!(
+                "{} is locked and the config names no `keychain_password_file`",
+                path.display()
+            )
+            .into());
+        };
+        keychain::unlock(path, password.expose()).map(Some)
+    }
+}
+
+/// The keychain password in `file`, which must be this user's alone.
+fn password_in(file: &Path) -> Result<Secret<String>> {
+    let failed = |why: String| format!("{}: {why}", file.display());
+    let meta = std::fs::metadata(file).map_err(|error| failed(error.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(failed(format!("mode {mode:o} lets others read it; make it 0600")).into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    let text = std::fs::read_to_string(file).map_err(|error| failed(error.to_string()))?;
+    Ok(Secret::new(text.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+/// The keychain, through the Security framework in this process: the password goes on no command line, where the
+/// host's other processes could read it, and no dialog or terminal prompt can make the build wait.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    use security_framework::os::macos::keychain::SecKeychain;
+
+    use crate::Result;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path: *const std::ffi::c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainGetStatus(keychain: *mut c_void, status: *mut u32) -> i32;
+        fn SecKeychainLock(keychain: *mut c_void) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: *mut c_void);
+    }
+
+    /// Locks the keychain again when dropped, on every way out of the signing, a panic included.
+    pub struct Relock(PathBuf);
+
+    impl Drop for Relock {
+        fn drop(&mut self) {
+            // A keychain that stays unlocked is no reason to fail a build that signed, but the update log says so.
+            if let Err(error) = with_opened(&self.0, |opened| {
+                // SAFETY: `opened` is a keychain reference that lives through the call.
+                unsafe { SecKeychainLock(opened) }
+            }) {
+                eprintln!("{error}: the keychain could not be locked again");
+            }
+        }
+    }
+
+    pub fn unlocked(path: &Path) -> Result<bool> {
+        const UNLOCKED: u32 = 1;
+        let mut status = 0;
+        with_opened(path, |opened| {
+            // SAFETY: `opened` lives through the call and `status` is a valid out pointer.
+            unsafe { SecKeychainGetStatus(opened, &mut status) }
+        })?;
+        Ok(status & UNLOCKED != 0)
+    }
+
+    pub fn unlock(path: &Path, password: &str) -> Result<Relock> {
+        let _no_dialogs = SecKeychain::disable_user_interaction()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        SecKeychain::open(path)
+            .and_then(|mut opened| opened.unlock(Some(password)))
+            .map_err(|error| format!("{} could not be unlocked: {error}", path.display()))?;
+        Ok(Relock(path.to_owned()))
+    }
+
+    /// Runs `call` on the keychain at `path`, opened for it and released after. A status other than 0 is an error.
+    fn with_opened(path: &Path, call: impl FnOnce(*mut c_void) -> i32) -> Result<()> {
+        let name = CString::new(path.as_os_str().as_bytes())
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut opened = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated path and an out pointer that lives through the call.
+        let status = unsafe { SecKeychainOpen(name.as_ptr(), &mut opened) };
+        if status != 0 {
+            return Err(format!(
+                "{}: the keychain could not be opened (OSStatus {status})",
+                path.display()
+            )
+            .into());
+        }
+        let status = call(opened);
+        // SAFETY: `opened` came from SecKeychainOpen and is released once, here.
+        unsafe { CFRelease(opened) };
+        if status != 0 {
+            return Err(format!("{}: OSStatus {status}", path.display()).into());
+        }
         Ok(())
-    } else {
-        Err(unlock_failed(keychain, status).into())
     }
 }
 
-fn unlock_failed(keychain: &Path, status: std::process::ExitStatus) -> String {
-    format!("{} could not be unlocked ({status})", keychain.display())
+#[cfg(not(target_os = "macos"))]
+mod keychain {
+    use std::path::Path;
+
+    use crate::Result;
+
+    pub struct Relock;
+
+    pub fn unlocked(path: &Path) -> Result<bool> {
+        Err(format!("{}: a keychain is read on macOS only", path.display()).into())
+    }
+
+    pub fn unlock(path: &Path, _password: &str) -> Result<Relock> {
+        Err(format!("{}: a keychain is unlocked on macOS only", path.display()).into())
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +426,15 @@ mod tests {
                 r#"{"identity": "x", "keychain_password_file": "/p"}"#,
                 "`keychain_password_file` without `keychain`",
             ),
+            (r#"{"identity": "-"}"#, "`identity` starts with `-`"),
+            (
+                r#"{"identity": " Host Signing"}"#,
+                "`identity` has spaces around it",
+            ),
+            (
+                r#"{"identity": "x", "keychain": "-k"}"#,
+                "`keychain` starts with `-`",
+            ),
         ] {
             assert_eq!(parse(text).expect_err(text), why, "{text}");
         }
@@ -281,9 +459,11 @@ mod tests {
         std::fs::copy("/bin/echo", &binary).expect("a program to sign");
         let entitlements = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/runner/runner.entitlements");
         let home = tempfile::tempdir().expect("home");
-        let identity = identity_of(Some(home.path())).expect("no config");
+        let scratch = folder.path().join("scratch");
+        let signer = Signer::prepare(Some(home.path()), &entitlements, &scratch).expect("ad hoc");
+        assert!(!scratch.exists(), "ad hoc needs no check");
         assert_eq!(
-            sign(identity.as_ref(), &entitlements, &binary).expect("signs"),
+            signer.sign(&entitlements, &binary).expect("signs"),
             "ad hoc signed"
         );
         let shown = Command::new("codesign")
@@ -306,37 +486,176 @@ mod tests {
         );
     }
 
+    /// A home whose config names `keychain`, unlocked with the password in `password`.
+    #[cfg(target_os = "macos")]
+    fn home_with(keychain: &Path, password: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("home");
+        let file = home.path().join("password");
+        cf_secret::replace_private(&file, password.as_bytes()).expect("password");
+        let config = home.path().join(CONFIG);
+        std::fs::create_dir_all(config.parent().expect("folder")).expect("folder");
+        let text = serde_json::json!({
+            "identity": "Host Signing",
+            "keychain": keychain,
+            "keychain_password_file": file,
+        });
+        std::fs::write(config, text.to_string()).expect("config");
+        home
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_failed_unlock_fails_the_build_and_never_says_the_password() {
+    fn a_keychain_that_cannot_be_opened_stops_the_build_before_it_starts_and_never_says_the_password() {
         let folder = tempfile::tempdir().expect("folder");
-        let file = folder.path().join("password");
-        std::fs::write(&file, "never-in-a-log-7f3c\n").expect("password");
-        let identity = Identity {
-            identity: "Host Signing".into(),
-            keychain: Some(folder.path().join("missing.keychain-db")),
-            keychain_password_file: Some(file),
-        };
-        let error = sign(Some(&identity), Path::new("e"), &folder.path().join("b"))
+        let home = home_with(
+            &folder.path().join("missing.keychain-db"),
+            "never-in-a-log-7f3c\n",
+        );
+        let scratch = folder.path().join("scratch");
+        let error = Signer::prepare(Some(home.path()), Path::new("e"), &scratch)
             .expect_err("no such keychain")
             .to_string();
-        assert!(
-            error.contains("missing.keychain-db could not be unlocked"),
-            "{error}"
-        );
+        assert!(error.contains("missing.keychain-db: "), "{error}");
+        assert!(error.contains("cannot sign"), "{error}");
         assert!(!error.contains("never-in-a-log"), "{error}");
+        assert!(
+            !scratch.join("signing-check").exists(),
+            "the check copy is removed"
+        );
     }
 
     #[test]
-    fn a_missing_password_file_fails_the_build() {
-        let identity = Identity {
-            identity: "Host Signing".into(),
-            keychain: Some("/k".into()),
-            keychain_password_file: Some("/no/such/password-file".into()),
-        };
-        let error = sign(Some(&identity), Path::new("e"), Path::new("b"))
+    fn a_password_file_others_can_read_is_refused() {
+        let home = tempfile::tempdir().expect("home");
+        let file = home.path().join("password");
+        std::fs::write(&file, "pw").expect("password");
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o640)).expect("mode");
+        let config = home.path().join(CONFIG);
+        std::fs::create_dir_all(config.parent().expect("folder")).expect("folder");
+        let text =
+            serde_json::json!({"identity": "Host Signing", "keychain": "/k", "keychain_password_file": file});
+        std::fs::write(config, text.to_string()).expect("config");
+        let error = Signer::prepare(Some(home.path()), Path::new("e"), Path::new("s"))
+            .expect_err("readable by the group")
+            .to_string();
+        assert!(
+            error.ends_with("password: mode 640 lets others read it; make it 0600"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_missing_password_file_stops_the_build_before_it_starts() {
+        let home = tempfile::tempdir().expect("home");
+        let config = home.path().join(CONFIG);
+        std::fs::create_dir_all(config.parent().expect("folder")).expect("folder");
+        std::fs::write(
+            config,
+            r#"{"identity": "Host Signing", "keychain": "/k", "keychain_password_file": "/no/such/password-file"}"#,
+        )
+        .expect("config");
+        let error = Signer::prepare(Some(home.path()), Path::new("e"), Path::new("s"))
             .expect_err("no file")
             .to_string();
         assert!(error.starts_with("/no/such/password-file: "), "{error}");
+    }
+
+    /// An identity the keychain does not hold fails at the start, with how to let codesign use a key.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_identity_that_cannot_sign_stops_the_build_before_it_starts() {
+        let home = tempfile::tempdir().expect("home");
+        let config = home.path().join(CONFIG);
+        std::fs::create_dir_all(config.parent().expect("folder")).expect("folder");
+        std::fs::write(
+            &config,
+            r#"{"identity": "0123456789ABCDEF0123456789ABCDEF01234567"}"#,
+        )
+        .expect("config");
+        let entitlements = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/runner/runner.entitlements");
+        let scratch = home.path().join("scratch");
+        let error = Signer::prepare(Some(home.path()), &entitlements, &scratch)
+            .expect_err("no such identity")
+            .to_string();
+        assert!(
+            error.contains("the identity `0123456789ABCDEF0123456789ABCDEF01234567` cannot sign"),
+            "{error}"
+        );
+        assert!(error.contains("set-key-partition-list"), "{error}");
+        assert!(
+            !scratch.join("signing-check").exists(),
+            "the check copy is removed"
+        );
+    }
+
+    /// Run by hand on a host with its identity set up (`cargo test -p xtask -- --ignored host_identity`): the build
+    /// signs with the identity and the fixed identifier, leaves a keychain it unlocked locked again and one it found
+    /// unlocked unlocked, and refuses a locked one it has no password for.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs the host's signing identity"]
+    fn the_host_identity_signs_and_leaves_the_keychain_as_it_found_it() {
+        let home = std::env::var_os("HOME").expect("HOME");
+        let home = Path::new(&home);
+        let identity = identity_of(Some(home))
+            .expect("config")
+            .expect("an identity on this host");
+        let path = identity.keychain.clone().expect("its own keychain");
+        let password = password_in(
+            identity
+                .keychain_password_file
+                .as_deref()
+                .expect("a password file"),
+        )
+        .expect("pw");
+        let entitlements = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/runner/runner.entitlements");
+        let folder = tempfile::tempdir().expect("folder");
+        let binary = folder.path().join("program");
+        let build = |binary: &Path| {
+            std::fs::copy("/bin/echo", binary).expect("a program to sign");
+            let signer =
+                Signer::prepare(Some(home), &entitlements, &folder.path().join("scratch")).expect("prepared");
+            signer.sign(&entitlements, binary).expect("signs")
+        };
+
+        drop(keychain::unlock(&path, password.expose()).expect("unlocks"));
+        assert!(!keychain::unlocked(&path).expect("status"), "locked to start");
+        assert_eq!(build(&binary), "signed with the host's identity");
+        assert!(
+            !keychain::unlocked(&path).expect("status"),
+            "locked again after the build"
+        );
+        let shown = Command::new("codesign")
+            .arg("-dv")
+            .arg(&binary)
+            .output()
+            .expect("codesign -dv");
+        let shown = String::from_utf8_lossy(&shown.stderr);
+        assert!(shown.contains(&format!("Identifier={IDENTIFIER}")), "{shown}");
+        assert!(!shown.contains("Signature=adhoc"), "{shown}");
+
+        std::mem::forget(keychain::unlock(&path, password.expose()).expect("unlocks"));
+        assert_eq!(
+            build(&folder.path().join("again")),
+            "signed with the host's identity"
+        );
+        assert!(
+            keychain::unlocked(&path).expect("status"),
+            "an unlocked keychain stays unlocked"
+        );
+        drop(keychain::unlock(&path, password.expose()).expect("unlocks"));
+
+        let bare = tempfile::tempdir().expect("home");
+        let config = bare.path().join(CONFIG);
+        std::fs::create_dir_all(config.parent().expect("folder")).expect("folder");
+        let text = serde_json::json!({"identity": identity.identity, "keychain": path});
+        std::fs::write(config, text.to_string()).expect("config");
+        let error = Signer::prepare(Some(bare.path()), &entitlements, &folder.path().join("scratch"))
+            .expect_err("locked, no password")
+            .to_string();
+        assert!(
+            error.contains("is locked and the config names no `keychain_password_file`"),
+            "{error}"
+        );
     }
 }

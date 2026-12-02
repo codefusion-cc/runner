@@ -278,7 +278,12 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   A host that keeps a code-signing identity of its own (a self-signed one will do) names it in
   `~/.config/codefusion-runner/signing.json` (`{"identity", "keychain", "keychain_password_file"}`, the last two
   optional): `cargo xtask build`, and so each update, then signs with it and the identifier `cc.codefusion.runner`,
-  and one grant holds across updates. A config that cannot be used fails the build rather than signing ad hoc.
+  and one grant holds across updates. The build signs a test copy before compiling. A locked keychain is unlocked in
+  the build's own process (the password goes on no command line) for each `codesign` alone and locked right after; one
+  already unlocked stays so. Without `keychain`, the identity must be in a keychain that stays unlocked. The password
+  file must be mode 0600, and the key must let codesign use it without a dialog (`security set-key-partition-list -S
+  apple-tool:,apple: -s <keychain>`). A config, password or key that cannot sign fails the build at its start rather
+  than signing ad hoc.
 - At every look, whether the image passes or not, the Runner ends a macOS machine whose vm-host is gone (by its
   process, only while that very process runs) and removes that job's folder with its clones and registration, while
   the store is the Runner user's alone; the daemon does the same for a job the moment it sees its vm-host gone. A

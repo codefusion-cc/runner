@@ -2414,6 +2414,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "proptest",
+ "security-framework",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
