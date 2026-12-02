@@ -3,7 +3,7 @@
 //! Runner runs: a volume that is not there takes no job, and a job whose disk goes away mid-job ends.
 
 use crate::layout::{Layout, make_dir, private};
-use crate::volume::{FileSystem, VOLUMES, file_system, volume_mounted};
+use crate::volume::{FileSystem, VOLUMES, file_system, volume_mounted, volume_of};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -64,12 +64,13 @@ impl JobDisks {
         volume_mounted(dir, &self.volumes, WHAT)?;
         no_link_on_the_way(dir)?;
         // Before anything is made: a volume that is not APFS gets no folder, and says so rather than what its
-        // file system makes of modes.
-        #[cfg(target_os = "macos")]
-        fits(
-            dir,
-            self.nearest().and_then(|folder| file_system(&folder)).as_ref(),
-        )?;
+        // file system makes of modes. Off macOS the file system is not asked.
+        if cfg!(target_os = "macos") {
+            fits(
+                dir,
+                self.nearest().and_then(|folder| file_system(&folder)).as_ref(),
+            )?;
+        }
         for folder in [dir.clone(), self.run(), self.scratch()] {
             if !make && fs::symlink_metadata(&folder).is_err() {
                 continue;
@@ -90,7 +91,7 @@ impl JobDisks {
 
     /// The folder itself, or the nearest folder above it that is there, on its volume: never above the volume.
     fn nearest(&self) -> Option<PathBuf> {
-        let volume = crate::volume::volume_of(&self.dir, &self.volumes);
+        let volume = volume_of(&self.dir, &self.volumes);
         self.dir
             .ancestors()
             .take_while(|folder| volume.as_deref().is_none_or(|volume| folder.starts_with(volume)))
@@ -124,7 +125,6 @@ fn no_link_on_the_way(dir: &Path) -> Result<(), String> {
 
 /// Refuses a file system other than APFS, and one that ignores ownership, where every user is each file's owner.
 /// `found`: what macOS says of it, `None` when it would not say.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn fits(dir: &Path, found: Option<&FileSystem>) -> Result<(), String> {
     let Some(found) = found else {
         return Err(format!(
@@ -166,13 +166,8 @@ pub fn sweep(layout: &Layout) -> Vec<String> {
     let Ok(entries) = fs::read_dir(disks.run()) else {
         return said;
     };
-    let run = layout.run();
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let known = ["", ".json", ".sock", ".pid"]
-            .iter()
-            .any(|suffix| fs::symlink_metadata(run.join(format!("{name}{suffix}"))).is_ok());
-        if known {
+        if layout.knows(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let path = entry.path();

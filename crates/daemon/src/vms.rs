@@ -130,8 +130,6 @@ pub struct VmHosts {
     sweeping: Arc<AtomicBool>,
     /// The store of macOS jobs, whose folder of a job is cleared with the job ([`Vms::clean`]).
     macos_store: Option<PathBuf>,
-    /// The job disks' own folder, which each vm-host is told of (`--job-disk-dir`).
-    job_disks: Option<PathBuf>,
 }
 
 impl VmHosts {
@@ -148,15 +146,13 @@ impl VmHosts {
             swept: Arc::default(),
             sweeping: Arc::default(),
             macos_store: None,
-            job_disks: None,
         }
     }
 
     /// The same vm-hosts, whose Linux jobs have their folder and disk in `job_disks` in place of the state folder.
     pub fn with_job_disks(self, job_disks: Option<cf_vmhost::JobDisks>) -> VmHosts {
         VmHosts {
-            layout: self.layout.with_job_disks(job_disks.clone()),
-            job_disks: job_disks.map(|disks| disks.dir),
+            layout: self.layout.with_job_disks(job_disks),
             ..self
         }
     }
@@ -219,8 +215,8 @@ impl VmHosts {
             }
         };
         command.arg("vm").arg("--state-dir").arg(&self.state_dir);
-        if let Some(job_disks) = &self.job_disks {
-            command.arg("--job-disk-dir").arg(job_disks);
+        if let Some(disks) = self.layout.job_disks() {
+            command.arg("--job-disk-dir").arg(&disks.dir);
         }
         if let Some((socket, machine)) = &self.engine {
             command.arg("--engine").arg(socket).arg("--machine").arg(machine);
@@ -242,10 +238,6 @@ impl VmHosts {
             })
     }
 
-    fn spawned(&self, job: &str) -> PathBuf {
-        self.layout.run().join(format!("{job}.pid"))
-    }
-
     /// Writes down the process a job's vm-host was started as.
     fn note(&self, job: &str, pid: u32) -> std::io::Result<()> {
         cf_secret::private_dir(&self.layout.run())?;
@@ -255,7 +247,7 @@ impl VmHosts {
             mark: This::process(pid).and_then(|process| process.mark),
         };
         let spawned = serde_json::to_vec(&spawned).map_err(std::io::Error::other)?;
-        cf_secret::replace_private(&self.spawned(job), &spawned)
+        cf_secret::replace_private(&self.layout.spawned(job), &spawned)
     }
 
     /// The vm-host a Runner before started for the job and wrote down, when its process is still that one.
@@ -267,7 +259,7 @@ impl VmHosts {
 
     /// What was written down of the job's vm-host when it was started.
     fn note_of(&self, job: &str) -> Option<Spawned> {
-        serde_json::from_slice(&std::fs::read(self.spawned(job)).ok()?).ok()
+        serde_json::from_slice(&std::fs::read(self.layout.spawned(job)).ok()?).ok()
     }
 
     /// Whether the process `pid` that the job's state names is its vm-host: by the start written down for that
@@ -391,7 +383,7 @@ impl Vms for VmHosts {
         if let Err(error) = written {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(self.spawned(&request.job));
+            let _ = std::fs::remove_file(self.layout.spawned(&request.job));
             return Err(error);
         }
         // The vm-host is a session of its own and ends in its own time: only its exit is collected, on a thread
@@ -513,13 +505,12 @@ impl Vms for VmHosts {
             }
         }
         let _ = std::fs::remove_file(self.layout.socket(job));
-        let _ = std::fs::remove_dir_all(self.layout.job_dir(job));
         // A job's vm-host of before `job_disk_dir` was set made its folder, disk and all, in the state folder.
-        if self.job_disks.is_some() {
-            let _ = std::fs::remove_dir_all(self.layout.run().join(job));
+        for dir in [self.layout.job_dir(job), self.layout.state_job_dir(job)] {
+            let _ = std::fs::remove_dir_all(dir);
         }
         let _ = std::fs::remove_file(self.layout.state(job));
-        let _ = std::fs::remove_file(self.spawned(job));
+        let _ = std::fs::remove_file(self.layout.spawned(job));
         self.exited.lock().expect("exited").remove(job);
     }
 
@@ -772,7 +763,7 @@ mod tests {
         assert_eq!(vms.noted("j1"), Some(vm_host.id()));
         // A note that names another start of that number names no process to end.
         std::fs::write(
-            vms.spawned("j2"),
+            vms.layout.spawned("j2"),
             serde_json::to_vec(&Spawned {
                 pid: vm_host.id(),
                 at: now_s(),
@@ -1056,13 +1047,13 @@ mod tests {
         let vms = VmHosts::new(hanging(folder.path()), folder.path().join("state"));
         vms.start(&request("j1")).expect("started");
         let noted: Spawned =
-            serde_json::from_slice(&std::fs::read(vms.spawned("j1")).expect("a note")).expect("json");
+            serde_json::from_slice(&std::fs::read(vms.layout.spawned("j1")).expect("a note")).expect("json");
         assert_eq!(
             Some(&noted.pid),
             vms.children.lock().expect("children").get("j1"),
             "the note names the vm-host"
         );
-        let mode = std::fs::metadata(vms.spawned("j1"))
+        let mode = std::fs::metadata(vms.layout.spawned("j1"))
             .expect("the note")
             .permissions()
             .mode();
@@ -1082,7 +1073,7 @@ mod tests {
             Seen::Exited
         )));
         vms.clean("j1");
-        assert!(!vms.spawned("j1").exists());
+        assert!(!vms.layout.spawned("j1").exists());
         assert!(!left.exists(), "the machine's folder and its disk are gone");
         assert_eq!(vms.jobs(), Vec::<String>::new());
     }
@@ -1176,7 +1167,7 @@ mod tests {
         let long_ago = now_s() - 3600;
         write_state(&vms, &state("j1", later.id(), long_ago));
         std::fs::write(
-            vms.spawned("j2"),
+            vms.layout.spawned("j2"),
             serde_json::to_vec(&Spawned {
                 pid: later.id(),
                 at: long_ago,
@@ -1214,7 +1205,7 @@ mod tests {
         vms.kill("j1");
         std::fs::remove_file(vms.layout.state("j1")).expect("the state");
         std::fs::write(
-            vms.spawned("j1"),
+            vms.layout.spawned("j1"),
             serde_json::to_vec(&Spawned {
                 pid: me,
                 at: now_s(),

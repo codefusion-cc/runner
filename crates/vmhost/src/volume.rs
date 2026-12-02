@@ -8,7 +8,7 @@ pub const VOLUMES: &str = "/Volumes";
 
 /// The volume a path is on when it is under `volumes` (`/Volumes/<name>`), which must be mounted for the path to
 /// be what it says; `None` for a path on the Mac's own disk.
-pub fn volume_of(path: &Path, volumes: &Path) -> Option<PathBuf> {
+pub(crate) fn volume_of(path: &Path, volumes: &Path) -> Option<PathBuf> {
     let rest = path.strip_prefix(volumes).ok()?;
     match rest.components().next()? {
         Component::Normal(name) => Some(volumes.join(name)),
@@ -35,7 +35,7 @@ pub fn volume_mounted(path: &Path, volumes: &Path, of: &str) -> Result<(), Strin
 
 /// What macOS says of the file system a path is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileSystem {
+pub(crate) struct FileSystem {
     /// Its kind (`apfs`, `hfs`, `exfat`).
     pub name: String,
     /// Where it is mounted (`/Volumes/External`).
@@ -46,7 +46,7 @@ pub struct FileSystem {
 }
 
 /// The file system `path` is on; `None` when the system will not say, or off macOS, where it is not asked.
-pub fn file_system(path: &Path) -> Option<FileSystem> {
+pub(crate) fn file_system(path: &Path) -> Option<FileSystem> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt as _;

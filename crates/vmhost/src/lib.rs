@@ -50,4 +50,3 @@ pub use layout::{Layout, private, write_private};
 pub use machine::{Action, Event, Limits, Machine};
 pub use request::{JobRequest, RequestError, VM_OVERHEAD};
 pub use state::{End, Ended, JobState, OutOfMemory, Stage, StateError, out_of_memory};
-pub use volume::{FileSystem, VOLUMES, file_system, volume_mounted};

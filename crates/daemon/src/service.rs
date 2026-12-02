@@ -583,7 +583,7 @@ impl VolumeLook {
 pub const MACOS_NOT_READY: &str = "macOS jobs do not run here now (see the report's macosGpu)";
 /// Why a Linux label set is not offered while the job disks' own folder is not ready: the report's discovery error
 /// says what is missing.
-pub const JOB_DISKS_NOT_READY: &str = "Linux jobs do not run here now";
+const JOB_DISKS_NOT_READY: &str = "Linux jobs do not run here now";
 /// The longest reason the report gives for macOS jobs not running.
 const MACOS_WHY_MAX: usize = 300;
 
@@ -1192,7 +1192,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 // Nothing is known: everything stays as it is.
                 tracing::warn!(%error, "the App's installations could not be read");
                 *shared.discovery_error.lock().expect("discovery") =
-                    self.with_job_disks_refused(vec![format!("GitHub: {error}")]);
+                    self.with_job_disks_refused(&[format!("GitHub: {error}")]);
                 shared.looked.store(true, Ordering::SeqCst);
                 return vec!["GitHub could not be asked for this host's scale sets".into()];
             }
@@ -1319,11 +1319,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     /// What the console's page says a look found wrong: `problems`, and why Linux sets are not served while the job
     /// disks' folder is not ready, which is no problem the caller waits on. None when nothing is wrong.
-    fn with_job_disks_refused(&self, problems: Vec<String>) -> Option<String> {
+    fn with_job_disks_refused(&self, problems: &[String]) -> Option<String> {
         let refused = self
             .job_disks_refused()
             .map(|why| format!("{JOB_DISKS_NOT_READY}: {why}"));
-        let said: Vec<String> = problems.into_iter().chain(refused).collect();
+        let said: Vec<String> = problems.iter().cloned().chain(refused).collect();
         (!said.is_empty()).then(|| said.join("; "))
     }
 
@@ -1333,7 +1333,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         shared.looked.store(true, Ordering::SeqCst);
         *shared.not_serving.lock().expect("not serving") = (served == 0 && problems.is_empty())
             .then(|| "the App is installed on no repository this host serves".to_string());
-        let said = self.with_job_disks_refused(problems.clone());
+        let said = self.with_job_disks_refused(&problems);
         let before = std::mem::replace(
             &mut *shared.discovery_error.lock().expect("discovery"),
             said.clone(),
@@ -2738,7 +2738,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     /// Why no Linux job comes to this host now: its job disks' own folder not looked at yet, or what the last look
     /// found wrong with it. None while it is ready, and on a host whose job disks are in the state folder.
-    pub fn job_disks_refused(&self) -> Option<String> {
+    fn job_disks_refused(&self) -> Option<String> {
         self.shared.config.policy.job_disks.as_ref()?;
         self.shared.job_disks.lock().expect("job disks").refused()
     }

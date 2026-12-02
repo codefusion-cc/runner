@@ -215,12 +215,7 @@ impl MacOsConfig {
     }
 
     fn check(&self) -> Result<(), String> {
-        if !self.store.is_absolute()
-            || self
-                .store
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-        {
+        if !plain_absolute(&self.store) {
             return Err(format!(
                 "macos.store: `{}` is not an absolute path without `..`",
                 self.store.display()
@@ -492,11 +487,7 @@ impl Config {
         let Some(dir) = &self.job_disk_dir else {
             return Ok(());
         };
-        if !dir.is_absolute()
-            || dir
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-        {
+        if !plain_absolute(dir) {
             return Err(format!(
                 "job_disk_dir: `{}` is not an absolute path without `..`",
                 dir.display()
@@ -778,6 +769,14 @@ const CI_MEMORY_GB_MAX: f64 = 4096.0;
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
+/// An absolute path that goes through no `..`.
+fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+}
+
 fn gb_bytes(gb: Option<&serde_json::Number>) -> Option<u64> {
     // In range by the check: a finite number above 0 and at most DISK_GB_MAX, far inside a u64.
     gb.and_then(serde_json::Number::as_f64)

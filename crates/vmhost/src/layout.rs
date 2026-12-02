@@ -101,13 +101,35 @@ impl Layout {
         self.run().join(format!("{job}.sock"))
     }
 
+    /// The daemon's note of the process the job's vm-host was started as, written before the vm-host runs.
+    pub fn spawned(&self, job: &str) -> PathBuf {
+        self.run().join(format!("{job}.pid"))
+    }
+
     /// The folder of the job's machine: its kernel, its disk. Gone with the job. `run/<job>` in the state folder,
     /// or in the job disks' folder when there is one.
     pub fn job_dir(&self, job: &str) -> PathBuf {
         self.job_disks
             .as_ref()
-            .map_or_else(|| self.run(), JobDisks::run)
-            .join(job)
+            .map_or_else(|| self.state_job_dir(job), |disks| disks.run().join(job))
+    }
+
+    /// `run/<job>` in the state folder: the job's folder without job disks of their own, and of a vm-host from
+    /// before they were set.
+    pub fn state_job_dir(&self, job: &str) -> PathBuf {
+        self.run().join(job)
+    }
+
+    /// Whether the state folder knows the job: its state, socket, note or folder there.
+    pub(crate) fn knows(&self, job: &str) -> bool {
+        [
+            self.state(job),
+            self.socket(job),
+            self.spawned(job),
+            self.state_job_dir(job),
+        ]
+        .iter()
+        .any(|path| fs::symlink_metadata(path).is_ok())
     }
 
     /// The job's console log, which outlives it.
