@@ -56,10 +56,12 @@ fi
 cp -p "$CONFIG" "$CONFIG.before-macos"
 lines=$(wc -l < "$LOG" | tr -d ' ')
 mv "$NEXT" "$CONFIG"
-said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1; }
+# The newest new line that holds `$1`, or nothing; a line not there yet must not end the script under pipefail.
+said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1 || true; }
 for minute in $(seq 1 "$WAIT_MINUTES"); do
   sleep 60
-  if [ -n "$(said 'the Runner starts')" ]; then
+  # The start itself: the "new settings" line also says "then the Runner starts again".
+  if [ -n "$(said 'the Runner starts version=')" ]; then
     rm -f "$CONFIG.before-macos"
     # Its first look at the store: macOS may hold the store's volume until the program is allowed there, and asks
     # only at the Mac's screen. The look says within seconds; Linux jobs go on whatever it says.
