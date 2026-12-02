@@ -215,6 +215,14 @@ pub struct HostSetup {
     pub held_key: Option<crate::HeldKey>,
 }
 
+/// The folders besides the state folder on whose volumes jobs write, whose free space the budget watches too: the
+/// macOS store's and the job disks' own. None on a host with neither.
+fn also_written(policy: &ServePolicy) -> Vec<&Path> {
+    (policy.macos.iter().map(|macos| macos.store.as_path()))
+        .chain(policy.job_disks.iter().map(|disks| disks.dir.as_path()))
+        .collect()
+}
+
 /// Builds the machines and the service of this host, and finds what a Runner before left: records, vm-hosts,
 /// waiting job events. Nothing runs yet; [`Service::run`] starts it.
 ///
@@ -225,10 +233,7 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
     let system = |error: HostError| format!("{}: {error}", P::SYSTEM);
     cf_secret::private_dir(state).map_err(|error| format!("{}: {error}", state.display()))?;
     let job_disks = setup.policy.job_disks.clone();
-    let also: Vec<&Path> = (setup.policy.macos.iter().map(|macos| macos.store.as_path()))
-        .chain(job_disks.iter().map(|disks| disks.dir.as_path()))
-        .collect();
-    let host = P::host(state, &also).map_err(system)?;
+    let host = P::host(state, &also_written(&setup.policy)).map_err(system)?;
     let facts = host.facts().map_err(system)?;
     // A record of before another start of the host has no machine, so the start must be known.
     let boot =
@@ -361,5 +366,37 @@ mod tests {
         // A volume not mounted (0) is not measured: the state folder's still is, and the vm-host refuses the job.
         checked((5 * GIB, Some(0))).expect("nothing measured on the volume");
         refused((3 * GIB, Some(0)), "no job would ever start");
+    }
+
+    /// A full job disks' volume holds new jobs and stops one as a full state folder does: the budget reads the less
+    /// free of the two. Without the setting, only the state folder's volume is read, as before. `/dev` stands for a
+    /// full volume: devfs has no free space.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_full_job_disks_volume_is_the_free_disk_the_budget_reads() {
+        let state = tempfile::tempdir().expect("state");
+        let free = |policy: &ServePolicy| {
+            This::host(state.path(), &also_written(policy))
+                .and_then(|mut host| host.read())
+                .expect("a reading")
+                .disk_free_bytes
+        };
+        let off = ServePolicy::default();
+        assert!(
+            also_written(&off).is_empty(),
+            "nothing more is watched without the setting"
+        );
+        assert!(free(&off) > 0, "the state folder's volume has room");
+        let on = ServePolicy {
+            job_disks: Some(cf_vmhost::JobDisks::new("/dev")),
+            ..ServePolicy::default()
+        };
+        assert_eq!(free(&on), 0, "the job disks' volume is full");
+        // A volume not there counts for nothing: the state folder's is read.
+        let gone = ServePolicy {
+            job_disks: Some(cf_vmhost::JobDisks::new("/Volumes/cf-test-not-mounted/jobs")),
+            ..ServePolicy::default()
+        };
+        assert!(free(&gone) > 0, "an unmounted volume blocks nothing");
     }
 }
