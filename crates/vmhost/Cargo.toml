@@ -9,11 +9,13 @@ publish.workspace = true
 [dependencies]
 cf-guest-proto = { path = "../guest-proto" }
 cf-image = { path = "../image" }
+cf-nft = { path = "../nft" }
 cf-trusted = { path = "../trusted" }
 cf-vmm = { path = "../vmm" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

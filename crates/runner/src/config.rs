@@ -166,6 +166,86 @@ pub struct Config {
     /// Only with `container`, and required there.
     #[serde(default)]
     pub engine: Option<PathBuf>,
+    /// macOS jobs (`cf-macos-gpu`): a macOS machine with a GPU, from an image in a store of its own. Left out, no
+    /// macOS job runs here. Set, the host has the label `cf-macos-gpu`, which it adds to `labels` itself, and
+    /// offers it only while the store is there with its image installed.
+    #[serde(default)]
+    pub macos: Option<MacOsConfig>,
+}
+
+/// The `macos` settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacOsConfig {
+    /// The store's folder, absolute, on an APFS volume (`/Volumes/External/codefusion-runner/macos`): the images
+    /// and each job's clones of their disks. It may be on another volume than `state_dir`; the disk settings hold
+    /// for that volume too.
+    pub store: PathBuf,
+    /// The installed macOS image every macOS job runs (`codefusion-runner macos-image install`).
+    pub image: String,
+    /// The SHA-256 of that image's `manifest.json` (`shasum -a 256 manifest.json`), 64 lowercase hex digits: an
+    /// install of a bundle whose manifest is another is refused, and so is a store that holds another.
+    pub image_sha256: String,
+    /// The most macOS jobs at once: 1 or 2, Apple's limit; left out for 1.
+    #[serde(default = "macos_max_jobs")]
+    pub max_jobs: usize,
+    /// The vCPUs of each macOS machine, whatever its size: from 2 to the CPUs CI may use on the host; left out for 4.
+    /// The budget counts them against `ci_cpus` as it counts a Linux machine's.
+    #[serde(default = "macos_cpus")]
+    pub cpus: u32,
+}
+
+impl MacOsConfig {
+    /// What the daemon and the vm-host take of it.
+    pub fn settings(&self) -> cf_vmhost::macos::MacOsSettings {
+        cf_vmhost::macos::MacOsSettings {
+            store: self.store.clone(),
+            image: self.image.clone(),
+            image_sha256: self.image_sha256.clone(),
+            max_jobs: self.max_jobs,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if !self.store.is_absolute()
+            || self
+                .store
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(format!(
+                "macos.store: `{}` is not an absolute path without `..`",
+                self.store.display()
+            ));
+        }
+        if !cf_image::store::is_version(&self.image) {
+            return Err(format!("macos.image: `{}` is no version", self.image));
+        }
+        if !cf_vmhost::macos::is_sha256(&self.image_sha256) {
+            return Err(
+                "macos.image_sha256: the SHA-256 of the image's manifest.json, 64 lowercase hex digits"
+                    .into(),
+            );
+        }
+        if !(1..=cf_vmhost::macos::APPLE_LIMIT).contains(&self.max_jobs) {
+            return Err("macos.max_jobs: 1 or 2; Apple runs two macOS machines on a Mac at most".into());
+        }
+        if !(Settings::MACOS_VCPUS_LEAST..=CI_CPUS_MAX).contains(&self.cpus) {
+            return Err(format!(
+                "macos.cpus: from {} to the CPUs CI may use on this host",
+                Settings::MACOS_VCPUS_LEAST
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn macos_max_jobs() -> usize {
+    1
+}
+
+const fn macos_cpus() -> u32 {
+    4
 }
 
 fn sandbox<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Sandbox, D::Error> {
@@ -241,6 +321,14 @@ impl Config {
                     list.push(CONTAINER_LABEL.into());
                 }
             }
+        }
+        if config.macos.is_some()
+            && !config
+                .labels
+                .iter()
+                .any(|label| label == cf_workflows::MACOS_GPU_LABEL)
+        {
+            config.labels.push(cf_workflows::MACOS_GPU_LABEL.into());
         }
         config.check()?;
         Ok(config)
@@ -385,7 +473,36 @@ impl Config {
             }
         }
         self.check_sandbox()?;
+        self.check_macos()?;
         self.check_class()
+    }
+
+    /// What macOS jobs need: their settings, a Mac whose jobs have machines, and no trusted class.
+    fn check_macos(&self) -> Result<(), String> {
+        let Some(macos) = &self.macos else {
+            if self
+                .labels
+                .iter()
+                .any(|label| label == cf_workflows::MACOS_GPU_LABEL)
+            {
+                return Err(format!(
+                    "labels: `{}` is for a host with `macos` settings",
+                    cf_workflows::MACOS_GPU_LABEL
+                ));
+            }
+            return Ok(());
+        };
+        macos.check()?;
+        if cfg!(not(target_os = "macos")) {
+            return Err("macos: macOS jobs run on a Mac only".into());
+        }
+        if self.sandbox == Sandbox::Container {
+            return Err("macos: a container host runs no macOS machine".into());
+        }
+        if self.class == Class::Trusted {
+            return Err("macos: a trusted host runs main's own Linux jobs alone".into());
+        }
+        Ok(())
     }
 
     /// What a host whose jobs run in containers must have, and what one whose jobs have machines may not.
@@ -502,6 +619,7 @@ impl Config {
             disk_hold_bytes: gb_bytes(self.disk_hold_gb.as_ref()),
             disk_evict_bytes: gb_bytes(self.disk_stop_gb.as_ref()),
             job_disk_bytes: gb_bytes(self.job_disk_gb.as_ref()),
+            macos_vcpus: self.macos.as_ref().map(|macos| macos.cpus),
         }
     }
 
@@ -992,6 +1110,147 @@ mod tests {
             assert!(with(|v| v["docker_max_jobs"] = max.into()).is_err(), "{max}");
         }
         assert!(with(|v| v["docker_max_jobs"] = 8.into()).is_ok());
+    }
+
+    fn macos(v: &mut serde_json::Value) {
+        v["macos"] = serde_json::json!({
+            "store": "/Volumes/External/codefusion-runner/macos",
+            "image": "v1",
+            "image_sha256": "ab".repeat(32),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_settings_give_the_host_cf_macos_gpu_and_one_or_two_jobs_at_once() {
+        let host = with(macos).expect("macOS settings");
+        let set = host.macos.as_ref().expect("macos");
+        assert_eq!(
+            (set.store.to_str(), set.image.as_str(), set.max_jobs),
+            (Some("/Volumes/External/codefusion-runner/macos"), "v1", 1)
+        );
+        assert_eq!(host.labels, ["cf-macos", "cf-macos-gpu"]);
+        assert!(
+            host.only_labels.is_empty(),
+            "the host still serves its other jobs"
+        );
+        let listed = with(|v| {
+            macos(v);
+            v["labels"] = serde_json::json!(["cf-macos-gpu", "cf-macos"]);
+        })
+        .expect("the label listed already");
+        assert_eq!(listed.labels, ["cf-macos-gpu", "cf-macos"], "not added twice");
+        for (max, ok) in [(0, false), (1, true), (2, true), (3, false)] {
+            let made = with(|v| {
+                macos(v);
+                v["macos"]["max_jobs"] = max.into();
+            });
+            assert_eq!(made.is_ok(), ok, "max_jobs {max}: {made:?}");
+            if let Err(error) = made {
+                assert!(error.contains("macos.max_jobs: 1 or 2"), "{error}");
+            }
+        }
+        assert_eq!(
+            with(|v| {
+                macos(v);
+                v["macos"]["max_jobs"] = 2.into();
+            })
+            .expect("two")
+            .macos
+            .expect("macos")
+            .settings()
+            .max_jobs,
+            2
+        );
+    }
+
+    /// A macOS machine's vCPUs: 4 left out, at least 2, and counted by the budget, which refuses more than CI may use
+    /// on the host.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpus_are_4_left_out_and_at_least_2() {
+        assert_eq!(with(macos).expect("default").limits().macos_vcpus, Some(4));
+        assert_eq!(with(|_| ()).expect("none").limits().macos_vcpus, None);
+        for (cpus, ok) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (6, true),
+            (CI_CPUS_MAX, true),
+            (CI_CPUS_MAX + 1, false),
+        ] {
+            let made = with(|v| {
+                macos(v);
+                v["macos"]["cpus"] = cpus.into();
+            });
+            assert_eq!(made.is_ok(), ok, "cpus {cpus}: {made:?}");
+            match made {
+                Ok(config) => assert_eq!(config.limits().macos_vcpus, Some(cpus)),
+                Err(error) => assert!(error.contains("macos.cpus: from 2"), "{error}"),
+            }
+        }
+        refused_cpus(-1);
+        refused_cpus("6");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refused_cpus(cpus: impl Into<serde_json::Value>) {
+        let made = with(|v| {
+            macos(v);
+            v["macos"]["cpus"] = cpus.into();
+        });
+        assert!(made.is_err(), "{made:?}");
+    }
+
+    #[test]
+    fn macos_settings_with_a_store_or_image_no_job_could_use_are_refused() {
+        let refused = |change: &dyn Fn(&mut serde_json::Value), words: &str| {
+            let error = with(|v| {
+                macos(v);
+                change(v);
+            })
+            .expect_err(words);
+            assert!(error.contains(words), "{error} does not say {words}");
+        };
+        refused(&|v| v["macos"]["store"] = "relative/macos".into(), "macos.store");
+        refused(
+            &|v| v["macos"]["store"] = "/Volumes/External/../Users/macos".into(),
+            "without `..`",
+        );
+        refused(&|v| v["macos"]["image"] = "../v1".into(), "macos.image");
+        refused(&|v| v["macos"]["image"] = "".into(), "macos.image");
+        refused(
+            &|v| v["macos"]["image_sha256"] = "AB".repeat(32).into(),
+            "macos.image_sha256",
+        );
+        refused(
+            &|v| v["macos"]["image_sha256"] = "ab".repeat(31).into(),
+            "macos.image_sha256",
+        );
+        refused(&|v| v["macos"]["image_sha256"] = "".into(), "macos.image_sha256");
+        refused(&|v| v["macos"]["cache"] = true.into(), "unknown field `cache`");
+        refused(
+            &|v| {
+                v["macos"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("image")
+                    .map(drop)
+                    .unwrap_or(())
+            },
+            "missing field `image`",
+        );
+        #[cfg(not(target_os = "macos"))]
+        refused(&|_| (), "macOS jobs run on a Mac only");
+        #[cfg(target_os = "macos")]
+        refused(&container, "a container host runs no macOS machine");
+        let error =
+            with(|v| v["labels"] = serde_json::json!(["cf-macos", "cf-macos-gpu"])).expect_err("no settings");
+        assert!(
+            error.contains("`cf-macos-gpu` is for a host with `macos` settings"),
+            "{error}"
+        );
+        assert_eq!(with(|_| ()).expect("none").macos, None);
     }
 
     /// A container host: its engine.

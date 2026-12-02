@@ -119,6 +119,7 @@ pub fn status(machine: &str) -> Status {
         commands: vec![],
         held_jobs: vec![],
         docker: None,
+        macos_gpu: None,
         holds: vec![],
         scale_sets: vec![ScaleSetStatus {
             repo: "org/app".into(),

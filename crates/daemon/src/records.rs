@@ -102,6 +102,9 @@ pub struct Record {
     /// Whether the machine has a Docker daemon (`cf-docker`): it counts against the Mac's Docker cap.
     #[serde(default)]
     pub docker: bool,
+    /// Whether the machine runs macOS (`cf-macos-gpu`): it counts against the Mac's macOS cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub macos: bool,
     /// The machine's memory and CPUs, and how the budget came to grant them.
     pub memory_bytes: u64,
     /// The job's own share of that memory.
@@ -182,6 +185,16 @@ pub enum Upgrade {
 pub struct Disagrees(pub Box<Record>);
 
 impl Record {
+    /// The capped kind of the machine's job, which counts against its cap from the start to the machine's end.
+    pub fn capped(&self) -> Option<crate::traits::Capped> {
+        use crate::traits::Capped;
+        match (self.macos, self.docker) {
+            (true, _) => Some(Capped::MacOs),
+            (false, true) => Some(Capped::Docker),
+            (false, false) => None,
+        }
+    }
+
     /// The machine's size.
     pub fn size(&self) -> Option<Size> {
         self.size.as_deref().and_then(Size::from_label)

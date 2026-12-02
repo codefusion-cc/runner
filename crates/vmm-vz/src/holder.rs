@@ -133,6 +133,13 @@ impl Holder {
         self.read().map(|(pid, _)| pid)
     }
 
+    /// Ends `pid` with SIGKILL while it is still the holder: it runs the program and holds the files. A number that
+    /// went to another process since is sent nothing. Says whether the signal went.
+    pub fn end_if_holder(&self, pid: i32) -> bool {
+        // SAFETY: kill takes two numbers and no pointer.
+        self.holds(pid) && unsafe { libc::kill(pid, libc::SIGKILL) } == 0
+    }
+
     /// What of the Mac's memory the process holds, in bytes: its physical footprint less what macOS compressed or
     /// swapped out of it. `None` when no process of the program holds the files, or it cannot be read.
     pub fn resident(&self) -> Option<u64> {

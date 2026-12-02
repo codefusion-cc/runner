@@ -121,6 +121,8 @@ pub struct VmHosts {
     /// When the engine was last swept, and whether a sweep runs now ([`Vms::tidy`]).
     swept: Arc<Mutex<Option<Instant>>>,
     sweeping: Arc<AtomicBool>,
+    /// The store of macOS jobs, whose folder of a job is cleared with the job ([`Vms::clean`]).
+    macos_store: Option<PathBuf>,
 }
 
 impl VmHosts {
@@ -136,6 +138,15 @@ impl VmHosts {
             engine: None,
             swept: Arc::default(),
             sweeping: Arc::default(),
+            macos_store: None,
+        }
+    }
+
+    /// The same vm-hosts, whose macOS jobs keep their machines' files in this store.
+    pub fn with_macos_store(self, store: Option<PathBuf>) -> VmHosts {
+        VmHosts {
+            macos_store: store,
+            ..self
         }
     }
 
@@ -469,6 +480,12 @@ impl Vms for VmHosts {
     }
 
     fn clean(&self, job: &str) {
+        // A macOS job's machine runs apart from its vm-host, and its folder holds the job's registration.
+        if let Some(store) = &self.macos_store {
+            for said in cf_vmhost::macos::clear_job(&cf_vmhost::macos::MacStore::new(store), job) {
+                tracing::warn!(%said, "what a macOS job left");
+            }
+        }
         let _ = std::fs::remove_file(self.layout.socket(job));
         let _ = std::fs::remove_dir_all(self.layout.job_dir(job));
         let _ = std::fs::remove_file(self.layout.state(job));
@@ -541,6 +558,8 @@ mod tests {
             deadline_s: 60,
             docker: false,
             trusted: None,
+            guest: Default::default(),
+            macos_store: None,
         }
     }
 
@@ -623,6 +642,35 @@ mod tests {
 
         // A host of virtual machines has no engine to look at.
         VmHosts::new("/nonexistent", folder.path()).tidy();
+    }
+
+    /// A macOS job's vm-host that was killed leaves its clones and its registration in the store: they go with the
+    /// job's other files.
+    #[test]
+    fn a_macos_jobs_folder_goes_with_the_job() {
+        let folder = tempfile::tempdir().expect("folder");
+        let store = folder.path().join("macos");
+        let left = cf_vmhost::macos::MacStore::new(&store).job("job-1");
+        std::fs::create_dir_all(left.join(cf_vmhost::macos::SHARE)).expect("a share");
+        std::fs::write(
+            left.join(cf_vmhost::macos::SHARE)
+                .join(cf_vmhost::macos::JITCONFIG),
+            "jit",
+        )
+        .expect("jit");
+        std::fs::write(left.join(cf_vmhost::macos::DISK), "clone").expect("a clone");
+        let other = cf_vmhost::macos::MacStore::new(&store).job("job-2");
+        std::fs::create_dir_all(&other).expect("another job");
+        // A store is this user's alone, as `macos-image install` makes it; another is not cleared.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).expect("private");
+        let vms = VmHosts::new("/nonexistent", folder.path().join("state")).with_macos_store(Some(store));
+        vms.clean("job-1");
+        assert!(!left.exists());
+        assert!(other.exists(), "another job's folder went");
+        // A Linux host has no store; its clean is as before.
+        VmHosts::new("/nonexistent", folder.path().join("state")).clean("job-2");
+        assert!(other.exists());
     }
 
     /// A Runner that starts again looks at a vm-host for the first time long after the vm-host started: its start is
@@ -951,6 +999,7 @@ mod tests {
             boot_ms: None,
             usage: None,
             resident_bytes: None,
+            scratch_bytes: None,
             cpu_load: None,
             pressure_peak: None,
             host_cpu: None,

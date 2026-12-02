@@ -395,12 +395,14 @@ version = "0.1.0"
 dependencies = [
  "cf-guest-proto",
  "cf-image",
+ "cf-nft",
  "cf-trusted",
  "cf-vmm",
  "libc",
  "proptest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
 ]
@@ -412,6 +414,8 @@ dependencies = [
  "cf-guest-proto",
  "libc",
  "proptest",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

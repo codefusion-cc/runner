@@ -17,8 +17,8 @@ use cf_budget::{Size, Turn};
 use cf_daemon::names::job_name;
 use cf_daemon::testing::{Both, EventLog, FakeVms, ReportLog, TestMachines, TestParts, pass, settings_for};
 use cf_daemon::{
-    Claim, HostError, Hosts, MemoryStore, Refusal, Roster, RunnerSpec, Scaler, ScalerConfig, SetRegistry,
-    Slots, Ticket,
+    Capped, Claim, HostError, Hosts, MemoryStore, Refusal, Roster, RunnerSpec, Scaler, ScalerConfig,
+    SetRegistry, Slots, Ticket,
 };
 use cf_fake_github::{FakeGithub, Options};
 pub use cf_harness::{REPO, TestClock};
@@ -261,8 +261,8 @@ impl Slots for Spy {
         self.machines.open_slots(size)
     }
 
-    fn offer_room(&self, set: &cf_daemon::SetKey, size: Size) -> usize {
-        self.machines.offer_room(set, size)
+    fn offer_room(&self, set: &cf_daemon::SetKey, size: Size, kind: Option<cf_daemon::Capped>) -> usize {
+        self.machines.offer_room(set, size, kind)
     }
 
     fn offers_place(&self, size: Size) -> bool {
@@ -285,16 +285,16 @@ impl Slots for Spy {
         self.machines.held()
     }
 
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.machines.reserve_docker(size)
+    fn reserve_capped(&self, size: Size, kind: Capped) -> Result<Ticket, Refusal> {
+        self.machines.reserve_capped(size, kind)
     }
 
-    fn mark_docker(&self, ticket: Ticket) {
-        self.machines.mark_docker(ticket);
+    fn mark_capped(&self, ticket: Ticket, kind: Capped) {
+        self.machines.mark_capped(ticket, kind);
     }
 
-    fn docker_room(&self) -> usize {
-        self.machines.docker_room()
+    fn capped_room(&self, kind: Capped) -> usize {
+        self.machines.capped_room(kind)
     }
 }
 
@@ -460,13 +460,18 @@ pub fn scaler_for(parts: &Parts<'_>, repo: &str) -> TestScaler {
 
 /// A scaler of `repo`'s scale set on the parts' machines, whose jobs get Docker when `docker` says so.
 pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
+    scaler_capped(parts, repo, docker.then_some(Capped::Docker))
+}
+
+/// A scaler of `repo`'s scale set on the parts' machines, whose jobs are of the capped kind.
+pub fn scaler_capped(parts: &Parts<'_>, repo: &str, capped: Option<Capped>) -> TestScaler {
     Scaler::new(
         ScalerConfig {
             scale_set_id: parts.set.id,
             repo: repo.into(),
             machine: MACHINE.into(),
             size: SIZE,
-            docker,
+            capped,
             first_labels: vec![],
         },
         parts.session.clone(),

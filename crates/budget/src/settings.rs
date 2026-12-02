@@ -63,6 +63,9 @@ pub struct Settings {
     /// Whether this is a headless host ([`Settings::for_headless`]), whose cf-4g share the CPUs by how many the
     /// memory holds ([`vcpus_for`]).
     pub headless: bool,
+    /// vCPUs of a macOS machine, whatever its size, from [`Settings::MACOS_VCPUS_LEAST`] to the CPUs CI may use;
+    /// `None` on a host without macOS machines, where one would have its size's.
+    pub macos_vcpus: Option<u32>,
     /// The most VMs at once, whatever the caps leave room for; `None` for as many as they do.
     pub max_machines: Option<u32>,
     /// The most the machines of CI may hold at once, each counted with its size and its overhead
@@ -121,6 +124,8 @@ pub struct Limits {
     pub disk_evict_bytes: Option<u64>,
     /// The size of each job's disk: [`Settings::job_disk_bytes`].
     pub job_disk_bytes: Option<u64>,
+    /// vCPUs of a macOS machine: [`Settings::macos_vcpus`].
+    pub macos_vcpus: Option<u32>,
 }
 
 /// A setting the budget refuses, with what is wrong. Settings come from a file, the tray and the console, so a bad
@@ -154,6 +159,9 @@ pub enum SettingsError {
     /// The limits while the person is there are looser than while away.
     #[error("the limits while the Mac is in use are looser than while its person is away")]
     InUseLooser,
+    /// macOS machines with fewer vCPUs than they need, or more than CI may use.
+    #[error("macOS machines with {vcpus} vCPUs, where CI may use {cpus}: from 2 to {cpus}")]
+    MacosVcpus { vcpus: u32, cpus: u32 },
     /// A VM size with no vCPU.
     #[error("{label} has no vCPU")]
     NoVcpu { label: &'static str },
@@ -273,6 +281,9 @@ impl Settings {
     /// No Mac keeps less than this for itself, whatever a setting asks for.
     pub const LEAST_FLOOR: u64 = GIB;
 
+    /// The fewest vCPUs a macOS machine gets: macOS and a job's Actions runner need two.
+    pub const MACOS_VCPUS_LEAST: u32 = 2;
+
     /// The free disk under which no job starts unless the host's settings name another
     /// ([`Settings::disk_hold_bytes`]).
     pub const DISK_HOLD: u64 = 25 * GIB;
@@ -340,6 +351,7 @@ impl Settings {
             guest_overhead_bytes: Self::GUEST_OVERHEAD_ESTIMATE,
             vcpus: vcpus_for(all_but_two, away.cap_bytes, false),
             headless: false,
+            macos_vcpus: None,
             max_machines: None,
             ci_bytes: None,
             recover_margin_bytes: GIB,
@@ -599,6 +611,7 @@ impl Settings {
             }
             self.vcpus[size.index()] = vcpus;
         }
+        self.macos_vcpus = limits.macos_vcpus.or(self.macos_vcpus);
         // A headless host's cap keeps the overhead of as many machines as its CPUs run: more CPUs for CI or fewer vCPUs
         // run more. Memory for CI counts each machine's overhead as it starts already.
         let more = self.most_side_by_side().saturating_sub(side_by_side);
@@ -658,6 +671,14 @@ impl Settings {
             || self.in_use.cpus > self.away.cpus
         {
             return Err(SettingsError::InUseLooser);
+        }
+        if let Some(vcpus) = self.macos_vcpus
+            && !(Self::MACOS_VCPUS_LEAST..=self.away.cpus).contains(&vcpus)
+        {
+            return Err(SettingsError::MacosVcpus {
+                vcpus,
+                cpus: self.away.cpus,
+            });
         }
         if let Some(size) = Size::ALL.into_iter().find(|size| self.vcpus[size.index()] == 0) {
             return Err(SettingsError::NoVcpu { label: size.label() });
@@ -796,6 +817,15 @@ impl Settings {
     /// vCPUs of a VM of this size.
     pub fn vcpus_of(&self, size: Size) -> u32 {
         self.vcpus[size.index()]
+    }
+
+    /// vCPUs of a VM of this size, or of a macOS machine's ([`Settings::macos_vcpus`]) when it is one and they are
+    /// set.
+    pub fn vcpus_as(&self, size: Size, macos: bool) -> u32 {
+        match self.macos_vcpus {
+            Some(vcpus) if macos => vcpus,
+            _ => self.vcpus_of(size),
+        }
     }
 
     /// The memory limit of the job inside a VM of this size: the size minus the guest's own share.

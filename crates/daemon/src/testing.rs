@@ -181,6 +181,11 @@ impl FakeVms {
         });
     }
 
+    /// The machine's own disks take this much of the host's disk, as a macOS machine's vm-host reads its clones.
+    pub fn scratch(&self, job: &str, bytes: u64) {
+        self.with(job, |vm| vm.state.scratch_bytes = Some(bytes));
+    }
+
     /// The job's machines read and wrote this much of the host's disks so far.
     pub fn disk(&self, job: &str, read_bytes: u64, written_bytes: u64) {
         self.with(job, |vm| {
@@ -382,6 +387,7 @@ impl Vms for FakeVms {
                 boot_ms: ready.then_some(1200),
                 usage: None,
                 resident_bytes: None,
+                scratch_bytes: None,
                 cpu_load: None,
                 pressure_peak: None,
                 host_cpu: None,

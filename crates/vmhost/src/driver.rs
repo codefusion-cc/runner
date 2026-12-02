@@ -54,6 +54,9 @@ pub enum RunError {
     /// The job's disk could not be made.
     #[error("{0}")]
     Scratch(String),
+    /// A macOS job's image or store is not one this host can run.
+    #[error("{0}")]
+    MacOs(String),
 }
 
 /// What a container's guest waits past its vm-host's longest life before it ends the job by itself
@@ -70,8 +73,43 @@ const QUEUE: usize = 256;
 /// How long a closed channel waits for its machine's own end: one that died exits within it.
 const EXIT_AFTER_CLOSE: Duration = Duration::from_millis(300);
 
+/// Refuses a control socket path longer than a Unix socket's may be.
+pub(crate) fn socket_fits(socket_path: &Path) -> Result<(), RunError> {
+    if socket_path.as_os_str().len() > SOCKET_PATH_MAX {
+        return Err(RunError::Io(
+            socket_path.display().to_string(),
+            std::io::Error::other("the state folder's path is too long for a socket"),
+        ));
+    }
+    Ok(())
+}
+
+/// Makes the job's console log empty and its own: lines an earlier job of the name left are not added to, a link
+/// put in its place is not written through, and nobody else reads it.
+pub(crate) fn fresh_console(console: &Path) -> Result<(), RunError> {
+    let _ = fs::remove_file(console);
+    crate::layout::write_private(console, b"")
+        .map_err(|error| RunError::Io(console.display().to_string(), error))
+}
+
+/// Binds the job's control socket, this user's alone whatever the mask of the process: it stops the job for
+/// whoever asks. When it cannot, the state goes too: a state with no vm-host behind it would read as a job lost,
+/// and keep the name taken.
+pub(crate) fn bind_control(socket_path: &Path, state_path: &Path) -> Result<UnixListener, RunError> {
+    let _ = fs::remove_file(socket_path);
+    UnixListener::bind(socket_path)
+        .and_then(|listener| {
+            fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map(|()| listener)
+        })
+        .map_err(|error| {
+            let _ = fs::remove_file(state_path);
+            let _ = fs::remove_file(socket_path);
+            RunError::Io(socket_path.display().to_string(), error)
+        })
+}
+
 /// Replaces a file whole: a reader sees the old state or the new one, never half of one.
-fn replace(path: &Path, text: &str) {
+pub(crate) fn replace(path: &Path, text: &str) {
     let partial = path.with_extension("json.new");
     let written = fs::OpenOptions::new()
         .write(true)
@@ -133,12 +171,7 @@ pub fn run(
         make_dir(&folder).map_err(io(&folder))?;
         private(&folder).map_err(RunError::NotPrivate)?;
     }
-    if socket_path.as_os_str().len() > SOCKET_PATH_MAX {
-        return Err(RunError::Io(
-            socket_path.display().to_string(),
-            std::io::Error::other("the state folder's path is too long for a socket"),
-        ));
-    }
+    socket_fits(&socket_path)?;
     if state_path.exists() {
         return Err(RunError::Exists(job));
     }
@@ -171,15 +204,7 @@ fn run_in(
         layout.job_dir(&job),
         layout.console(&job),
     );
-    // The log is this job's alone: lines an earlier job of the name left are not added to, a link put in its
-    // place is not written through, and nobody else reads it.
-    let _ = fs::remove_file(&console);
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&console)
-        .map_err(|error| RunError::Io(console.display().to_string(), error))?;
+    fresh_console(&console)?;
     let started = Instant::now();
     let files = GuestFiles {
         kernel: job_dir.join("kernel"),
@@ -223,6 +248,7 @@ fn run_in(
         boot_ms: machine.and_then(Machine::boot_ms),
         usage: machine.and_then(Machine::usage).cloned(),
         resident_bytes: None,
+        scratch_bytes: None,
         cpu_load: machine.and_then(Machine::cpu_load),
         pressure_peak: machine.and_then(Machine::pressure_peak),
         host_cpu: None,
@@ -245,18 +271,7 @@ fn run_in(
 
     publish(&snapshot(None, Stage::Booting));
 
-    let _ = fs::remove_file(&socket_path);
-    // The socket is this user's alone, whatever the mask of the process: it stops the job for whoever asks.
-    let listener = UnixListener::bind(&socket_path)
-        .and_then(|listener| {
-            fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map(|()| listener)
-        })
-        .map_err(|error| {
-            // A state with no vm-host behind it would read as a job lost, and keep the name taken.
-            let _ = fs::remove_file(&state_path);
-            let _ = fs::remove_file(&socket_path);
-            RunError::Io(socket_path.display().to_string(), error)
-        })?;
+    let listener = bind_control(&socket_path, &state_path)?;
     let (sender, messages) = mpsc::sync_channel::<Message>(QUEUE);
     let done = Arc::new(AtomicBool::new(false));
     let asked = sender.clone();

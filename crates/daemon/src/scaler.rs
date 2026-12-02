@@ -9,7 +9,9 @@ use crate::first::goes_first;
 use crate::machines::Answer;
 use crate::names::runner_name;
 use crate::roster::{JobInfo, Roster, Runner};
-use crate::traits::{Claim, EventKind, Events, Hosts, JobEvent, Jobs, Registry, RunnerSpec, Slots, Ticket};
+use crate::traits::{
+    Capped, Claim, EventKind, Events, Hosts, JobEvent, Jobs, Registry, RunnerSpec, Slots, Ticket,
+};
 use crate::turns::turn_of;
 use cf_budget::{DEFER_LIMIT, Size, Turn};
 use cf_vmhost::OutOfMemory;
@@ -57,8 +59,8 @@ pub struct ScalerConfig {
     pub machine: String,
     /// The size of the scale set's machines.
     pub size: Size,
-    /// Whether its jobs get a Docker daemon (`cf-docker`).
-    pub docker: bool,
+    /// The kind its jobs are of when the host runs only so many of them at once ([`Capped`]); none for any other.
+    pub capped: Option<Capped>,
     /// The labels whose jobs go first ([`crate::first`]): a job that asks for one of them is put first in line.
     pub first_labels: Vec<String>,
 }
@@ -405,7 +407,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         let first = self.promised.len();
         let mut refusal = None;
         for _ in 0..ids.len() {
-            match self.slots.reserve_for(self.config.size, self.config.docker) {
+            match self.slots.reserve_for(self.config.size, self.config.capped) {
                 Ok(ticket) => self.promised.push(Promise {
                     ticket,
                     since: self.clock.now(),
@@ -501,10 +503,10 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             let promised = (!self.promised.is_empty()).then(|| self.promised.remove(0).ticket);
             let turn = self.turn_for(taken + n);
             let claim = self.slots.claim_in_turn(self.config.size, promised, turn);
-            if self.config.docker
+            if let Some(kind) = self.config.capped
                 && let Claim::Start(ticket) | Claim::Waits { ticket, .. } = &claim
             {
-                self.slots.mark_docker(*ticket);
+                self.slots.mark_capped(*ticket, kind);
             }
             match claim {
                 Claim::Start(ticket) => {
@@ -585,6 +587,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         Turn {
             repo: self.config.repo.clone(),
             first: job.is_some_and(|job| goes_first(&self.config.first_labels, &job.request_labels)),
+            macos: self.config.capped == Some(Capped::MacOs),
             ..job.map(turn_of).unwrap_or_default()
         }
     }
@@ -635,11 +638,16 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         }
         let overdue = self.overdue();
         let size = self.config.size;
-        let (open, room) = if overdue > 0 || (self.config.docker && self.slots.docker_room() == 0) {
+        let (open, room) = if overdue > 0
+            || self
+                .config
+                .capped
+                .is_some_and(|kind| self.slots.capped_room(kind) == 0)
+        {
             self.slots.withdraw_offer(&set);
             (0, Room::None)
         } else {
-            let open = self.slots.offer_room(&set, size);
+            let open = self.slots.offer_room(&set, size, self.config.capped);
             let room = if self.slots.offers_place(size) {
                 Room::None
             } else if open > 0 {

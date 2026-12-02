@@ -19,7 +19,7 @@ use cf_guest_proto::Workload;
 use cf_secret::Secret;
 use serde_json::Value;
 
-use crate::traits::{Claim, Slots, Ticket};
+use crate::traits::{Capped, Claim, Slots, Ticket};
 
 /// The agent the machine runs: a Node script with no packages, only `node:` modules and `fetch`.
 pub const AGENT: &str = include_str!("agent.mjs");
@@ -266,7 +266,7 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
         return Admission::Busy(format!("test run {other} is on this host"));
     }
     // As many Docker jobs as the Mac allows hold a slot: a test run is held to that cap as a CI job is.
-    if run.docker && slots.docker_room() == 0 {
+    if run.docker && slots.capped_room(Capped::Docker) == 0 {
         return Admission::Busy(crate::DOCKER_FULL.to_string());
     }
     let turn = Turn {
@@ -275,6 +275,7 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
         // Not GitHub's job: no room the Mac would refuse a claim, and none while someone is at it.
         refusable: true,
         first: false,
+        macos: false,
     };
     let admission = match slots.claim_in_turn(run.size, None, turn) {
         Claim::Start(ticket) => Admission::Start(ticket),
@@ -289,7 +290,7 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
     if run.docker
         && let Admission::Start(ticket) | Admission::Waits(ticket) = &admission
     {
-        slots.mark_docker(*ticket);
+        slots.mark_capped(*ticket, Capped::Docker);
     }
     admission
 }

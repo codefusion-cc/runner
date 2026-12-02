@@ -162,7 +162,7 @@ fn startable(path: &Path) -> Result<Config, String> {
     let config = Config::load(path)?;
     #[cfg(target_os = "macos")]
     crate::config::check_beside_old_manager(&config, &home()?, &hostname())?;
-    let facts = This::host(Path::new("/"))
+    let facts = This::host(Path::new("/"), None)
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM))?;
     budget_of(facts, &config, state_disk_bytes::<This>(&config.state_dir))?;
@@ -317,6 +317,7 @@ fn service(
             only_labels: config.only_labels.clone(),
             first_labels: config.first_labels.clone(),
             trusted: config.trusted_policy(),
+            macos: config.macos.as_ref().map(crate::config::MacOsConfig::settings),
         },
         console: console(config)?,
         stand_in: None,
@@ -691,7 +692,7 @@ pub fn enroll(config: &Path) -> Result<(), String> {
     if let Some(said) = This::keep_state(&config.state_dir) {
         eprintln!("note: {said}");
     }
-    let facts = This::host(&config.state_dir)
+    let facts = This::host(&config.state_dir, None)
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM))?;
     let enrolled = runtime(1)?
@@ -732,7 +733,7 @@ pub fn enroll(config: &Path) -> Result<(), String> {
 /// how many of the commonest fit side by side ([`room_line`]); then the disk limits they run under ([`disk_line`]).
 fn room(config: &Config) -> Vec<Result<String, String>> {
     let disk = state_disk_bytes::<This>(&config.state_dir);
-    let read = This::host(Path::new("/"))
+    let read = This::host(Path::new("/"), None)
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM));
     let (facts, (settings, short)) = match read.and_then(|facts| Ok((facts, budget_of(facts, config, disk)?)))
@@ -846,7 +847,7 @@ fn memory_now(settings: &Settings, reading: &HostReading) -> String {
 
 /// What the host reads at this moment, as a line of `check`. A look, not something an install needs.
 fn now_line(config: &Config) -> String {
-    let read = This::host(Path::new("/")).and_then(|mut host| {
+    let read = This::host(Path::new("/"), None).and_then(|mut host| {
         let facts = host.facts()?;
         Ok((facts, host.read()?))
     });
@@ -1325,7 +1326,7 @@ mod tests {
         let gib = cf_budget::GIB;
         here.write(&here.text("2026.10.1", ""));
         let file = here.file();
-        let facts = This::host(Path::new("/"))
+        let facts = This::host(Path::new("/"), None)
             .and_then(|host| host.facts())
             .expect("facts");
         let budget = |more: &str| {
