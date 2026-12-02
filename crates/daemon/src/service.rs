@@ -2766,17 +2766,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// whose vm-host is gone left is ended and removed first, so a machine left running holds none of Apple's two
     /// places and no registration outlives its job. See [`Service::look_on_thread`] for when and how.
     pub fn look_at_macos(&self) -> Option<std::thread::JoinHandle<()>> {
-        let settings = self.shared.config.policy.macos.clone()?;
-        let silent = format!(
-            "the macOS store {} does not answer within {:?}: {}",
-            settings.store.display(),
-            self.shared.config.look_answer,
-            HELD_BY_MACOS,
-        );
+        let macos = self.shared.config.policy.macos.as_ref()?;
+        let settings = macos.clone();
         self.look_on_thread(
             |shared| &shared.macos,
             &MACOS_LOOK,
-            silent,
+            &macos.store,
             move |shared| {
                 // First, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones
                 // and its registration, which may hold one of Apple's two places; no macOS set is offered before
@@ -2797,17 +2792,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// finds it ready marks it as skipped by Time Machine and removes what jobs whose vm-host is gone left there. See
     /// [`Service::look_on_thread`] for when and how.
     pub fn look_at_job_disks(&self) -> Option<std::thread::JoinHandle<()>> {
-        let disks = self.shared.config.policy.job_disks.clone()?;
-        let silent = format!(
-            "the job disks' folder {} does not answer within {:?}: {}",
-            disks.dir.display(),
-            self.shared.config.look_answer,
-            HELD_BY_MACOS,
-        );
+        let job_disks = self.shared.config.policy.job_disks.as_ref()?;
+        let disks = job_disks.clone();
         self.look_on_thread(
             |shared| &shared.job_disks,
             &JOB_DISKS_LOOK,
-            silent,
+            &job_disks.dir,
             move |shared| {
                 disks.ready()?;
                 // Skipped by Time Machine, as the state folder is: every job rewrites its disk.
@@ -2828,20 +2818,28 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     ///
     /// The caller does not wait for the thread: macOS may hold an open on a volume for good, and the loop that calls
     /// this also reports, looks at GitHub and ends on a signal. A look with no answer
-    /// [`ServiceConfig::look_answer`] after it began is a folder that does not answer, `silent`, which a call
+    /// [`ServiceConfig::look_answer`] after it began is a `folder` that does not answer, which a call
     /// meanwhile says, and no other look starts until it ends.
     fn look_on_thread(
         &self,
         which: fn(&Shared<H, V>) -> &Mutex<VolumeLook>,
         of: &'static LookOf,
-        silent: String,
+        folder: &Path,
         work: impl FnOnce(&Shared<H, V>) -> Result<String, String> + Send + 'static,
     ) -> Option<std::thread::JoinHandle<()>> {
         let shared = &self.shared;
         let now = shared.clock.now();
         let mut look = which(shared).lock().expect("look");
         if let Some(began) = look.under_way {
-            if !look.answered && began.elapsed() >= shared.config.look_answer && look.take(Err(silent), of) {
+            let answer = shared.config.look_answer;
+            let silent = || {
+                format!(
+                    "{} {} does not answer within {answer:?}: {HELD_BY_MACOS}",
+                    of.what,
+                    folder.display()
+                )
+            };
+            if !look.answered && began.elapsed() >= answer && look.take(Err(silent()), of) {
                 shared.rediscover.notify_one();
             }
             return None;
