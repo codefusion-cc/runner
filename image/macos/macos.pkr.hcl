@@ -74,7 +74,7 @@ build {
     inline = [
       "set -e",
       "PW=$(openssl rand -base64 32 | tr -dc A-Za-z0-9 | head -c 24)",
-      "sudo sysadminctl -addUser runner -fullName Runner -password \"$PW\" -home /Users/runner 2>&1 | grep -v -i password || true",
+      "sudo sysadminctl -addUser runner -fullName Runner -password \"$PW\" -home /Users/runner 2>&1 | grep -v -i -e password -e '^.*-----' || true",
       "id runner",
       "sudo createhomedir -c -u runner >/dev/null",
       "if dseditgroup -o checkmember -m runner admin | grep -q '^yes'; then echo 'runner is an admin'; exit 1; fi",
@@ -83,7 +83,10 @@ build {
       "sudo chmod 600 /etc/kcpassword && sudo chown root:wheel /etc/kcpassword",
       "sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser runner",
       "sudo -u runner defaults -currentHost write com.apple.screensaver idleTime 0",
-      "echo 'runner ALL=(root) NOPASSWD: /sbin/shutdown -h now' | sudo EDITOR=tee visudo -f /etc/sudoers.d/runner-shutdown >/dev/null",
+      "echo 'runner ALL=(root) NOPASSWD: /sbin/shutdown -h now' > /tmp/runner-shutdown",
+      "sudo install -m 0440 -o root -g wheel /tmp/runner-shutdown /etc/sudoers.d/runner-shutdown && rm /tmp/runner-shutdown",
+      # Stage 1 left its own file 0644, which sudo takes but visudo -c refuses; it is removed at the end.
+      "sudo chmod 0440 /etc/sudoers.d/admin-nopasswd",
       "sudo visudo -c",
     ]
   }
@@ -102,12 +105,10 @@ build {
     ]
   }
 
-  # The paravirtual GPU, or the image is no use for these jobs.
+  # What the build's machine shows as its display, for the log only: Tart's machine is not the Runner's, which
+  # gives the job the GPU. A job proves it with spectator/scripts/what-draws.mjs --gpu.
   provisioner "shell" {
-    inline = [
-      "system_profiler SPDisplaysDataType | tee /tmp/displays.txt",
-      "grep -q 'Apple Paravirtual device' /tmp/displays.txt",
-    ]
+    inline = ["system_profiler SPDisplaysDataType || true"]
   }
 
   provisioner "shell" {
@@ -128,7 +129,7 @@ build {
       "sudo install -m 644 -o root -g wheel /tmp/cf-files/cc.codefusion.start.plist /Library/LaunchDaemons/",
       "sudo install -m 644 -o root -g wheel /tmp/cf-files/cc.codefusion.job.plist /Library/LaunchAgents/",
       "plutil -lint /Library/LaunchDaemons/cc.codefusion.start.plist /Library/LaunchAgents/cc.codefusion.job.plist",
-      "rm -rf /tmp/cf-files /tmp/displays.txt",
+      "rm -rf /tmp/cf-files",
     ]
   }
 

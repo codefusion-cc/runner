@@ -34,8 +34,8 @@ The build runs in two stages:
 1. `base.pkr.hcl` installs macOS from Apple's restore image and goes through Setup Assistant over VNC (about 25
    minutes). Its machine is kept as `base-<build>-<hash of base.pkr.hcl>` and used again while that file is
    unchanged.
-2. `macos.pkr.hcl` clones it and adds the tools, the job's user and the scripts in `files/`. It fails unless the
-   guest shows the `Apple Paravirtual device` GPU.
+2. `macos.pkr.hcl` clones it and adds the tools, the job's user and the scripts in `files/`. Tart's machine
+   has no GPU to check, so a job proves it has one: `spectator/scripts/what-draws.mjs --gpu` in heimforge.
 
 `build.sh` refuses to run on anything but an Apple silicon Mac, a guest macOS newer than the Mac's own, or a work
 folder that isn't on APFS. It waits while the load is 16 or more, or while Valheim runs.
