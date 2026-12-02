@@ -773,6 +773,8 @@ fn a_folder_with_no_owner_is_left_while_young_and_a_file_in_jobs_is_removed() {
 }
 
 /// The registration goes first: a folder whose clones cannot be removed (a disk the system holds) keeps no share.
+/// macOS only: it holds the disks with a BSD file flag.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_job_folder_loses_its_share_before_its_disks() {
     let dir = tempfile::tempdir().unwrap();
