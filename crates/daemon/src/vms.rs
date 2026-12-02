@@ -514,6 +514,10 @@ impl Vms for VmHosts {
         }
         let _ = std::fs::remove_file(self.layout.socket(job));
         let _ = std::fs::remove_dir_all(self.layout.job_dir(job));
+        // A job's vm-host of before `job_disk_dir` was set made its folder, disk and all, in the state folder.
+        if self.job_disks.is_some() {
+            let _ = std::fs::remove_dir_all(self.layout.run().join(job));
+        }
         let _ = std::fs::remove_file(self.layout.state(job));
         let _ = std::fs::remove_file(self.spawned(job));
         self.exited.lock().expect("exited").remove(job);
@@ -1127,6 +1131,19 @@ mod tests {
             !left.exists(),
             "the job's folder in the job disks went with the job"
         );
+
+        // A job whose vm-host ran before the setting left its folder and disk in the state folder: the job is still
+        // found there, and its folder goes with it too.
+        let before = on.layout.run().join("j2");
+        std::fs::create_dir_all(&before).expect("the job's folder of before");
+        std::fs::write(before.join("scratch.img"), b"the job's disk").expect("a disk");
+        assert_eq!(on.jobs(), ["j2"]);
+        on.clean("j2");
+        assert!(
+            !before.exists(),
+            "the job's folder of before stayed in the state folder"
+        );
+        assert_eq!(on.jobs(), Vec::<String>::new());
     }
 
     #[test]
