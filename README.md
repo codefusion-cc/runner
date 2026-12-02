@@ -241,9 +241,10 @@ each 0400: `jitconfig`, the job's one-job registration, and `blocked`, the IPv4 
 `a.b.c.d/n` a line: the private and special ranges a Linux guest blocks, then `127.0.0.0/8`, then the networks this
 host is in (a local network, a VPN). The image's root LaunchDaemon loads a firewall that blocks each before the job's
 user logs in, and a guest without the file runs no job. The job's user is a standard one without sudo. The image
-starts GitHub's Actions runner with `jitconfig` at log-in and powers the machine off when the job is done. At the deadline or a stop the guest is asked to shut down, stopped after 30 s and
-its process killed after 10 s more. A machine that does not start (Apple's two machines taken by something else, an
-image this Mac cannot run) fails the job with the framework's reason, once.
+starts GitHub's Actions runner with `jitconfig` at log-in and powers the machine off when the job is done. At the
+deadline or a stop the guest is asked to shut down, stopped after 20 s (a Linux job's grace) and its process killed
+after 10 s more, before the daemon's own kill. A machine that does not start (Apple's two machines taken by something
+else, an image this Mac cannot run) fails the job with the framework's reason, once.
 
 ```json
 "macos": { "store": "/Volumes/External/codefusion-runner/macos", "image": "v1", "max_jobs": 1 }

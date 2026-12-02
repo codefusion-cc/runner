@@ -32,11 +32,14 @@ pub struct MacWaits {
     pub stop: Duration,
 }
 
-impl Default for MacWaits {
-    fn default() -> Self {
+impl MacWaits {
+    /// The waits of a job under the Runner's `limits`: the guest gets a Linux job's grace to shut down, and the
+    /// machine a stop's slack to end once stopped. The daemon kills a vm-host it asked to stop only after the grace,
+    /// the slack and `limits.kill` more, which leaves the kill of a machine that hangs and the folder's removal time.
+    pub fn of(limits: &Limits) -> Self {
         Self {
-            request: Duration::from_secs(30),
-            stop: Duration::from_secs(10),
+            request: limits.deadline_grace,
+            stop: limits.stop_slack,
         }
     }
 }

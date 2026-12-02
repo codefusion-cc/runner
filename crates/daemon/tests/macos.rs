@@ -4,13 +4,15 @@
 mod support;
 
 use cf_budget::Refusal as BudgetRefusal;
+use cf_daemon::MachineConfig;
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
 use cf_daemon::{Capped, Claim, EventKind, Slots};
 use cf_guest_proto::Workload;
-use cf_vmhost::macos::MacOsSettings;
+use cf_vmhost::macos::{MacOsSettings, MacWaits};
 use cf_vmhost::{End, GuestKind, JobRequest};
 use std::path::PathBuf;
+use std::time::Duration;
 use support::world::{SIZE, World};
 
 const MACOS_FULL: &str = "macos-full";
@@ -132,4 +134,29 @@ async fn a_host_without_macos_settings_takes_no_macos_job_and_its_other_jobs_are
         (GuestKind::Linux, None, "2026.10.1")
     );
     assert!(w.parts.store.load().iter().all(|record| !record.macos));
+}
+
+/// A stop gives the vm-host the job's grace and the stop's slack before it is killed: in that time it asks the guest
+/// to shut down, stops the machine, kills its process and removes the job's folder, the registration in it too.
+#[test]
+fn the_daemon_kills_a_macos_vm_host_only_after_it_had_its_waits_a_kill_and_the_folders_removal() {
+    for hours in [1, 6, 72] {
+        let deadline = Duration::from_secs(hours * 3600);
+        let vm = cf_vmhost::Limits::for_deadline(deadline);
+        let waits = MacWaits::of(&vm);
+        let daemon = MachineConfig::new("mac-1", "2026.10.1", "boot", deadline).limits;
+        let killed_at = Duration::from_millis(daemon.grace.0 + daemon.stop.0);
+        // The vm-host kills a machine that hangs in its stop at once; `vm.kill` is left for that and the removal.
+        let done_by = waits.request + waits.stop + vm.kill;
+        assert!(
+            done_by <= killed_at,
+            "{hours} h: the vm-host is done by {done_by:?}, the daemon kills it at {killed_at:?}"
+        );
+        assert!(
+            waits.request >= vm.deadline_grace,
+            "the guest gets a Linux job's grace"
+        );
+        // At its deadline the vm-host ends the job well before the daemon's own backstop.
+        assert!(deadline + done_by < Duration::from_millis(daemon.job.0));
+    }
 }

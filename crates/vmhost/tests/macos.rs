@@ -758,3 +758,33 @@ fn a_folder_with_no_owner_is_left_while_young_and_a_file_in_jobs_is_removed() {
     assert!(!store.jobs().join("stray").exists());
     assert!(sweep(&MacStore::new(dir.path().join("none"))).is_empty());
 }
+
+/// The registration goes first: a folder whose clones cannot be removed (a disk the system holds) keeps no share.
+#[test]
+fn a_job_folder_loses_its_share_before_its_disks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = installed(dir.path());
+    let folder = left_folder(&store, "job-1", Some(gone()), None);
+    for name in [AUX, "a-disk", "z-disk"] {
+        fs::write(folder.join(name), b"clone").unwrap();
+    }
+    let held: Vec<PathBuf> = [DISK, AUX, "a-disk", "z-disk"]
+        .iter()
+        .map(|name| folder.join(name))
+        .collect();
+    let flag = |path: &Path, flags: u32| {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a path that lives for the call, and a flag word.
+        assert_eq!(unsafe { libc::chflags(path.as_ptr(), flags) }, 0);
+    };
+    for disk in &held {
+        flag(disk, libc::UF_IMMUTABLE);
+    }
+    let removed = macos::remove_job_folder(&folder);
+    let share_left = folder.join(SHARE).exists();
+    for disk in &held {
+        flag(disk, 0);
+    }
+    assert!(removed.is_err());
+    assert!(!share_left, "the share outlived the disks");
+}

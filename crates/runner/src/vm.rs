@@ -137,7 +137,7 @@ pub fn host(state_dir: &str, host: &Host) -> Result<(), String> {
             &layout,
             request,
             limits,
-            cf_vmhost::macos::MacWaits::default(),
+            cf_vmhost::macos::MacWaits::of(&limits),
             cf_vmhost::macos::host_version().as_deref(),
             &CANCEL,
         ),

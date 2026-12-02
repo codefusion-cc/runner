@@ -72,12 +72,16 @@ pub fn sweep(store: &MacStore) -> Vec<String> {
     said
 }
 
-/// Removes a job's folder: its share is read-only to everyone, its own user included, so it is opened up first.
+/// Removes a job's folder, its share with the registration first, then the clones of the disks. The share is
+/// read-only to everyone, its own user included, so it is opened up before.
 pub fn remove_job_folder(folder: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let _ = fs::set_permissions(folder.join(super::SHARE), fs::Permissions::from_mode(0o700));
-    match fs::remove_dir_all(folder) {
+    let gone = |result: std::io::Result<()>| match result {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
-    }
+    };
+    let share = folder.join(super::SHARE);
+    let _ = fs::set_permissions(&share, fs::Permissions::from_mode(0o700));
+    gone(fs::remove_dir_all(&share))?;
+    gone(fs::remove_dir_all(folder))
 }
