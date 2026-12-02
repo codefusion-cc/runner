@@ -661,6 +661,9 @@ mod tests {
         std::fs::write(left.join(cf_vmhost::macos::DISK), "clone").expect("a clone");
         let other = cf_vmhost::macos::MacStore::new(&store).job("job-2");
         std::fs::create_dir_all(&other).expect("another job");
+        // A store is this user's alone, as `macos-image install` makes it; another is not cleared.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).expect("private");
         let vms = VmHosts::new("/nonexistent", folder.path().join("state")).with_macos_store(Some(store));
         vms.clean("job-1");
         assert!(!left.exists());

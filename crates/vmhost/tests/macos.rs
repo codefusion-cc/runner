@@ -1164,3 +1164,46 @@ fn a_sooner_stop_after_the_deadline_or_a_cancel_wins() {
         job.left_clean(&state);
     }
 }
+
+/// A store others may write is not this Runner's to act on: a `machine` planted in a job's folder there would have the
+/// Runner kill a live process of its own user. `clear_job` refuses it as the sweep does and says so; a store that is
+/// not there says nothing, since every job's end, a Linux one's too, asks.
+#[test]
+fn a_job_in_a_store_others_may_write_is_not_cleared_and_its_planted_machine_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = installed(dir.path());
+    let (machine, reaped) = machine_process();
+    let left = left_folder(&store, "job-1", Some(gone()), Some(machine));
+    fs::set_permissions(store.root(), fs::Permissions::from_mode(0o770)).unwrap();
+    let said = clear_job(&store, "job-1");
+    assert!(machine.alive(), "a planted machine's process was killed");
+    assert!(left.join(SHARE).join(JITCONFIG).exists());
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("not a folder of this user's alone"), "{said:?}");
+    // SAFETY: kill takes two numbers; the process is this test's own child.
+    unsafe { libc::kill(machine.pid as i32, libc::SIGKILL) };
+    reaped.join().unwrap();
+    fs::set_permissions(store.root(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let nowhere = MacStore::new(dir.path().join("none"));
+    assert!(clear_job(&nowhere, "job-1").is_empty());
+}
+
+/// A `share` that is a link opens up nothing it points at when its folder is removed.
+#[test]
+fn removing_a_job_folder_whose_share_is_a_link_leaves_what_it_points_at_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o500)).unwrap();
+    let folder = dir.path().join("job-1");
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder.join(SHARE)).unwrap();
+    let removed = macos::remove_job_folder(&folder);
+    let mode = fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mode, 0o500, "the link's target was opened up");
+    assert!(removed.is_ok());
+    assert!(!folder.exists());
+    assert!(elsewhere.exists());
+}

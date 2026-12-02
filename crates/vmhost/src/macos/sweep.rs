@@ -59,8 +59,16 @@ pub fn sweep(store: &MacStore) -> Vec<String> {
 }
 
 /// Ends and removes what one job left once its vm-host is gone: [`sweep`] for that job alone, whatever the folder's
-/// age. A folder whose vm-host still runs is left to it.
+/// age. A folder whose vm-host still runs is left to it. Nothing while the store is not there; a store that is not
+/// this user's alone (0700) is refused, with a line that says so.
 pub fn clear_job(store: &MacStore, job: &str) -> Vec<String> {
+    if fs::symlink_metadata(store.root()).is_err() {
+        return Vec::new();
+    }
+    // A process named in a store others may write is not this Runner's to kill.
+    if let Err(why) = super::ready::store_private(store.root()) {
+        return vec![format!("what the macOS job {job} left is not cleared: {why}")];
+    }
     let folder = store.job(job);
     let alone = fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir())
         && !owner_in(&folder, OWNER_FILE).is_some_and(|owner| owner.alive());
@@ -100,7 +108,10 @@ pub fn remove_job_folder(folder: &Path) -> std::io::Result<()> {
         other => other,
     };
     let share = folder.join(super::SHARE);
-    let _ = fs::set_permissions(&share, fs::Permissions::from_mode(0o700));
+    // Opened up only when it is the share itself: a link's target is not the job's.
+    if fs::symlink_metadata(&share).is_ok_and(|found| found.is_dir()) {
+        let _ = fs::set_permissions(&share, fs::Permissions::from_mode(0o700));
+    }
     gone(fs::remove_dir_all(&share))?;
     gone(fs::remove_dir_all(folder))
 }
