@@ -69,6 +69,13 @@ pub trait Vms: Send + Sync {
     /// Removes, now and then, what vm-hosts that are gone left outside the state folder: a container engine's
     /// containers and networks. Asked at every tick; it never waits on what it asks.
     fn tidy(&self) {}
+
+    /// Removes what jobs whose vm-host is gone left in the job disks' own folder ([`cf_vmhost::sweep_job_disks`]),
+    /// and says what, a line each. Nothing where job disks are in the state folder. It may wait on the folder's
+    /// volume, so it is asked on a thread of its own.
+    fn sweep_job_disks(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// How often the engine is swept for what dead vm-hosts left. Each sweep is a call to the engine, which a rootless
@@ -123,6 +130,8 @@ pub struct VmHosts {
     sweeping: Arc<AtomicBool>,
     /// The store of macOS jobs, whose folder of a job is cleared with the job ([`Vms::clean`]).
     macos_store: Option<PathBuf>,
+    /// The job disks' own folder, which each vm-host is told of (`--job-disk-dir`).
+    job_disks: Option<PathBuf>,
 }
 
 impl VmHosts {
@@ -139,6 +148,16 @@ impl VmHosts {
             swept: Arc::default(),
             sweeping: Arc::default(),
             macos_store: None,
+            job_disks: None,
+        }
+    }
+
+    /// The same vm-hosts, whose Linux jobs have their folder and disk in `job_disks` in place of the state folder.
+    pub fn with_job_disks(self, job_disks: Option<cf_vmhost::JobDisks>) -> VmHosts {
+        VmHosts {
+            layout: self.layout.with_job_disks(job_disks.clone()),
+            job_disks: job_disks.map(|disks| disks.dir),
+            ..self
         }
     }
 
@@ -200,6 +219,9 @@ impl VmHosts {
             }
         };
         command.arg("vm").arg("--state-dir").arg(&self.state_dir);
+        if let Some(job_disks) = &self.job_disks {
+            command.arg("--job-disk-dir").arg(job_disks);
+        }
         if let Some((socket, machine)) = &self.engine {
             command.arg("--engine").arg(socket).arg("--machine").arg(machine);
         }
@@ -477,6 +499,10 @@ impl Vms for VmHosts {
         jobs.sort();
         jobs.dedup();
         jobs
+    }
+
+    fn sweep_job_disks(&self) -> Vec<String> {
+        cf_vmhost::sweep_job_disks(&self.layout)
     }
 
     fn clean(&self, job: &str) {
@@ -1055,6 +1081,52 @@ mod tests {
         assert!(!vms.spawned("j1").exists());
         assert!(!left.exists(), "the machine's folder and its disk are gone");
         assert_eq!(vms.jobs(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn with_job_disks_each_vm_host_is_told_where_and_a_jobs_folder_there_goes_with_the_job() {
+        let folder = tempfile::tempdir().expect("folder");
+        let state = folder.path().join("state");
+        let args = |vms: &VmHosts| -> Vec<String> {
+            vms.command("j1")
+                .expect("a command")
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let off = VmHosts::new(SLEEP, &state);
+        let state_arg = state.display().to_string();
+        assert_eq!(args(&off), ["vm", "--state-dir", state_arg.as_str()]);
+        assert_eq!(
+            off.clone().with_job_disks(None).layout,
+            off.layout,
+            "off changes nothing"
+        );
+
+        let disks = cf_vmhost::JobDisks {
+            dir: folder.path().join("jobs"),
+            volumes: folder.path().join("Volumes"),
+        };
+        let on = VmHosts::new(SLEEP, &state).with_job_disks(Some(disks.clone()));
+        let jobs_arg = disks.dir.display().to_string();
+        assert_eq!(
+            args(&on),
+            [
+                "vm",
+                "--state-dir",
+                state_arg.as_str(),
+                "--job-disk-dir",
+                jobs_arg.as_str()
+            ]
+        );
+        let left = disks.run().join("j1");
+        std::fs::create_dir_all(&left).expect("the job's folder");
+        std::fs::write(left.join("scratch.img"), b"the job's disk").expect("a disk");
+        on.clean("j1");
+        assert!(
+            !left.exists(),
+            "the job's folder in the job disks went with the job"
+        );
     }
 
     #[test]

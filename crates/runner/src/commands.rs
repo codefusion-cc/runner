@@ -32,10 +32,11 @@ const USAGE: &str = "usage: codefusion-runner
   macos-image install <folder> --version <v> --config <file>
                                         install a macOS image bundle into the store the settings' `macos`
                                         names, each file checked against its manifest
-  vm --state-dir <folder> [--host-cpus <list>] [--engine <socket> --machine <name>]
+  vm --state-dir <folder> [--host-cpus <list>] [--engine <socket> --machine <name>] [--job-disk-dir <folder>]
                                         the vm-host of one job; on Linux --host-cpus are the CPUs its
                                         machine runs on (such as 4-7), by default the fastest; with
-                                        --engine the job runs in a container of that engine
+                                        --engine the job runs in a container of that engine; with
+                                        --job-disk-dir a Linux job's disk goes in that folder
   vmm                                   the virtual machine monitor this build carries (Linux)
   boot-proof [--memory-mb N] [--timeout-s N, at most 3600] [--host-cpus <list>]
              [--engine <socket> --image <version>]
@@ -179,7 +180,7 @@ fn macos_install(folder: &str, version: &str, config: &str) -> Result<(), String
     let macos = config
         .macos
         .ok_or("the settings have no `macos`: name the store there first")?;
-    volume_mounted(&macos.store, Path::new(VOLUMES))?;
+    volume_mounted(&macos.store, Path::new(VOLUMES), "the macOS store")?;
     let installed = MacStore::new(&macos.store).install(
         Path::new(folder),
         version,
@@ -275,8 +276,16 @@ fn host_options<'a>(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn vm_host(state: &str, options: &[&str]) -> Result<(), String> {
-    let host = host_options(options, "--machine", |_, _| Err(USAGE.into()))?;
-    crate::vm::host(state, &host)
+    let mut job_disks = None;
+    let host = host_options(options, "--machine", |option, value| match option {
+        "--job-disk-dir" if job_disks.is_none() => {
+            job_disks = Some(cf_vmhost::JobDisks::new(value));
+            Ok(())
+        }
+        "--job-disk-dir" => Err(format!("{option} is given twice")),
+        _ => Err(USAGE.into()),
+    })?;
+    crate::vm::host(state, &host, job_disks)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -57,6 +57,10 @@ pub enum RunError {
     /// A macOS job's image or store is not one this host can run.
     #[error("{0}")]
     MacOs(String),
+    /// The job disks' own folder is not one a job's disk can be made in now: its volume not mounted, or a folder
+    /// others could change ([`crate::JobDisks::ready`]).
+    #[error("{0}")]
+    JobDisks(String),
 }
 
 /// What a container's guest waits past its vm-host's longest life before it ends the job by itself
@@ -170,6 +174,10 @@ pub fn run(
     for folder in [layout.run(), layout.logs()] {
         make_dir(&folder).map_err(io(&folder))?;
         private(&folder).map_err(RunError::NotPrivate)?;
+    }
+    // Never the state folder in their place: a job whose disks' volume is not there does not start.
+    if let Some(disks) = layout.job_disks() {
+        disks.ready().map_err(RunError::JobDisks)?;
     }
     socket_fits(&socket_path)?;
     if state_path.exists() {
@@ -360,6 +368,13 @@ fn run_in(
     let mut events: VecDeque<Event> = VecDeque::new();
     let mut cancelled = false;
     let (mut looked, mut console_full) = (Instant::now(), false);
+    // On a volume of their own, the job's disk is looked at with the console: a volume that goes away mid-job takes
+    // the disk with it, and the machine's writes fail from then on.
+    let mut disk_kept = layout
+        .job_disks()
+        .filter(|_| !containers)
+        .and_then(|_| fs::metadata(&scratch_disk).ok())
+        .map(|found| (found.dev(), found.ino()));
     loop {
         while let Some(action) = actions.pop_front() {
             match action {
@@ -497,9 +512,17 @@ fn run_in(
             ));
             continue;
         }
-        if !console_full && looked.elapsed() >= TICK {
+        if (!console_full || disk_kept.is_some()) && looked.elapsed() >= TICK {
             looked = Instant::now();
-            if fs::metadata(&spec.console).is_ok_and(|log| log.len() > limits.console_bytes) {
+            if let Some(kept) = disk_kept
+                && let Some(why) = disk_gone(&scratch_disk, kept)
+            {
+                disk_kept = None;
+                actions.extend(machine.handle(Event::DiskGone(why), now));
+                continue;
+            }
+            if !console_full && fs::metadata(&spec.console).is_ok_and(|log| log.len() > limits.console_bytes)
+            {
                 console_full = true;
                 actions.extend(machine.handle(Event::ConsoleFull, now));
                 continue;
@@ -534,6 +557,21 @@ fn run_in(
             events.push_back(Event::DiskFull(request.scratch_bytes));
         }
         actions.extend(machine.handle(event, started.elapsed()));
+    }
+}
+
+/// Why the job's disk, which was the file `kept` (its device and inode), is not there any more; `None` while it is.
+fn disk_gone(disk: &Path, kept: (u64, u64)) -> Option<String> {
+    let gone = |what: String| {
+        Some(format!(
+            "the job's disk {} {what}: the volume it was on went away, so the job ended",
+            disk.display()
+        ))
+    };
+    match fs::metadata(disk) {
+        Ok(found) if (found.dev(), found.ino()) == kept => None,
+        Ok(_) => gone("is another file now".into()),
+        Err(error) => gone(format!("is not there ({error})")),
     }
 }
 

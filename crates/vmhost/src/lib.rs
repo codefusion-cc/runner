@@ -10,9 +10,10 @@
 //!   job to adopt, one whose vm-host does not is a job lost with it. The `pid` in the state is no proof of either:
 //!   once a vm-host is gone its number may be another process's, so nothing is signalled by it unchecked.
 //! - `run/<job>.sock`: a socket the vm-host answers on ([`control`]): one request a connection, the state back.
-//! - `run/<job>/`: the machine's own files, gone with the job. `logs/<job>.console.log` stays, 16 MiB at most:
-//!   a machine that writes more is stopped. It is made new for each job, so a job of a name used before starts
-//!   with an empty log.
+//! - `run/<job>/`: the machine's own files, gone with the job. With job disks of their own ([`JobDisks`], the
+//!   `job_disk_dir` setting) this folder and the disks' templates (`scratch/`) are in that folder instead.
+//!   `logs/<job>.console.log` stays, 16 MiB at most: a machine that writes more is stopped. It is made new for each
+//!   job, so a job of a name used before starts with an empty log.
 //!
 //! - On Linux, `machines/` holds the monitor's own folder of each running machine, and `programs/` the monitor the
 //!   Runner carries, unpacked by `cf-vmm-ch`. pasta is the system's (`apt install passt`).
@@ -31,6 +32,7 @@
 pub mod control;
 mod driver;
 mod host_net;
+mod job_disks;
 mod layout;
 mod machine;
 pub mod macos;
@@ -38,11 +40,14 @@ mod request;
 pub mod scratch;
 mod state;
 pub mod task;
+mod volume;
 
 pub use cf_vmm::GuestKind;
 pub use driver::{GUEST_GRACE, Guest, RunError, run};
 pub use host_net::{Network as HostNetwork, host_networks, network_of};
+pub use job_disks::{JobDisks, sweep as sweep_job_disks};
 pub use layout::{Layout, private, write_private};
 pub use machine::{Action, Event, Limits, Machine};
 pub use request::{JobRequest, RequestError, VM_OVERHEAD};
 pub use state::{End, Ended, JobState, OutOfMemory, Stage, StateError, out_of_memory};
+pub use volume::{VOLUMES, file_system, volume_mounted};

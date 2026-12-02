@@ -104,8 +104,9 @@ fn guest() -> Result<Guest<'static>, String> {
 }
 
 /// The vm-host of one job. The job's request comes on standard input, since it holds the job's registration with
-/// GitHub; the job's last state goes to standard output as one line of JSON.
-pub fn host(state_dir: &str, host: &Host) -> Result<(), String> {
+/// GitHub; the job's last state goes to standard output as one line of JSON. A Linux job's disk goes in `job_disks`
+/// when given, which must be ready first; a macOS job's clones are in its store whatever it says.
+pub fn host(state_dir: &str, host: &Host, job_disks: Option<cf_vmhost::JobDisks>) -> Result<(), String> {
     // A session of its own: the job does not end with the daemon that started it.
     // SAFETY: setsid takes no arguments; it fails, harmlessly, when a shell started this process as a group's leader.
     unsafe { libc::setsid() };
@@ -123,7 +124,7 @@ pub fn host(state_dir: &str, host: &Host) -> Result<(), String> {
         // SAFETY: the handler only stores into an atomic, which a signal handler may do.
         unsafe { libc::signal(signal, cancel as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
-    let layout = Layout::new(state_dir);
+    let layout = Layout::new(state_dir).with_job_disks(job_disks.filter(|_| !macos));
     let machine = host.engine.as_ref().map_or("", |(_, machine)| machine.as_str());
     let vmm = machines(&layout.machines(), &layout.programs(), host, machine)?;
     let limits = Limits::for_deadline(Duration::from_secs(request.deadline_s));

@@ -41,8 +41,8 @@ pub use machines::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use platform::{
-    HostMachines, HostService, HostSetup, Platform, This, budget_settings, host_service, records_dir,
-    state_disk_bytes,
+    HostMachines, HostService, HostSetup, Platform, This, budget_settings, host_service, job_disks_bytes,
+    records_dir, state_disk_bytes,
 };
 pub use records::{
     Disagrees, DiskStore, Ending, GithubJob, MemoryStore, RULES, Record, SavedSlot, Store, TestRunFacts,

@@ -1,5 +1,6 @@
-//! Where a vm-host's files are in the state folder.
+//! Where a vm-host's files are: in the state folder, and each job's disk where the settings put job disks.
 
+use crate::job_disks::JobDisks;
 use cf_image::store::Store;
 use std::fs;
 use std::io::Write as _;
@@ -57,17 +58,37 @@ pub(crate) fn make_dir(path: &Path) -> std::io::Result<()> {
 
 /// The state folder's layout. Every name that goes into a path was checked to be plain by [`crate::JobRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Layout(PathBuf);
+pub struct Layout {
+    state: PathBuf,
+    /// Where the job disks and their templates are when not in the state folder.
+    job_disks: Option<JobDisks>,
+}
 
 impl Layout {
-    /// The layout of this state folder.
+    /// The layout of this state folder, with the job disks in it.
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
-        Self(state_dir.as_ref().to_path_buf())
+        Self {
+            state: state_dir.as_ref().to_path_buf(),
+            job_disks: None,
+        }
     }
 
-    /// `run/`: one state file, one socket and one folder a running job.
+    /// The same layout with each job's folder and the disks' templates in `job_disks`; `None` keeps them in the
+    /// state folder.
+    #[must_use]
+    pub fn with_job_disks(self, job_disks: Option<JobDisks>) -> Self {
+        Self { job_disks, ..self }
+    }
+
+    /// Where the job disks are when not in the state folder.
+    pub fn job_disks(&self) -> Option<&JobDisks> {
+        self.job_disks.as_ref()
+    }
+
+    /// `run/`: one state file and one socket a running job, and with the job disks in the state folder the job's
+    /// folder too.
     pub fn run(&self) -> PathBuf {
-        self.0.join("run")
+        self.state.join("run")
     }
 
     /// The job's state file.
@@ -80,9 +101,13 @@ impl Layout {
         self.run().join(format!("{job}.sock"))
     }
 
-    /// The folder of the job's machine: its kernel, its disk. Gone with the job.
+    /// The folder of the job's machine: its kernel, its disk. Gone with the job. `run/<job>` in the state folder,
+    /// or in the job disks' folder when there is one.
     pub fn job_dir(&self, job: &str) -> PathBuf {
-        self.run().join(job)
+        self.job_disks
+            .as_ref()
+            .map_or_else(|| self.run(), JobDisks::run)
+            .join(job)
     }
 
     /// The job's console log, which outlives it.
@@ -92,7 +117,7 @@ impl Layout {
 
     /// `images/`: the installed images, a [`cf_image::store::Store`].
     pub fn images(&self) -> PathBuf {
-        self.0.join("images")
+        self.state.join("images")
     }
 
     /// The root file system of an installed image.
@@ -105,26 +130,29 @@ impl Layout {
     /// nobody else can write to any of these.
     pub(crate) fn trusted_for(&self, image: &str) -> [PathBuf; 4] {
         let images = self.images();
-        [self.rootfs(image), images.join(image), images, self.0.clone()]
+        [self.rootfs(image), images.join(image), images, self.state.clone()]
     }
 
     /// `logs/`: the console logs.
     pub fn logs(&self) -> PathBuf {
-        self.0.join("logs")
+        self.state.join("logs")
     }
 
     /// `machines/`: on Linux, the monitor's own folder of each running machine (its vsock socket, its events).
     pub fn machines(&self) -> PathBuf {
-        self.0.join("machines")
+        self.state.join("machines")
     }
 
     /// `programs/`: on Linux, cloud-hypervisor as the Runner carries it, unpacked.
     pub fn programs(&self) -> PathBuf {
-        self.0.join("programs")
+        self.state.join("programs")
     }
 
-    /// `scratch/`: one formatted, empty disk an image and size, which every job's disk is a copy of.
+    /// `scratch/`: one formatted, empty disk an image and size, which every job's disk is a copy of. In the job
+    /// disks' folder when there is one: a copy shares its template's blocks only on the same volume.
     pub fn scratch_templates(&self) -> PathBuf {
-        self.0.join("scratch")
+        self.job_disks
+            .as_ref()
+            .map_or_else(|| self.state.join("scratch"), JobDisks::scratch)
     }
 }

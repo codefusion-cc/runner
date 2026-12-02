@@ -91,6 +91,9 @@ pub enum Event {
     Layer(u64),
     /// A container's writable layer holds more than the job's disk of this many bytes would.
     DiskFull(u64),
+    /// The job's disk is no longer where it was made, for this reason: its volume went away. What the machine writes
+    /// fails from now on, so it is not waited for.
+    DiskGone(String),
     /// Time went by.
     Tick,
 }
@@ -417,6 +420,11 @@ impl Machine {
             }
             (Stage::Done, Event::DiskFull(_)) => self.kill(now),
             (Stage::Killing, Event::DiskFull(_)) => Vec::new(),
+            // Another boot would meet no disk either.
+            (Stage::Booting, Event::DiskGone(why)) => self.give_up(End::BootFailed, why, now),
+            (Stage::Running | Stage::Stopping, Event::DiskGone(why)) => self.give_up(End::Failed, why, now),
+            (Stage::Done, Event::DiskGone(_)) => self.kill(now),
+            (Stage::Killing, Event::DiskGone(_)) => Vec::new(),
 
             (_, Event::Tick) => self.tick(now),
         }

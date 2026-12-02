@@ -15,7 +15,8 @@ mod run;
 mod store;
 mod sweep;
 
-pub use ready::{APPLE_LIMIT, MacOsSettings, VOLUMES, check, volume_mounted};
+pub use crate::volume::{VOLUMES, volume_mounted};
+pub use ready::{APPLE_LIMIT, MacOsSettings, check};
 pub use run::{MacWaits, blocked_networks, run_macos};
 pub use store::{
     AUX, DISK, FileEntry, HARDWARE_MODEL, IMAGE_FILES, Installed, MANIFEST, MacStore, Manifest, host_version,
