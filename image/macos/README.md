@@ -6,14 +6,16 @@ Command Line Tools and GitHub's Actions runner, and it runs exactly one job per 
 ## What runs in the guest
 
 - `cf-start.sh` runs as root at boot (`/Library/LaunchDaemons/cc.codefusion.start.plist`). It waits for the share's
-  `jitconfig` and `blocked`, then loads pf rules. Out of the guest go only DHCP and DNS to the NAT's gateway, and IPv4
-  to anything that is not in `blocked` (the private ranges and every network the Mac is in) or on the NAT's own
-  network. IPv6 is dropped, and nothing comes in unless the guest started it. It then copies the JIT config to the
-  job's user and unmounts the share. A missing or malformed file powers the machine off.
+  `jitconfig` and `blocked`, then writes pf rules to `/etc/pf.conf` and loads them. Out of the guest go only DHCP and
+  DNS to the NAT's gateway, and IPv4 to anything that is not in `blocked` (the private ranges and every network the
+  Mac is in) or on the NAT's own network. IPv6 is dropped, and nothing comes in unless the guest started it. It then
+  copies the JIT config to the job's user and unmounts the share. A missing or malformed file powers the machine off.
+  It stays running and powers the machine off if the loaded rules change or pf goes off; Apple's own pf loader
+  (`com.apple.pfctl`) is disabled in the image.
 - `cf-job.sh` runs in the session of `runner`, a standard user that logs in by itself (`cc.codefusion.job.plist` in
   `/Library/LaunchAgents`). It waits for `cf-start.sh`, runs the Actions runner with the JIT config and powers off.
   `runner` may run `sudo shutdown -h now` and nothing else as root, so a job can't turn the filter off.
-- Nothing listens: Screen Sharing and Remote Login are off, and `admin`'s password is replaced with a random one
+- Nothing listens: Screen Sharing and Remote Login (`com.openssh.sshd`) are disabled, and `admin`'s password is replaced with a random one
   that nobody keeps.
 - The JIT config is never printed: `cf-start.sh` copies it, and `cf-job.sh` passes it only as the runner's argument.
   Their logs are `/var/log/cf-start.log` and `~runner/Library/Logs/cf-job.log`.

@@ -164,7 +164,7 @@ build {
   provisioner "shell" {
     expect_disconnect = true
     inline = [
-      "sudo sh -c 'launchctl disable system/com.apple.screensharing; dscl . -passwd /Users/admin \"$(openssl rand -base64 33)\"; rm -f /etc/sudoers.d/admin-nopasswd; systemsetup -f -setremotelogin off'",
+      "sudo sh -c 'launchctl disable system/com.apple.screensharing; launchctl disable system/com.openssh.sshd; launchctl disable system/com.apple.pfctl; dscl . -passwd /Users/admin \"$(openssl rand -base64 33)\"; rm -f /etc/sudoers.d/admin-nopasswd; systemsetup -f -setremotelogin off'",
     ]
   }
 }

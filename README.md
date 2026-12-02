@@ -286,6 +286,10 @@ One install runs at a time.
 codefusion-runner macos-image install <folder> --version v1 --config <file>
 ```
 
+`scripts/macos-rollout-mac.sh <bundle folder> <version> [cpus]` does both on a Mac: it installs the bundle, adds the
+`macos` settings with the manifest's SHA-256 to a copy of the configuration, has `check` accept it, swaps it in and
+waits for the Runner to start again on it. A file the Runner would not start on goes back.
+
 `uninstall` stops the agent and every machine, removes every scale set and registration at GitHub and says what it
 could not remove; `--leave` also tells the console the Mac is gone, `--purge` deletes the state folder with its images.
 
