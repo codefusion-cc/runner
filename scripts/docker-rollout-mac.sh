@@ -67,7 +67,8 @@ for minute in $(seq 1 "$WAIT_MINUTES"); do
   sleep 60
   # The start itself: the "new settings" line also says "then the Runner starts again".
   if [ -n "$(said 'the Runner starts version=')" ]; then
-    echo "done: the Runner started again on image $(plutil -extract image raw -o - "$CONFIG"), docker_repos $(plutil -extract docker_repos json -o - "$CONFIG" | tr -d '\\'), repos $(plutil -extract repos json -o - "$CONFIG" 2>/dev/null | tr -d '\\' || echo 'every private one')"
+    served=$(plutil -extract repos json -o - "$CONFIG" 2>/dev/null) && served=$(printf '%s' "$served" | tr -d '\\') || served='every private one'
+    echo "done: the Runner started again on image $(plutil -extract image raw -o - "$CONFIG"), docker_repos $(plutil -extract docker_repos json -o - "$CONFIG" | tr -d '\\'), repos $served"
     rm -f "$CONFIG.before-docker"
     exit 0
   fi

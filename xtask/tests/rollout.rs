@@ -297,6 +297,12 @@ fn docker_reads_no_repos_from_an_older_plutil_that_says_why_on_standard_output()
     let mac = mac_with(&[NEW_SETTINGS, STARTS], serde_json::json!({}), true);
     let output = mac.docker();
     assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(
+        last(&output),
+        r#"done: the Runner started again on image image-2026.12.02-1, docker_repos ["codefusion-cc/bigusson-presta","codefusion-cc/runner-first-job"], repos every private one"#,
+        "{}",
+        said(&output)
+    );
     assert!(
         mac.settings().get("repos").is_none(),
         "no `repos` serves every private repository and stays so: {}",
@@ -313,6 +319,13 @@ fn docker_adds_its_repositories_to_a_list_that_narrows_the_served_ones() {
     );
     let output = mac.docker();
     assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert!(
+        last(&output).ends_with(
+            r#"repos ["codefusion-cc/heimforge","codefusion-cc/runner-first-job","codefusion-cc/bigusson-presta"]"#
+        ),
+        "{}",
+        said(&output)
+    );
     assert_eq!(
         mac.settings()["repos"],
         serde_json::json!([
