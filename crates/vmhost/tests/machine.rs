@@ -821,6 +821,44 @@ fn a_machine_that_fills_its_console_is_stopped_and_never_booted_again() {
     );
 }
 
+#[test]
+fn a_disk_gone_mid_job_fails_it_unless_a_stop_came_first_whose_reason_stays_the_end() {
+    let gone = || Event::DiskGone("the volume went away".into());
+    let (mut machine, _) = Machine::new(limits(), s(0));
+    assert_eq!(machine.handle(gone(), s(1)), [Action::StopVm, Action::Publish]);
+    assert_eq!((machine.boots(), end_of(&machine)), (1, Some(End::BootFailed)));
+
+    let mut machine = running(limits());
+    assert_eq!(machine.handle(gone(), s(2)), [Action::StopVm, Action::Publish]);
+    assert_eq!(
+        (machine.stage(), end_of(&machine)),
+        (Stage::Killing, Some(End::Failed))
+    );
+    assert!(
+        machine
+            .ended(0)
+            .unwrap()
+            .message
+            .unwrap()
+            .contains("volume went away")
+    );
+    assert_eq!(machine.handle(gone(), s(3)), []);
+
+    // A job cancelled, or stopped at its deadline, during its grace is that, not a failure of its own.
+    for reason in [StopReason::Cancelled, StopReason::Timeout] {
+        let mut machine = running(limits());
+        machine.handle(Event::StopAsked { reason, grace: s(30) }, s(2));
+        assert_eq!(machine.stage(), Stage::Stopping);
+        machine.handle(gone(), s(3));
+        assert_eq!(end_of(&machine), Some(End::of_stop(reason)));
+    }
+
+    let mut machine = running(limits());
+    machine.handle(exited(0), s(2));
+    assert_eq!(machine.handle(gone(), s(3)), [Action::StopVm, Action::Publish]);
+    assert_eq!(end_of(&machine), Some(End::Ok));
+}
+
 fn any_event() -> impl Strategy<Value = Event> {
     let reason = prop_oneof![
         Just(StopReason::Cancelled),
@@ -836,6 +874,7 @@ fn any_event() -> impl Strategy<Value = Event> {
         Just(Event::VmExited("x".into())),
         Just(Event::Tick),
         Just(Event::ConsoleFull),
+        Just(Event::DiskGone("x".into())),
         Just(hello()),
         Just(ready()),
         Just(Event::Guest(GuestMessage::Heartbeat(usage(1)))),

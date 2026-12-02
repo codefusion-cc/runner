@@ -422,7 +422,11 @@ impl Machine {
             (Stage::Killing, Event::DiskFull(_)) => Vec::new(),
             // Another boot would meet no disk either.
             (Stage::Booting, Event::DiskGone(why)) => self.give_up(End::BootFailed, why, now),
-            (Stage::Running | Stage::Stopping, Event::DiskGone(why)) => self.give_up(End::Failed, why, now),
+            // Under a stop the end is the stop's, as a full console's is.
+            (Stage::Running | Stage::Stopping, Event::DiskGone(why)) => {
+                let end = self.stop.map_or(End::Failed, |(reason, _)| End::of_stop(reason));
+                self.give_up(end, why, now)
+            }
             (Stage::Done, Event::DiskGone(_)) => self.kill(now),
             (Stage::Killing, Event::DiskGone(_)) => Vec::new(),
 
