@@ -830,11 +830,10 @@ fn a_job_cleared_after_its_vm_host_went_loses_its_machine_and_folder_and_one_who
     assert!(clear_job(&store, "job-4").is_empty(), "a job with no folder");
 }
 
-/// A macOS machine has no guest that counts its disk: its state says what its clones take of the store's volume, by
-/// their allocated blocks, so the daemon stops the job that fills it.
+/// A macOS machine has no guest that counts its disk: its state says what its clones own of the store's volume, the
+/// blocks not shared with the image, so the daemon stops the job that fills it. Fresh clones on APFS own nothing.
 #[test]
-fn a_running_macos_job_says_what_its_clones_take_of_the_disk() {
-    use std::os::unix::fs::MetadataExt as _;
+fn a_running_macos_job_says_what_its_clones_own_of_the_disk() {
     let job = job();
     let vmm = FakeVmm::new([Script::Machine {
         powers_off_after: Some(Duration::from_millis(800)),
@@ -850,11 +849,11 @@ fn a_running_macos_job_says_what_its_clones_take_of_the_disk() {
                 && state.stage == Stage::Running
                 && let Some(said) = state.scratch_bytes
             {
-                let blocks: u64 = [DISK, AUX]
+                let owned: u64 = [DISK, AUX]
                     .iter()
-                    .map(|name| fs::metadata(folder.join(name)).map_or(0, |found| found.blocks() * 512))
+                    .filter_map(|name| macos::owned_bytes(&folder.join(name)))
                     .sum();
-                return Some((said, blocks));
+                return Some((said, owned));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -863,12 +862,13 @@ fn a_running_macos_job_says_what_its_clones_take_of_the_disk() {
     let state = job
         .run(&vmm, Duration::from_secs(60), &AtomicBool::new(false))
         .unwrap();
-    let (said, blocks) = looked
+    let (said, owned) = looked
         .join()
         .unwrap()
         .expect("a running state that says what its clones take");
-    assert_eq!(said, blocks);
-    assert!(said > 0);
+    assert_eq!(said, owned);
+    #[cfg(target_os = "macos")]
+    assert_eq!(said, 0, "fresh clones of the image own none of its blocks");
     job.left_clean(&state);
 }
 
@@ -905,4 +905,45 @@ fn an_image_is_installed_and_offered_only_when_its_manifest_is_the_one_the_setti
     };
     let error = macos::check(&named_other, &volumes, HOST).unwrap_err();
     assert!(error.contains("not the one the settings name"), "{error}");
+}
+
+/// A clone of an image shares every block with it: only what is written into the clone after is the job's own, which
+/// is what the daemon counts and the disk loses. Here on an APFS volume (the build's own folder).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_clone_owns_only_the_blocks_written_into_it() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (image, clone) = (dir.path().join("image"), dir.path().join("clone"));
+    let mut file = fs::File::create(&image).unwrap();
+    file.write_all(&vec![7u8; (16 * MIB) as usize]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(
+        macos::owned_bytes(&image).unwrap() >= 16 * MIB,
+        "a file alone owns its blocks"
+    );
+    let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: two NUL terminated paths that live for the call.
+    assert_eq!(
+        unsafe { libc::clonefile(path(&image).as_ptr(), path(&clone).as_ptr(), 0) },
+        0,
+        "an APFS clone"
+    );
+    let owned = macos::owned_bytes(&clone).unwrap();
+    assert!(owned < 64 * 1024, "a fresh clone owns {owned} bytes");
+
+    let mut file = fs::OpenOptions::new().write(true).open(&clone).unwrap();
+    file.seek(SeekFrom::Start(4 * MIB)).unwrap();
+    file.write_all(&vec![9u8; MIB as usize]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let owned = macos::owned_bytes(&clone).unwrap();
+    assert!(
+        (MIB..MIB + 64 * 1024).contains(&owned),
+        "a clone with 1 MiB written owns {owned} bytes"
+    );
+    assert!(macos::owned_bytes(&dir.path().join("none")).is_none());
 }

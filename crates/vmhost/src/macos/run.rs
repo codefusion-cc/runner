@@ -1,7 +1,7 @@
 //! One macOS job: the machine runs GitHub's Actions runner from its share by itself and powers off; the vm-host
 //! starts it, watches it end, and ends it at the deadline or on a stop.
 
-use super::store::{AUX, DISK, HARDWARE_MODEL, MacStore, not_newer_than_host};
+use super::store::{AUX, DISK, HARDWARE_MODEL, MacStore, not_newer_than_host, owned_bytes};
 use super::sweep::{MACHINE_FILE, OWNER_FILE, remove_job_folder};
 use super::{BLOCKED, JITCONFIG, SHARE};
 use crate::control;
@@ -363,15 +363,10 @@ pub fn blocked_networks(host: &[crate::host_net::Network]) -> String {
         .collect()
 }
 
-/// What these files take of their disk, by their allocated blocks: a clone shares every block with its image until
-/// the guest writes it. `None` while none of them is there.
+/// What these files take of their disk that is theirs alone ([`owned_bytes`]): a clone shares every block with its
+/// image until the guest writes it. `None` while none of them is there.
 fn allocated(files: &[std::path::PathBuf]) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt as _;
-    let sizes: Vec<u64> = files
-        .iter()
-        .filter_map(|file| fs::symlink_metadata(file).ok())
-        .map(|found| found.blocks().saturating_mul(512))
-        .collect();
+    let sizes: Vec<u64> = files.iter().filter_map(|file| owned_bytes(file)).collect();
     (!sizes.is_empty()).then(|| sizes.iter().sum())
 }
 

@@ -437,6 +437,61 @@ fn take_file(from: &Path, to: &Path, entry: &FileEntry) -> Result<(), String> {
     fs::set_permissions(to, fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())
 }
 
+/// What a file takes of its disk that no other file shares: for an APFS clone, the blocks written since it was
+/// cloned. `None` when the file is not there.
+pub fn owned_bytes(path: &Path) -> Option<u64> {
+    let found = fs::symlink_metadata(path).ok()?;
+    #[cfg(target_os = "macos")]
+    if let Some(private) = private_size(path) {
+        return Some(private);
+    }
+    // No private size from the file system (not APFS, or not macOS): the allocated blocks, which for a clone count
+    // the blocks it still shares with its image too, so a clone counts as more than it took.
+    Some(found.blocks().saturating_mul(512))
+}
+
+/// APFS's private size of a file: the bytes of its blocks no clone shares (`ATTR_CMNEXT_PRIVATESIZE`). `None` when
+/// the file system does not say.
+#[cfg(target_os = "macos")]
+fn private_size(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
+    };
+    // The answer: its length, the attributes returned (five groups), then the size as an off_t.
+    let mut answer = [0u8; 4 + 20 + 8 + 8];
+    // SAFETY: a NUL terminated path, the list of what is asked, and a buffer of the length passed, which the call
+    // writes at most that much of. FSOPT_NOFOLLOW reads a link itself, which is never a clone of an image.
+    let read = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut wanted).cast(),
+            answer.as_mut_ptr().cast(),
+            answer.len(),
+            libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_NOFOLLOW,
+        )
+    };
+    let word = |at: usize| {
+        answer
+            .get(at..at + 4)
+            .and_then(|bytes| Some(u32::from_ne_bytes(bytes.try_into().ok()?)))
+    };
+    let length = usize::try_from(word(0)?).ok()?;
+    // The fork group of the attributes returned, after the common, volume, directory and file groups.
+    if read != 0 || length < 32 || word(4 + 16)? & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
+        return None;
+    }
+    let size = i64::from_ne_bytes(answer.get(24..32)?.try_into().ok()?);
+    u64::try_from(size).ok()
+}
+
 /// An APFS clone of `from` at `to`; false when the file system makes none.
 fn clone(from: &Path, to: &Path) -> bool {
     #[cfg(target_os = "macos")]
