@@ -15,7 +15,7 @@ mod store;
 mod sweep;
 
 pub use ready::{APPLE_LIMIT, MacOsSettings, VOLUMES, check, volume_mounted};
-pub use run::{MacWaits, run_macos};
+pub use run::{MacWaits, blocked_networks, run_macos};
 pub use store::{
     AUX, DISK, FileEntry, HARDWARE_MODEL, IMAGE_FILES, Installed, MANIFEST, MacStore, Manifest, host_version,
     not_newer_than_host, parse_version,
@@ -26,3 +26,6 @@ pub use sweep::{MACHINE_FILE, OWNER_FILE, remove_job_folder, sweep};
 pub const SHARE: &str = "share";
 /// The Actions runner's one-job configuration, in the share.
 pub const JITCONFIG: &str = "jitconfig";
+/// The IPv4 networks the guest keeps its job from, in the share: one `a.b.c.d/n` a line. The image's firewall,
+/// loaded by root before the job's user logs in, blocks each, and a guest with no such file runs no job.
+pub const BLOCKED: &str = "blocked";

@@ -4,8 +4,8 @@
 use cf_guest_proto::{Secret, StopReason, Workload};
 use cf_vmhost::control::{self, Request};
 use cf_vmhost::macos::{
-    self, AUX, DISK, HARDWARE_MODEL, IMAGE_FILES, Installed, JITCONFIG, MACHINE_FILE, MANIFEST,
-    MacOsSettings, MacStore, MacWaits, OWNER_FILE, SHARE, run_macos, sweep,
+    self, AUX, BLOCKED, DISK, HARDWARE_MODEL, IMAGE_FILES, Installed, JITCONFIG, MACHINE_FILE, MANIFEST,
+    MacOsSettings, MacStore, MacWaits, OWNER_FILE, SHARE, blocked_networks, run_macos, sweep,
 };
 use cf_vmhost::{End, JobRequest, JobState, Layout, Limits, RunError, Stage};
 use cf_vmm::testing::{FakeVmm, Script, Stop};
@@ -411,6 +411,63 @@ fn a_guest_that_powers_off_ends_the_job_ok_with_its_share_read_only_and_everythi
         fs::read(job.store.image("v1").join(DISK)).unwrap(),
         contents(DISK)
     );
+}
+
+/// The networks the guest's firewall blocks: every private and special range, loopback, and the host's own networks
+/// after them, each once.
+const RANGES: &str = "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n169.254.0.0/16\n100.64.0.0/10\n0.0.0.0/8\n\
+                      192.0.0.0/24\n198.18.0.0/15\n224.0.0.0/4\n240.0.0.0/4\n127.0.0.0/8\n";
+
+#[test]
+fn the_blocked_list_is_the_ranges_then_loopback_then_the_hosts_networks_each_once() {
+    assert_eq!(blocked_networks(&[]), RANGES);
+    assert_eq!(
+        blocked_networks(&[
+            ([192, 168, 0, 0], 16),
+            ([203, 0, 113, 0], 24),
+            ([203, 0, 113, 0], 24),
+            ([10, 0, 0, 0], 8)
+        ]),
+        format!("{RANGES}203.0.113.0/24\n")
+    );
+}
+
+#[test]
+fn the_share_holds_the_blocked_networks_of_this_host_read_only_next_to_the_registration() {
+    let job = job();
+    let vmm = FakeVmm::new([Script::Machine {
+        powers_off_after: Some(Duration::from_millis(600)),
+        heeds_request: true,
+        stop: Stop::Obeys,
+    }]);
+    let share = job.store.job("job-1").join(SHARE);
+    let looked = std::thread::spawn(move || {
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(5) {
+            if fs::symlink_metadata(&share).is_ok_and(|found| found.permissions().mode() & 0o777 == 0o500) {
+                return fs::read_to_string(share.join(BLOCKED))
+                    .ok()
+                    .map(|text| (text, mode(&share.join(BLOCKED))));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    });
+    let state = job
+        .run(&vmm, Duration::from_secs(60), &AtomicBool::new(false))
+        .unwrap();
+    let mut expected = RANGES.to_string();
+    for (network, prefix) in cf_vmhost::host_networks() {
+        let line = format!(
+            "{}.{}.{}.{}/{prefix}\n",
+            network[0], network[1], network[2], network[3]
+        );
+        if !expected.lines().any(|seen| format!("{seen}\n") == line) {
+            expected.push_str(&line);
+        }
+    }
+    assert_eq!(looked.join().unwrap(), Some((expected, 0o400)));
+    job.left_clean(&state);
 }
 
 #[test]

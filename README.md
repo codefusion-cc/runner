@@ -236,9 +236,12 @@ ended: exit status: 70"}`, `{"ok": true, "checkedAt": "…"}` after a pass, and 
 `runs-on: [self-hosted, cf-8g, cf-macos-gpu]` runs a job in a macOS machine of its own: Apple's Virtualization
 framework with its GPU, a display of 1920x1080 that no window shows, NAT, a keyboard and a pointer. `cf-macos-gpu`
 alone is a machine of 8 GB. Each job boots from APFS clones of the image's disk and auxiliary storage, with a new
-machine identifier, so nothing of one job is in the next. The guest gets one read-only shared folder holding only
-`jitconfig`, the job's one-job registration; the image starts GitHub's Actions runner with it at log-in and powers the
-machine off when the job is done. At the deadline or a stop the guest is asked to shut down, stopped after 30 s and
+machine identifier, so nothing of one job is in the next. The guest gets one read-only shared folder with two files,
+each 0400: `jitconfig`, the job's one-job registration, and `blocked`, the IPv4 networks the job may not reach, one
+`a.b.c.d/n` a line: the private and special ranges a Linux guest blocks, then `127.0.0.0/8`, then the networks this
+host is in (a local network, a VPN). The image's root LaunchDaemon loads a firewall that blocks each before the job's
+user logs in, and a guest without the file runs no job. The job's user is a standard one without sudo. The image
+starts GitHub's Actions runner with `jitconfig` at log-in and powers the machine off when the job is done. At the deadline or a stop the guest is asked to shut down, stopped after 30 s and
 its process killed after 10 s more. A machine that does not start (Apple's two machines taken by something else, an
 image this Mac cannot run) fails the job with the framework's reason, once.
 

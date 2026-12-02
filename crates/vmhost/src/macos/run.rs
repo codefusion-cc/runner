@@ -3,7 +3,7 @@
 
 use super::store::{AUX, DISK, HARDWARE_MODEL, MacStore, not_newer_than_host};
 use super::sweep::{MACHINE_FILE, OWNER_FILE, remove_job_folder};
-use super::{JITCONFIG, SHARE};
+use super::{BLOCKED, JITCONFIG, SHARE};
 use crate::control;
 use crate::driver::{RunError, replace};
 use crate::layout::{Layout, make_dir, private, write_private};
@@ -324,6 +324,21 @@ fn run_in(
     Ok(state)
 }
 
+/// What the guest keeps its job from: the private and special ranges, the host's loopback, and the networks the
+/// host is in (a local network, a VPN), each once and in that order, one `a.b.c.d/n` a line.
+pub fn blocked_networks(host: &[crate::host_net::Network]) -> String {
+    let mut seen = Vec::new();
+    let ranges = cf_nft::BLOCKED.iter().copied();
+    for network in ranges.chain([([127, 0, 0, 0], 8)]).chain(host.iter().copied()) {
+        if !seen.contains(&network) {
+            seen.push(network);
+        }
+    }
+    seen.iter()
+        .map(|([a, b, c, d], prefix)| format!("{a}.{b}.{c}.{d}/{prefix}\n"))
+        .collect()
+}
+
 /// Stops the machine by force, or kills it at once when it takes no stop.
 fn force(vm: &dyn Vm, reason: StopReason, now: Instant) -> Ending {
     if vm.stop().is_ok() {
@@ -335,7 +350,8 @@ fn force(vm: &dyn Vm, reason: StopReason, now: Instant) -> Ending {
 }
 
 /// Makes the job's share: one folder the guest mounts read-only, with `jitconfig`, the Actions runner's one-job
-/// configuration, readable by this user alone (0400). The configuration leaves the request here and nowhere else.
+/// configuration, and `blocked`, the networks the guest keeps the job from, each readable by this user alone (0400).
+/// The configuration leaves the request here and nowhere else.
 fn share_job(share: &Path, workload: &mut Workload) -> Result<(), String> {
     let Workload::ActionsRunner { jit_config } = workload else {
         return Err("a macOS job runs GitHub's Actions runner only".into());
@@ -350,6 +366,14 @@ fn share_job(share: &Path, workload: &mut Workload) -> Result<(), String> {
         .map_err(say)?;
     file.write_all(jit_config.expose().as_bytes()).map_err(say)?;
     drop(file);
+    // The guest's firewall reads it before the job's user logs in; a guest that finds none runs no job.
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(share.join(BLOCKED))
+        .and_then(|mut file| file.write_all(blocked_networks(&crate::host_net::host_networks()).as_bytes()))
+        .map_err(say)?;
     *workload = Workload::Command { argv: Vec::new() };
     fs::set_permissions(share, fs::Permissions::from_mode(0o500)).map_err(say)
 }
