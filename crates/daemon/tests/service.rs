@@ -27,6 +27,7 @@ use cf_ghapp::{Clock as _, Http, RetryPolicy};
 use cf_guest_proto::{Pressure as Stalls, Psi, StopReason};
 use cf_harness::{
     REPO, TestClock, Ticks, admin_requests_from_machines, app_on, enrolled, fast, key_app, key_tokens, until,
+    until_empty,
 };
 use cf_scaleset::ScaleSetClient;
 use cf_secret::Secret;
@@ -475,10 +476,43 @@ impl Rig {
 
     /// Nothing is left of any job on the Mac or at GitHub.
     async fn nothing_left(&self) {
-        until("no registration at GitHub", || self.github.runners().is_empty()).await;
-        until("no machine", || self.parts.vms.standing().is_empty()).await;
-        until("no slot", || self.machines.snapshot().budget.slots.is_empty()).await;
-        until("no record", || self.parts.store.load().is_empty()).await;
+        let records = || {
+            self.parts
+                .store
+                .load()
+                .into_iter()
+                .map(|record| record.runner)
+                .collect::<Vec<_>>()
+        };
+        let registered = until_empty(|| self.github.runners()).await;
+        assert!(
+            registered.is_empty(),
+            "gave up waiting for no registration at GitHub: {registered:?} still registered, machines started {:?}, \
+             standing {:?}, records {:?}",
+            self.parts
+                .vms
+                .started()
+                .iter()
+                .map(|start| &start.job)
+                .collect::<Vec<_>>(),
+            self.standing(),
+            records(),
+        );
+        let standing = until_empty(|| self.standing()).await;
+        assert!(
+            standing.is_empty(),
+            "gave up waiting for no machine: {standing:?} still standing"
+        );
+        let slots = until_empty(|| self.machines.snapshot().budget.slots).await;
+        assert!(
+            slots.is_empty(),
+            "gave up waiting for no slot: {slots:?} still held"
+        );
+        let left = until_empty(records).await;
+        assert!(
+            left.is_empty(),
+            "gave up waiting for no record: {left:?} still recorded"
+        );
         until("no report waits", || self.outbox.is_empty()).await;
         assert_eq!(self.parts.vms.files(), Vec::<String>::new());
     }
@@ -1995,6 +2029,13 @@ async fn a_job_put_first_that_github_holds_from_a_full_host_gets_an_actions_runn
     assert_eq!(own.len(), 1, "one Actions runner of its own: {own:?}");
     rig.settles("its machine beside the two", || rig.standing().len() == 3)
         .await;
+    // Its slot rang the listeners' bells, and their next polls tell GitHub the room beyond the counts is taken. A
+    // guest boots for many seconds, so its Actions runner comes online after them: before they land, GitHub's look
+    // would hand the job to the scale set, as in probe N, and the test would see whichever came first.
+    rig.settles("the scale set's polls offer no more room", || {
+        !rig.github.offers_room(REPO)
+    })
+    .await;
     rig.github.runner_online(&own[0]);
     rig.github.start_job(&own[0]);
     assert_eq!(rig.github.job_state(ops), Some(JobState::Running(own[0].clone())));

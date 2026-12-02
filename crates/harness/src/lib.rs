@@ -226,9 +226,19 @@ pub fn labels(names: &[&str]) -> Vec<String> {
 
 /// Waits (in real time) until `condition` holds, for at most eight seconds.
 pub async fn until(what: &str, condition: impl Fn() -> bool) {
+    let held = until_empty(|| if condition() { vec![] } else { vec![()] }).await;
+    assert!(held.is_empty(), "gave up waiting for {what}");
+}
+
+/// Waits as [`until`] does until `left` is empty, and says what is still left then: a caller's failure can name it
+/// rather than only what it waited for.
+pub async fn until_empty<T>(left: impl Fn() -> Vec<T>) -> Vec<T> {
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while !condition() {
-        assert!(std::time::Instant::now() < deadline, "gave up waiting for {what}");
+    loop {
+        let now = left();
+        if now.is_empty() || std::time::Instant::now() >= deadline {
+            return now;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
