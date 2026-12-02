@@ -312,6 +312,35 @@ fn a_disk_that_goes_away_mid_job_ends_the_job_as_failed_and_stops_its_machine() 
     assert!(!layout.socket("a").exists());
 }
 
+/// The guest's own failure, or its machine's end, may come before the next look at the disk: a disk gone by then
+/// is still why the job ended.
+#[test]
+fn a_disk_gone_just_before_the_guest_fails_or_its_machine_ends_is_why_the_job_failed() {
+    for crashes in [false, true] {
+        let folders = Folders::new();
+        let layout = &folders.layout;
+        let run = folders.disks().run();
+        let vmm = Arc::new(FakeVmm::new([
+            formatter(),
+            job(move |mut stream, power| {
+                say(&mut stream, GuestMessage::Heartbeat(usage()));
+                std::fs::remove_dir_all(&run).unwrap();
+                if crashes {
+                    power.crash("the storage device failed");
+                } else {
+                    // The job's step met the guest's I/O errors.
+                    say(&mut stream, GuestMessage::Exited(exited(1)));
+                }
+                power.wait_for_the_end();
+            }),
+        ]));
+        let ended = go(&vmm, layout, "a").unwrap().end.unwrap();
+        assert_eq!(ended.end, End::Failed, "crashes={crashes}");
+        let message = ended.message.unwrap_or_default();
+        assert!(message.contains("went away"), "crashes={crashes}: {message}");
+    }
+}
+
 #[test]
 fn a_disk_swapped_for_another_file_mid_job_is_gone_too() {
     let folders = Folders::new();

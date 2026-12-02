@@ -556,6 +556,15 @@ fn run_in(
         {
             events.push_back(Event::DiskFull(request.scratch_bytes));
         }
+        // The guest's failure on its disk's errors, or its machine's end, may come before the next look: a disk gone
+        // by then is why.
+        if let Some(kept) = disk_kept
+            && !matches!(event, Event::Tick)
+            && let Some(why) = disk_gone(&scratch_disk, kept)
+        {
+            disk_kept = None;
+            actions.extend(machine.handle(Event::DiskGone(why), started.elapsed()));
+        }
         actions.extend(machine.handle(event, started.elapsed()));
     }
 }
