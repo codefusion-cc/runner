@@ -25,7 +25,9 @@ STATE=$(plutil -extract state_dir raw -o - "$CONFIG")
 RUNNER=$STATE/bin/codefusion-runner
 LOG=$STATE/logs/runner.log
 echo "Runner $("$RUNNER" version), config $CONFIG"
-"$RUNNER" help 2>&1 | grep -q 'macos-image install' || { echo "this Runner has no macOS jobs yet (update it first)"; exit 1; }
+# `help` exits 1, and grep -q would stop reading early; neither may count as "no macOS jobs" under pipefail.
+commands=$("$RUNNER" help 2>&1 || true)
+grep -q 'macos-image install' <<<"$commands" || { echo "this Runner has no macOS jobs yet (update it first)"; exit 1; }
 
 # The new settings, with the manifest's hash pinned: the install and every readiness check refuse another manifest.
 SHA=$(shasum -a 256 "$BUNDLE/manifest.json" | cut -d' ' -f1)
