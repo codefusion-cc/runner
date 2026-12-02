@@ -96,13 +96,32 @@ pub fn run_macos(
             _ => RunError::Io(folder.display().to_string(), error),
         })?;
     // Who runs the job, first: a Runner that starts again leaves the folder of a vm-host that runs alone.
-    if let Some(me) = Owner::this() {
-        let _ = write_private(&folder.join(OWNER_FILE), me.label().as_bytes());
-    }
+    claim(&folder, Owner::this(), write_private)?;
     let result = run_in(vmm, layout, &store, &folder, request, limits, waits, cancel);
     let _ = remove_job_folder(&folder);
     let _ = fs::remove_file(layout.socket(&job));
     result
+}
+
+/// Writes who runs the job into its new folder, or removes the folder and fails the job: a folder with no owner is
+/// one a stopped Runner left, and the next look removes it under the running machine.
+fn claim(
+    folder: &Path,
+    owner: Option<Owner>,
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), RunError> {
+    let path = folder.join(OWNER_FILE);
+    let written = match owner {
+        Some(me) => write(&path, me.label().as_bytes())
+            .map_err(|error| RunError::Io(path.display().to_string(), error)),
+        None => Err(RunError::MacOs(
+            "the system does not say when this vm-host started, which its job's folder must name".into(),
+        )),
+    };
+    if written.is_err() {
+        let _ = remove_job_folder(folder);
+    }
+    written
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,4 +395,32 @@ fn share_job(share: &Path, workload: &mut Workload) -> Result<(), String> {
         .map_err(say)?;
     *workload = Workload::Command { argv: Vec::new() };
     fs::set_permissions(share, fs::Permissions::from_mode(0o500)).map_err(say)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder with no owner in it would be taken for one a stopped Runner left, and removed under the running job.
+    #[test]
+    fn a_job_whose_owner_cannot_be_written_or_known_fails_and_leaves_no_folder() {
+        let dir = std::env::temp_dir().join(format!("cf-claim-{}", std::process::id()));
+        let me = Owner::this().expect("this process");
+        for (owner, fails) in [(Some(me), true), (None, false)] {
+            fs::create_dir_all(&dir).unwrap();
+            let refused = claim(&dir, owner, |_, _| {
+                if fails {
+                    Err(std::io::Error::other("the disk is full"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(refused.is_err(), "owner {owner:?}");
+            assert!(!dir.exists(), "owner {owner:?}");
+        }
+        fs::create_dir_all(&dir).unwrap();
+        claim(&dir, Some(me), write_private).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(OWNER_FILE)).unwrap(), me.label());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
