@@ -226,6 +226,7 @@ fn run_in(
         boot_ms: machine.and_then(Machine::boot_ms),
         usage: machine.and_then(Machine::usage).cloned(),
         resident_bytes: None,
+        scratch_bytes: None,
         cpu_load: machine.and_then(Machine::cpu_load),
         pressure_peak: machine.and_then(Machine::pressure_peak),
         host_cpu: None,

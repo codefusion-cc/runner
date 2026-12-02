@@ -297,3 +297,59 @@ fn a_small_disk_takes_a_job_once_its_hold_is_lowered_and_holds_under_it() {
         })
     );
 }
+
+/// A macOS job's clones of its image grow on the store's volume, and the free disk the budget reads is that
+/// volume's when it has less: its usage says what its clones take, so the job that fills the store is stopped.
+#[test]
+fn a_macos_job_filling_the_store_is_stopped() {
+    let lowered = dal1()
+        .limited(&disk(Some(3 * GIB), Some(GIB), Some(6 * GIB)))
+        .unwrap();
+    let mut budget = watched_with_free(lowered, 4 * GIB);
+    let grant = budget.claim(secs(60), Size::G2).expect("a job starts");
+    budget.confirm(grant.slot).unwrap();
+    budget
+        .usage(
+            secs(62),
+            grant.slot,
+            Usage {
+                resident_bytes: 4 * GIB,
+                scratch_bytes: 3 * GIB,
+            },
+        )
+        .unwrap();
+    assert_eq!(budget.scratch_bytes(grant.slot), Some(3 * GIB));
+    let mut reading = calm(secs(62));
+    reading.available_bytes = 10 * GIB;
+    reading.disk_free_bytes = GIB - 1;
+    assert_eq!(
+        budget.observe(secs(62), Some(reading)).evict,
+        Some(Eviction {
+            slot: grant.slot,
+            cause: EvictionCause::Disk
+        }),
+        "the only job, which fills the store, is not stopped"
+    );
+}
+
+/// A job whose disk may grow by more than the free disk above the hold does not start: the hold is what keeps the
+/// Mac's own work going.
+#[test]
+fn the_disk_has_room_for_a_job_only_with_its_growth_free_above_the_hold() {
+    let lowered = dal1()
+        .limited(&disk(Some(3 * GIB), Some(GIB), Some(6 * GIB)))
+        .unwrap();
+    let budget = watched_with_free(lowered, 4 * GIB);
+    assert_eq!(budget.disk_room(secs(60), 0), Ok(()));
+    assert_eq!(budget.disk_room(secs(60), GIB), Ok(()));
+    assert_eq!(
+        budget.disk_room(secs(60), GIB + 1),
+        Err(Refusal::Trouble(Trouble::DiskLow))
+    );
+    assert_eq!(
+        budget.disk_room(secs(60), u64::MAX),
+        Err(Refusal::Trouble(Trouble::DiskLow))
+    );
+    let blind = cf_budget::Budget::new(dal1()).unwrap();
+    assert_eq!(blind.disk_room(secs(60), 0), Err(Refusal::Blind));
+}

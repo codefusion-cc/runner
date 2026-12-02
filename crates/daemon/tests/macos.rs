@@ -3,11 +3,13 @@
 
 mod support;
 
+use cf_budget::GIB;
 use cf_budget::Refusal as BudgetRefusal;
 use cf_daemon::MachineConfig;
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
 use cf_daemon::{Capped, Claim, EventKind, Slots};
+use cf_guest_proto::StopReason;
 use cf_guest_proto::Workload;
 use cf_vmhost::macos::{MacOsSettings, MacWaits};
 use cf_vmhost::{End, GuestKind, JobRequest};
@@ -159,4 +161,97 @@ fn the_daemon_kills_a_macos_vm_host_only_after_it_had_its_waits_a_kill_and_the_f
         // At its deadline the vm-host ends the job well before the daemon's own backstop.
         assert!(deadline + done_by < Duration::from_millis(daemon.job.0));
     }
+}
+
+/// A store with image `v1` whose disk and auxiliary storage are this large (sparse: they take no disk here).
+fn store_of(disk: u64, aux: u64) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let image = cf_vmhost::macos::MacStore::new(dir.path()).image("v1");
+    std::fs::create_dir_all(&image).unwrap();
+    for (name, bytes) in [(cf_vmhost::macos::DISK, disk), (cf_vmhost::macos::AUX, aux)] {
+        std::fs::File::create(image.join(name))
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+    }
+    dir
+}
+
+fn free(w: &World, bytes: u64) {
+    w.m.with_host(|host| host.set(|r| r.disk_free_bytes = bytes));
+    pass(&w.m, 61);
+}
+
+/// Each clone may grow to its image's whole size on the store's volume: a macOS job starts only with that free above
+/// the hold, and a second one only with room for what the first may still grow by, too.
+#[tokio::test]
+async fn a_macos_job_starts_only_with_its_images_whole_size_free_above_the_hold() {
+    let store = store_of(10 * GIB, GIB);
+    let mut w = world(Some(MacOsSettings {
+        store: store.path().to_path_buf(),
+        ..settings(2)
+    }));
+    let hold = w.m.settings().disk_hold_bytes;
+    free(&w, hold + 11 * GIB - 1);
+    assert_eq!(
+        w.m.reserve_capped(SIZE, Capped::MacOs)
+            .map(|_| ())
+            .map_err(|refusal| refusal.0),
+        Err("disk".to_string())
+    );
+    assert!(w.m.reserve(SIZE).is_ok(), "a Linux job has its own disk");
+    free(&w, hold + 11 * GIB);
+    let ticket =
+        w.m.reserve_capped(SIZE, Capped::MacOs)
+            .expect("room for its image");
+    let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
+        panic!("the promise is claimed");
+    };
+    let runner = w.start_on(ticket).await.expect("the machine starts");
+    // The first clone took 3 GiB of its 11 so far: a second needs 11 GiB and the first's 8 still to come.
+    w.parts.vms.scratch(job_name(&runner), 3 * GIB);
+    pass(&w.m, 2);
+    free(&w, hold + 19 * GIB - 1);
+    assert_eq!(
+        w.m.reserve_capped(SIZE, Capped::MacOs)
+            .map(|_| ())
+            .map_err(|refusal| refusal.0),
+        Err("disk".to_string())
+    );
+    free(&w, hold + 19 * GIB);
+    assert!(w.m.reserve_capped(SIZE, Capped::MacOs).is_ok());
+}
+
+/// A macOS machine has no guest that counts its disk: its vm-host reads its clones, and when the store fills, the
+/// macOS job is the one stopped, not a Linux job with less on the disk.
+#[tokio::test]
+async fn a_macos_job_filling_the_store_is_the_one_stopped_for_disk() {
+    let store = store_of(GIB, GIB);
+    let mut w = world(Some(MacOsSettings {
+        store: store.path().to_path_buf(),
+        ..settings(1)
+    }));
+    let linux = w.running().await;
+    w.parts.vms.usage(job_name(&linux), 100 << 20, GIB);
+    let ticket = w.m.reserve_capped(SIZE, Capped::MacOs).expect("room");
+    let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
+        panic!("the promise is claimed");
+    };
+    let macos = w.start_on(ticket).await.expect("the machine starts");
+    w.github(EventKind::Started, &macos, "");
+    w.parts.vms.ready(job_name(&macos));
+    w.parts.vms.scratch(job_name(&macos), 30 * GIB);
+    pass(&w.m, 2);
+    let below = w.m.settings().disk_evict_bytes - 1;
+    w.m.with_host(|host| host.set(|r| r.disk_free_bytes = below));
+    pass(&w.m, 2);
+    assert_eq!(
+        w.parts
+            .vms
+            .stopped()
+            .iter()
+            .map(|s| (s.0.clone(), s.1))
+            .collect::<Vec<_>>(),
+        [(job_name(&macos).to_string(), StopReason::EvictedDisk)]
+    );
 }

@@ -122,6 +122,10 @@ pub struct JobState {
     /// or when its process could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_bytes: Option<u64>,
+    /// What the machine's own disks take of the host's disk now, by their allocated blocks, where no guest counts
+    /// it ([`JobState::usage`]): a macOS machine's clones of its image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_bytes: Option<u64>,
     /// The CPUs the job kept busy over about the last 10 s, in hundredths of a CPU (150 is one and a half); of
     /// [`JobState::cpus`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

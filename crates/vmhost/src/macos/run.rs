@@ -148,6 +148,7 @@ fn run_in(
         .open(&console)
         .map_err(|error| RunError::Io(console.display().to_string(), error))?;
     let started = Instant::now();
+    let clones = [folder.join(DISK), folder.join(AUX)];
     let snapshot = |stage: Stage, boot_ms: Option<u64>, end: Option<Ended>| JobState {
         job: job.clone(),
         pid: std::process::id(),
@@ -161,6 +162,7 @@ fn run_in(
         boot_ms,
         usage: None,
         resident_bytes: None,
+        scratch_bytes: allocated(&clones),
         cpu_load: None,
         pressure_peak: None,
         host_cpu: None,
@@ -359,6 +361,18 @@ pub fn blocked_networks(host: &[crate::host_net::Network]) -> String {
     seen.iter()
         .map(|([a, b, c, d], prefix)| format!("{a}.{b}.{c}.{d}/{prefix}\n"))
         .collect()
+}
+
+/// What these files take of their disk, by their allocated blocks: a clone shares every block with its image until
+/// the guest writes it. `None` while none of them is there.
+fn allocated(files: &[std::path::PathBuf]) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    let sizes: Vec<u64> = files
+        .iter()
+        .filter_map(|file| fs::symlink_metadata(file).ok())
+        .map(|found| found.blocks().saturating_mul(512))
+        .collect();
+    (!sizes.is_empty()).then(|| sizes.iter().sum())
 }
 
 /// Stops the machine by force, or kills it at once when it takes no stop.

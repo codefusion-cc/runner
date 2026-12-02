@@ -251,7 +251,10 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
 ```
 
 - `store`: an absolute folder on an APFS volume, which may be another volume than `state_dir`'s. It holds
-  `images/<version>/` and each running job's `jobs/<job>/`. The disk settings hold for its volume too.
+  `images/<version>/` and each running job's `jobs/<job>/`. The disk settings hold for its volume too: each clone
+  may grow to its image's whole size, so a macOS job starts only with that much free above the hold, besides what
+  running ones may still grow by, and its vm-host reports the blocks its clones take, so the job that fills the
+  volume is the one stopped.
 - `image`: the image every macOS job runs. `max_jobs`: 1 or 2 (1).
 - The host adds `cf-macos-gpu` to its `labels` itself, and offers it only while the store's volume is mounted, the
   store is the Runner user's alone (0700), and the image is installed, verified and no newer than the Mac's macOS.

@@ -761,6 +761,25 @@ impl Budget {
         Ok(())
     }
 
+    /// Whether the disk keeps `bytes` free above the hold ([`Settings::disk_hold_bytes`]) on the newest reading,
+    /// with what the system frees as soon as it is needed: room for a job whose disk may grow by that much.
+    pub fn disk_room(&self, now: Now, bytes: u64) -> Result<(), Refusal> {
+        let reading = self.watch.fresh(&self.settings, now).ok_or(Refusal::Blind)?;
+        let free = reading
+            .disk_free_bytes
+            .saturating_add(reading.disk_reclaimable_bytes);
+        if free < self.settings.disk_hold_bytes.saturating_add(bytes) {
+            return Err(Refusal::Trouble(Trouble::DiskLow));
+        }
+        Ok(())
+    }
+
+    /// What a slot's job last said its disk holds ([`Usage::scratch_bytes`]); `None` before it said.
+    pub fn scratch_bytes(&self, slot: SlotId) -> Option<u64> {
+        let (_, usage) = self.slots.get(&slot)?.usage?;
+        Some(usage.scratch_bytes)
+    }
+
     /// What a slot's VM is counted with on the host: the most of the Mac's memory it can take.
     pub fn host_bytes(&self, slot: SlotId) -> Result<u64, UnknownSlot> {
         self.slots

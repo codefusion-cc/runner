@@ -813,3 +813,45 @@ fn a_job_cleared_after_its_vm_host_went_loses_its_machine_and_folder_and_one_who
     assert!(running.join(SHARE).join(JITCONFIG).exists());
     assert!(clear_job(&store, "job-4").is_empty(), "a job with no folder");
 }
+
+/// A macOS machine has no guest that counts its disk: its state says what its clones take of the store's volume, by
+/// their allocated blocks, so the daemon stops the job that fills it.
+#[test]
+fn a_running_macos_job_says_what_its_clones_take_of_the_disk() {
+    use std::os::unix::fs::MetadataExt as _;
+    let job = job();
+    let vmm = FakeVmm::new([Script::Machine {
+        powers_off_after: Some(Duration::from_millis(800)),
+        heeds_request: true,
+        stop: Stop::Obeys,
+    }]);
+    let (layout, folder) = (job.layout.clone(), job.store.job("job-1"));
+    let looked = std::thread::spawn(move || {
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(5) {
+            if let Ok(text) = fs::read_to_string(layout.state("job-1"))
+                && let Ok(state) = serde_json::from_str::<JobState>(&text)
+                && state.stage == Stage::Running
+                && let Some(said) = state.scratch_bytes
+            {
+                let blocks: u64 = [DISK, AUX]
+                    .iter()
+                    .map(|name| fs::metadata(folder.join(name)).map_or(0, |found| found.blocks() * 512))
+                    .sum();
+                return Some((said, blocks));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    });
+    let state = job
+        .run(&vmm, Duration::from_secs(60), &AtomicBool::new(false))
+        .unwrap();
+    let (said, blocks) = looked
+        .join()
+        .unwrap()
+        .expect("a running state that says what its clones take");
+    assert_eq!(said, blocks);
+    assert!(said > 0);
+    job.left_clean(&state);
+}

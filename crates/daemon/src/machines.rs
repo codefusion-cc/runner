@@ -1027,7 +1027,17 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             .usage
             .as_ref()
             .map(|usage| usage.memory_peak_bytes.min(state.vm_bytes));
-        let Some(held) = resident.or(peak) else {
+        // A macOS machine has no guest to count anything: what its process holds is not known then, so it counts
+        // with its whole size, and its disk is what its vm-host read of its clones.
+        let scratch = state
+            .usage
+            .as_ref()
+            .map(|usage| usage.disk_bytes)
+            .or(state.scratch_bytes);
+        let Some(held) = resident
+            .or(peak)
+            .or_else(|| state.scratch_bytes.map(|_| state.vm_bytes))
+        else {
             return;
         };
         let _ = inner.budget.usage(
@@ -1035,7 +1045,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             slot,
             Usage {
                 resident_bytes: held,
-                scratch_bytes: state.usage.as_ref().map_or(0, |usage| usage.disk_bytes),
+                scratch_bytes: scratch.unwrap_or(0),
             },
         );
     }
@@ -1998,8 +2008,33 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             Capped::Docker if held >= self.cap(kind) => Err(Refusal(DOCKER_FULL.to_string())),
             Capped::Docker => Ok(()),
             Capped::MacOs => cf_budget::macos_admit(held, self.cap(kind))
+                .and_then(|()| self.macos_disk_room(inner))
                 .map_err(|refusal| Refusal(refusal.name().to_string())),
         }
+    }
+
+    /// Whether the store's volume has room above the hold for one more macOS machine: each clone may grow to its
+    /// image's whole size, the new one from nothing and each running one by what it has not taken yet. The free disk
+    /// the budget reads is the store's volume's when that has less. An image whose size cannot be read counts as
+    /// none: the store's own check keeps the label from being offered then.
+    fn macos_disk_room(&self, inner: &mut Inner<H>) -> Result<(), cf_budget::Refusal> {
+        let Some(macos) = &self.config.macos else {
+            return Ok(());
+        };
+        let image = cf_vmhost::macos::MacStore::new(&macos.store).image(&macos.image);
+        let whole: u64 = [cf_vmhost::macos::DISK, cf_vmhost::macos::AUX]
+            .iter()
+            .filter_map(|name| std::fs::metadata(image.join(name)).ok())
+            .map(|found| found.len())
+            .sum();
+        let to_come = inner
+            .capped
+            .iter()
+            .filter(|(_, kind)| **kind == Capped::MacOs)
+            .map(|(slot, _)| whole.saturating_sub(inner.budget.scratch_bytes(*slot).unwrap_or(0)))
+            .fold(whole, u64::saturating_add);
+        let now = inner.host.now();
+        inner.budget.disk_room(now, to_come)
     }
 
     /// [`Slots::reserve_for`], and for a job put first ([`cf_budget::Turn::first`]) when `first` says so.

@@ -996,6 +996,7 @@ mod tests {
             boot_ms: None,
             usage: None,
             resident_bytes: None,
+            scratch_bytes: None,
             cpu_load: None,
             pressure_peak: None,
             host_cpu: None,
