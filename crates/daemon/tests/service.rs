@@ -7526,3 +7526,47 @@ async fn a_macos_jobs_folder_its_killed_vm_host_left_is_removed_at_the_next_look
     assert!(!jobs.job("job-1").exists(), "the killed vm-host's folder is left");
     assert!(jobs.job("job-2").exists(), "a running job's folder went");
 }
+
+/// The sweep runs whenever the store is there and this user's alone, not only while its image passes: a job's
+/// machine and registration outlive an image that went bad. A store others may write is not swept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_vm_hosts_macos_folder_is_removed_while_the_image_fails_but_not_from_a_store_others_may_write()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    std::fs::remove_file(store.join("images/v1/verified")).expect("the mark");
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    let jobs = cf_vmhost::macos::MacStore::new(&store);
+    let killed = {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("a vm-host");
+        let owner = cf_vmm::Owner::of(child.id()).expect("its start");
+        child.kill().expect("killed");
+        child.wait().expect("gone");
+        owner
+    };
+    let leave = |job: &str| {
+        let folder = jobs.job(job);
+        std::fs::create_dir_all(&folder).expect("a folder");
+        std::fs::write(folder.join(cf_vmhost::macos::OWNER_FILE), killed.label()).expect("its owner");
+    };
+    leave("job-1");
+    runner.look_at_macos();
+    runner.discover().await;
+    assert!(!serves_macos(&runner), "an image no longer verified is offered");
+    assert!(!jobs.job("job-1").exists(), "left while the image fails");
+
+    leave("job-2");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o770)).expect("opened");
+    rig.later(Duration::from_secs(31));
+    runner.look_at_macos();
+    assert!(jobs.job("job-2").exists(), "swept a store others may write");
+}

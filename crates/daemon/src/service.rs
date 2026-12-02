@@ -2649,7 +2649,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     }
 
     /// Looks whether this host runs macOS jobs ([`cf_vmhost::macos::check`]): the store's volume mounted, the store
-    /// there, its image installed, verified and no newer than this Mac. Each time the store is there, what macOS jobs
+    /// there, its image installed, verified and no newer than this Mac. Each look, whatever the image, what macOS jobs
     /// whose vm-host is gone left is ended and removed first, so a machine left running holds none of Apple's two
     /// places and no registration outlives its job. At most every [`ServiceConfig::macos_every`]; when the answer changes, the label sets are read
     /// again and the log says why.
@@ -2671,11 +2671,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let (volumes, host) = &shared.config.macos_host;
         let found = cf_vmhost::macos::check(settings, volumes, host.as_deref())
             .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version));
-        // Every look: a vm-host killed while its Runner runs leaves its machine, its clones and its registration.
-        if found.is_ok() {
-            for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
-                tracing::warn!(%said, "what a macOS job left");
-            }
+        // Every look, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones and
+        // its registration. The sweep leaves a store that is not there or not this user's alone.
+        for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
+            tracing::warn!(%said, "what a macOS job left");
         }
         if look.found.as_ref() == Some(&found) {
             return;

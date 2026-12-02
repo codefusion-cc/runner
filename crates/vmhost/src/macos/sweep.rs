@@ -20,9 +20,14 @@ fn owner_in(folder: &Path, name: &str) -> Option<Owner> {
 
 /// Ends and removes what macOS jobs left whose vm-host no longer runs: the machine, by its process, only while that
 /// very process still runs (its number, start and boot), and then the job's folder with its clones and share. A job
-/// whose vm-host runs is left to it. Says what it did, a line each, for the log.
+/// whose vm-host runs is left to it. Nothing while the store is not there or not this user's alone (0700). Says what
+/// it did, a line each, for the log.
 pub fn sweep(store: &MacStore) -> Vec<String> {
     let mut said = Vec::new();
+    // Only a store of this user's alone: a process named in one others may write is not this Runner's to kill.
+    if super::ready::store_private(store.root()).is_err() {
+        return said;
+    }
     let Ok(entries) = fs::read_dir(store.jobs()) else {
         return said;
     };
