@@ -124,9 +124,9 @@ pub struct ServiceConfig {
     pub macos_host: (PathBuf, Option<String>),
     /// How often whether this host runs macOS jobs is looked at again.
     pub macos_every: Duration,
-    /// How long a look at the macOS store, on a thread of its own, may go without an answer: macOS may hold every
+    /// How long a look at the macOS store, on a thread of its own, may go without ending: macOS may hold every
     /// open on the store's volume (a privacy prompt nobody answers at the Mac's screen, a disk that hangs). Past it
-    /// the store does not answer until the look ends.
+    /// the store does not answer until the look ends. Well over a disk waking up or a left machine ended.
     pub macos_answer: Duration,
 }
 
@@ -166,7 +166,7 @@ impl ServiceConfig {
                 cf_vmhost::macos::host_version(),
             ),
             macos_every: Duration::from_secs(30),
-            macos_answer: Duration::from_secs(5),
+            macos_answer: Duration::from_secs(30),
         }
     }
 }
@@ -502,8 +502,20 @@ struct MacOsLook {
     found: Option<Result<String, String>>,
     /// When the look under way began on its thread: no other starts until it ends.
     under_way: Option<Instant>,
-    /// Whether the look under way has its answer, the store's or that it does not answer.
+    /// Whether the look under way has its answer: its own, once it ended, or that the store does not answer.
     answered: bool,
+}
+
+/// Ends the look under way when dropped, on any way out of the look's thread.
+struct LookEnds<'a>(&'a Mutex<MacOsLook>);
+
+impl Drop for LookEnds<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .under_way = None;
+    }
 }
 
 impl MacOsLook {
@@ -2692,10 +2704,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             let answer = shared.config.macos_answer;
             if !look.answered && began.elapsed() >= answer {
                 let why = format!(
-                    "the macOS store {} does not answer within {} s: macOS may be asking at this Mac's screen to \
-                     let codefusion-runner reach the volume (Privacy & Security, Files and Folders)",
+                    "the macOS store {} does not answer within {answer:?}: macOS may be asking at this Mac's screen \
+                     to let codefusion-runner reach the volume (Privacy & Security, Files and Folders)",
                     settings.store.display(),
-                    answer.as_secs()
                 );
                 if look.take(Err(why)) {
                     shared.rediscover.notify_one();
@@ -2720,31 +2731,25 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .name("macos-look".into())
             .spawn(move || {
                 let shared = &*looking;
-                let take = |found| {
-                    if shared.macos.lock().expect("macos").take(found) {
-                        shared.rediscover.notify_one();
-                    }
-                };
-                // A look that panics still ends: no look would start again, and the report would blame the store.
-                let failed = |_| Err("the look at the macOS store failed: see the Runner's log".to_string());
+                // However the thread ends, a panic included, the look is no longer under way: the next one starts.
+                let _ended = LookEnds(&shared.macos);
                 let (volumes, host) = &shared.config.macos_host;
-                take(
-                    std::panic::catch_unwind(|| {
-                        cf_vmhost::macos::check(&settings, volumes, host.as_deref()).map(|manifest| {
-                            format!("{} (macOS {})", manifest.version, manifest.macos_version)
-                        })
-                    })
-                    .unwrap_or_else(failed),
-                );
-                // Every look, whatever the image: a vm-host killed while its Runner runs leaves its machine, its
-                // clones and its registration. The sweep leaves a store that is not there or not this user's alone.
-                let swept = std::panic::catch_unwind(|| {
-                    cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store))
+                let found = std::panic::catch_unwind(|| {
+                    // First, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones
+                    // and its registration, which may hold one of Apple's two places; no macOS set is offered before
+                    // they are gone. The sweep leaves a store that is not there or not this user's alone.
+                    for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
+                        tracing::warn!(%said, "what a macOS job left");
+                    }
+                    cf_vmhost::macos::check(&settings, volumes, host.as_deref())
+                        .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version))
+                })
+                .unwrap_or_else(|_| {
+                    Err("the look at the macOS store failed: see the Runner's log".to_string())
                 });
-                for said in swept.unwrap_or_default() {
-                    tracing::warn!(%said, "what a macOS job left");
+                if shared.macos.lock().expect("macos").take(found) {
+                    shared.rediscover.notify_one();
                 }
-                shared.macos.lock().expect("macos").under_way = None;
             });
         match spawned {
             Ok(thread) => Some(thread),

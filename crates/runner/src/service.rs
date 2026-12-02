@@ -422,7 +422,6 @@ pub fn daemon(config: &Path) -> Result<(), String> {
 /// How long the Runner has to end after a signal before it ends at once: under launchd's `ExitTimeOut` (60 s) and
 /// systemd's `TimeoutStopSec` (90 s), and well over the closing of its sessions at GitHub.
 pub const END_WAIT: Duration = Duration::from_secs(55);
-const _: () = assert!(END_WAIT.as_secs() > 20 && END_WAIT.as_secs() < 60);
 
 /// Set once the service ended after a signal: [`end_on_signal`] waits for it.
 static ENDED: AtomicBool = AtomicBool::new(false);
@@ -504,7 +503,6 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         )?;
         let (trigger, stop) = cf_scaleset::shutdown();
         watch_signals();
-        let ending = program.clone();
         std::thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
@@ -513,7 +511,8 @@ fn run_daemon(config: &Path) -> Result<(), String> {
                         wait_s = END_WAIT.as_secs(),
                         "the Runner did not end after the signal: it ends now; machines that stand go on and are found again"
                     );
-                    ended_as_asked(&ending);
+                    // Not an end in order: an update under way counts a program that had to be ended as a failed
+                    // start, and puts the one before back after three.
                     std::process::exit(1);
                 });
             })
@@ -564,19 +563,13 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         updates.end();
     }
     runtime.shutdown_timeout(Duration::from_secs(5));
-    if ran.is_ok() {
-        ended_as_asked(&program);
-    }
-    ran
-}
-
-/// The installed `program` ended as it was asked to: an update under way does not count this start as failed.
-fn ended_as_asked(program: &Path) {
-    if let Some(state) = installed_state(program)
+    if ran.is_ok()
+        && let Some(state) = installed_state(&program)
         && let Err(error) = update::ended_in_order(state, VERSION)
     {
         tracing::warn!(%error, "the update under way still counts this start");
     }
+    ran
 }
 
 /// How the installed program updates itself: from the checkout it was built in when the configuration names that

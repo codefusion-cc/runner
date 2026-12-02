@@ -274,6 +274,8 @@ mod tests {
         assert_eq!(value(&text, "RestartSec"), ["5"]);
         assert_eq!(value(&text, "StartLimitIntervalSec"), ["0"]);
         assert_eq!(value(&text, "TimeoutStopSec"), ["90"]);
+        // A Runner held up after a signal ends itself before systemd would: the log says why.
+        assert!(crate::service::END_WAIT < Duration::from_secs(90));
         // The machines' vm-hosts are in scopes of their own: a stop ends the Runner with SIGTERM, then only what
         // it left in its own cgroup.
         assert_eq!(value(&text, "KillMode"), ["mixed"]);

@@ -271,7 +271,7 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   (`{"ok": false, "why": "the volume /Volumes/External of the macOS store is not mounted"}`, `{"ok": true, "image":
   "v1 (macOS 26.1)"}` once offered). Each look has a thread of its own that the Runner does not wait for: macOS
   holds every open on a removable volume until the Runner's program is allowed there, and asks only at the Mac's
-  screen. A look with no answer after 5 seconds is a store that does not answer: until it ends, `cf-macos-gpu` is
+  screen. A look that has not ended after 30 seconds is a store that does not answer: until it ends, `cf-macos-gpu` is
   not offered, the report says so, no other look starts, and Linux jobs and reports go on. Allow
   `codefusion-runner` under Privacy & Security, Files and Folders, at the Mac. macOS knows a program signed ad hoc by
   its hash, so a store on a removable volume may ask again after each update; a store on the Mac's own disk never asks.
