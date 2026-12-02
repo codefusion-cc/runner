@@ -1978,8 +1978,6 @@ fn facts(record: &Record) -> MachineFacts {
     }
 }
 
-/// A turn as a scale set that does not go first may give it: GitHub matches labels without regard to case, so such
-/// a set may be handed a job that names a label put first, and only [`crate::first::First`] gives that room.
 /// The budget's turn for a job of this capped kind: a macOS one counts with the macOS vCPUs.
 fn turn_of_kind(kind: Option<Capped>) -> Turn {
     Turn {
@@ -1988,6 +1986,8 @@ fn turn_of_kind(kind: Option<Capped>) -> Turn {
     }
 }
 
+/// A turn as a scale set that does not go first may give it: GitHub matches labels without regard to case, so such
+/// a set may be handed a job that names a label put first, and only [`crate::first::First`] gives that room.
 fn not_first(turn: Turn) -> Turn {
     Turn { first: false, ..turn }
 }
@@ -2053,10 +2053,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         first: bool,
     ) -> Result<Ticket, Refusal> {
         let mut inner = self.lock();
-        if let Some(kind) = kind
-            && let Err(why) = self.cap_room(&mut inner, kind)
-        {
-            return Err(why);
+        if let Some(kind) = kind {
+            self.cap_room(&mut inner, kind)?;
         }
         let now = inner.host.now();
         self.holds(&mut inner, now);
@@ -2527,13 +2525,16 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
             }
             _ => None,
         };
-        let workload = match macos {
-            Some(_) => Workload::ActionsRunner {
-                jit_config: spec.jit_config,
-            },
-            None => self.config.stand_in.clone().unwrap_or(Workload::ActionsRunner {
-                jit_config: spec.jit_config,
-            }),
+        let runner = Workload::ActionsRunner {
+            jit_config: spec.jit_config,
+        };
+        let (workload, trusted, guest) = match macos {
+            Some(_) => (runner, None, cf_vmhost::GuestKind::MacOs),
+            None => (
+                self.config.stand_in.clone().unwrap_or(runner),
+                self.config.trusted.clone(),
+                cf_vmhost::GuestKind::Linux,
+            ),
         };
         let request = JobRequest {
             job: name.clone(),
@@ -2546,16 +2547,8 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
             env: Vec::new(),
             deadline_s: self.config.deadline.as_secs(),
             docker: kind == Some(Capped::Docker),
-            trusted: if macos.is_some() {
-                None
-            } else {
-                self.config.trusted.clone()
-            },
-            guest: if macos.is_some() {
-                cf_vmhost::GuestKind::MacOs
-            } else {
-                cf_vmhost::GuestKind::Linux
-            },
+            trusted,
+            guest,
             macos_store: macos.map(|macos| macos.store.clone()),
         };
         let record = self.record(

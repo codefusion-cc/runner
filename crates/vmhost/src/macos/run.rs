@@ -5,7 +5,7 @@ use super::store::{AUX, DISK, HARDWARE_MODEL, MacStore, not_newer_than_host, own
 use super::sweep::{MACHINE_FILE, OWNER_FILE, remove_job_folder};
 use super::{BLOCKED, JITCONFIG, SHARE};
 use crate::control;
-use crate::driver::{RunError, replace};
+use crate::driver::{RunError, bind_control, fresh_console, replace, socket_fits};
 use crate::layout::{Layout, make_dir, private, write_private};
 use crate::machine::{Event, Limits};
 use crate::request::{JobRequest, RequestError};
@@ -16,7 +16,6 @@ use cf_vmm::{Disk, GuestKind, MacOsGuest, Network, Owner, Vm, VmExit, VmSpec, Vm
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -87,6 +86,7 @@ pub fn run_macos(
         make_dir(&folder).map_err(io(&folder))?;
         private(&folder).map_err(RunError::NotPrivate)?;
     }
+    socket_fits(&layout.socket(&job))?;
     if layout.state(&job).exists() {
         return Err(RunError::Exists(job));
     }
@@ -140,13 +140,7 @@ fn run_in(
 ) -> Result<JobState, RunError> {
     let job = request.job.clone();
     let (state_path, socket_path, console) = (layout.state(&job), layout.socket(&job), layout.console(&job));
-    let _ = fs::remove_file(&console);
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&console)
-        .map_err(|error| RunError::Io(console.display().to_string(), error))?;
+    fresh_console(&console)?;
     let started = Instant::now();
     let clones = [folder.join(DISK), folder.join(AUX)];
     let snapshot = |stage: Stage, boot_ms: Option<u64>, end: Option<Ended>| JobState {
@@ -181,15 +175,7 @@ fn run_in(
         }
     };
     publish(&snapshot(Stage::Booting, None, None));
-    let _ = fs::remove_file(&socket_path);
-    let listener = UnixListener::bind(&socket_path)
-        .and_then(|listener| {
-            fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map(|()| listener)
-        })
-        .map_err(|error| {
-            let _ = fs::remove_file(&state_path);
-            RunError::Io(socket_path.display().to_string(), error)
-        })?;
+    let listener = bind_control(&socket_path, &state_path)?;
     let (sender, asked) = mpsc::sync_channel::<StopReason>(16);
     let done = Arc::new(AtomicBool::new(false));
     control::serve(
@@ -366,8 +352,10 @@ pub fn blocked_networks(host: &[crate::host_net::Network]) -> String {
 /// What these files take of their disk that is theirs alone ([`owned_bytes`]): a clone shares every block with its
 /// image until the guest writes it. `None` while none of them is there.
 fn allocated(files: &[std::path::PathBuf]) -> Option<u64> {
-    let sizes: Vec<u64> = files.iter().filter_map(|file| owned_bytes(file)).collect();
-    (!sizes.is_empty()).then(|| sizes.iter().sum())
+    files
+        .iter()
+        .filter_map(|file| owned_bytes(file))
+        .reduce(u64::saturating_add)
 }
 
 /// Stops the machine by force, or kills it at once when it takes no stop.

@@ -109,7 +109,7 @@ impl Manifest {
 
 /// Refuses a manifest whose SHA-256 is not the one the settings name (`macos.image_sha256`).
 fn named(bytes: &[u8], wanted: &str) -> Result<(), String> {
-    let found = hex(&Sha256::digest(bytes));
+    let found = format!("{:x}", Sha256::digest(bytes));
     if found != wanted {
         return Err(format!(
             "this {MANIFEST} has the SHA-256 {found}, and the settings' macos.image_sha256 names {wanted}: the image \
@@ -224,6 +224,16 @@ impl MacStore {
     /// The installed, verified image of this version, checked cheaply: its manifest, the mark an install writes last,
     /// and each file there with its size. The bytes were checked when it was installed.
     pub fn installed(&self, version: &str) -> Result<Manifest, String> {
+        self.checked(version, None)
+    }
+
+    /// [`MacStore::installed`], and its manifest the one the settings name by its SHA-256.
+    pub fn installed_as(&self, version: &str, manifest_sha256: &str) -> Result<Manifest, String> {
+        self.checked(version, Some(manifest_sha256))
+    }
+
+    /// [`MacStore::installed`], with the manifest's bytes, read once, the ones `manifest_sha256` names when given.
+    fn checked(&self, version: &str, manifest_sha256: Option<&str>) -> Result<Manifest, String> {
         if !cf_image::store::is_version(version) {
             return Err(format!("{version:?} is not a version an image may have"));
         }
@@ -233,7 +243,11 @@ impl MacStore {
                 "the macOS image {version} is not installed (codefusion-runner macos-image install)"
             ));
         }
-        let manifest = Manifest::parse(&read_small(&folder.join(MANIFEST))?)?;
+        let bytes = read_small(&folder.join(MANIFEST))?;
+        if let Some(manifest_sha256) = manifest_sha256 {
+            named(&bytes, manifest_sha256)?;
+        }
+        let manifest = Manifest::parse(&bytes)?;
         if manifest.version != version {
             return Err(format!(
                 "the macOS image in {version} says it is {}",
@@ -254,13 +268,6 @@ impl MacStore {
         for trusted in [&folder, &self.images(), &self.0] {
             private(trusted)?;
         }
-        Ok(manifest)
-    }
-
-    /// [`MacStore::installed`], and its manifest the one the settings name by its SHA-256.
-    pub fn installed_as(&self, version: &str, manifest_sha256: &str) -> Result<Manifest, String> {
-        let manifest = self.installed(version)?;
-        named(&read_small(&self.image(version).join(MANIFEST))?, manifest_sha256)?;
         Ok(manifest)
     }
 
@@ -492,29 +499,11 @@ fn private_size(path: &Path) -> Option<u64> {
     u64::try_from(size).ok()
 }
 
-/// An APFS clone of `from` at `to`; false when the file system makes none.
+/// An APFS clone of `from` at `to` that refuses a link in place of `from`; false when the file system makes none.
 fn clone(from: &Path, to: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        /// `<sys/clonefile.h>`: a link in place of the source is not followed.
-        const CLONE_NOFOLLOW: u32 = 0x0001;
-        if let (Ok(from), Ok(to)) = (
-            CString::new(from.as_os_str().as_bytes()),
-            CString::new(to.as_os_str().as_bytes()),
-        ) {
-            // SAFETY: clonefile reads two NUL terminated paths; CLONE_NOFOLLOW refuses a link in place of the source.
-            return unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), CLONE_NOFOLLOW) } == 0;
-        }
-    }
-    let _ = (from, to);
-    false
-}
-
-/// Bytes in lowercase hex.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    /// `<sys/clonefile.h>`: a link in place of the source is not followed.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    crate::scratch::clonefile(from, to, CLONE_NOFOLLOW)
 }
 
 /// The SHA-256 of what `from` holds, in hex, written on to `out` when there is one.
@@ -535,5 +524,5 @@ fn hash(mut from: fs::File, mut out: Option<fs::File>) -> Result<String, String>
     if let Some(out) = out {
         out.sync_all().map_err(|error| error.to_string())?;
     }
-    Ok(hex(&digest.finalize()))
+    Ok(format!("{:x}", digest.finalize()))
 }

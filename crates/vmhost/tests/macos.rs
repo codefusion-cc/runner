@@ -22,10 +22,7 @@ const TOKEN: &str = "jit-registration-do-not-leak-7f3a";
 const HOST: Option<&str> = Some("26.1");
 
 fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn contents(name: &str) -> Vec<u8> {

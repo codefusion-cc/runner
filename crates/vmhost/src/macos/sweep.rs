@@ -5,7 +5,7 @@ use super::store::MacStore;
 use cf_vmm::Owner;
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The vm-host of the job, in its folder: `<pid>-<start>-<boot>` ([`Owner::label`]).
 pub const OWNER_FILE: &str = "owner";
@@ -48,7 +48,7 @@ pub fn sweep(store: &MacStore) -> Vec<String> {
                 }
             }
         }
-        clear(&folder, &name, &mut said);
+        said.extend(clear(&folder, &name));
     }
     said
 }
@@ -56,25 +56,22 @@ pub fn sweep(store: &MacStore) -> Vec<String> {
 /// Ends and removes what one job left once its vm-host is gone: [`sweep`] for that job alone, whatever the folder's
 /// age. A folder whose vm-host still runs is left to it.
 pub fn clear_job(store: &MacStore, job: &str) -> Vec<String> {
-    let mut said = Vec::new();
     let folder = store.job(job);
     let alone = fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir())
         && !owner_in(&folder, OWNER_FILE).is_some_and(|owner| owner.alive());
-    if alone {
-        clear(&folder, job, &mut said);
-    }
-    said
+    if alone { clear(&folder, job) } else { Vec::new() }
 }
 
-/// Kills the job's machine, only while that very process runs, and removes its folder.
-fn clear(folder: &Path, name: &str, said: &mut Vec<String>) {
+/// Kills the job's machine, only while that very process runs, and removes its folder. Says what it did.
+fn clear(folder: &Path, name: &str) -> Vec<String> {
+    let mut said = Vec::new();
     if let Some(machine) = owner_in(folder, MACHINE_FILE)
         && machine.alive()
         && let Ok(pid) = i32::try_from(machine.pid)
     {
         // SAFETY: kill takes two numbers and no pointer; the number is that very process's, checked just now.
         unsafe { libc::kill(pid, libc::SIGKILL) };
-        let since = std::time::Instant::now();
+        let since = Instant::now();
         while machine.alive() && since.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -82,12 +79,11 @@ fn clear(folder: &Path, name: &str, said: &mut Vec<String>) {
             "the macOS machine of {name} ran on without its vm-host: ended (process {pid})"
         ));
     }
-    match remove_job_folder(folder) {
-        Ok(()) => said.push(format!("the macOS job folder {name} was left behind: removed")),
-        Err(error) => said.push(format!(
-            "the macOS job folder {name} could not be removed: {error}"
-        )),
-    }
+    said.push(match remove_job_folder(folder) {
+        Ok(()) => format!("the macOS job folder {name} was left behind: removed"),
+        Err(error) => format!("the macOS job folder {name} could not be removed: {error}"),
+    });
+    said
 }
 
 /// Removes a job's folder, its share with the registration first, then the clones of the disks. The share is
