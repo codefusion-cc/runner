@@ -110,6 +110,9 @@ pub enum Refusal {
     AssignedFirst { waiting: usize },
     /// Room is made for a machine of another size ([`Budget::make_room`]).
     MakingRoom { size: Size },
+    /// As many macOS machines (`cf-macos-gpu`) run as the owner allows, 2 at most: Apple's own limit
+    /// ([`macos_admit`]).
+    MacOs { cap: u32 },
 }
 
 impl Refusal {
@@ -127,6 +130,7 @@ impl Refusal {
             Refusal::Memory { .. } => "memory",
             Refusal::AssignedFirst { .. } => "assigned-first",
             Refusal::MakingRoom { .. } => "making-room",
+            Refusal::MacOs { .. } => "macos-full",
         }
     }
 
@@ -292,6 +296,17 @@ pub struct Charge {
     pub resident_bytes: u64,
     /// Its vCPUs.
     pub cpus: u32,
+}
+
+/// Whether one more macOS machine may start while `held` of them hold a slot and the owner allows `cap` at once.
+/// Apple lets a Mac run two macOS machines at most, so a cap above 2 counts as 2, and a cap of 0 starts none. Each
+/// macOS machine is also counted with every other machine by [`admit`].
+pub fn macos_admit(held: usize, cap: usize) -> Result<(), Refusal> {
+    let cap = cap.min(2);
+    if held >= cap {
+        return Err(Refusal::MacOs { cap: cap as u32 });
+    }
+    Ok(())
 }
 
 /// Whether one more VM of `size` fits: the arithmetic of admission, with no memory of its own.

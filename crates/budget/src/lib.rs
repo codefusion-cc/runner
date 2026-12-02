@@ -40,7 +40,7 @@ mod size;
 
 pub use budget::{
     Assigned, Budget, Charge, Eviction, EvictionCause, Free, Grant, Held, Observed, Origin, Refusal,
-    Released, SlotId, Status, Turn, UnknownSlot, Usage, Waiting, admit,
+    Released, SlotId, Status, Turn, UnknownSlot, Usage, Waiting, admit, macos_admit,
 };
 pub use fake::FakeHost;
 pub use host::{Battery, Host, HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal};
