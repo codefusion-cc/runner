@@ -7310,7 +7310,8 @@ async fn the_size_the_console_names_to_make_room_for_reaches_the_machines() {
 }
 
 /// A Runner with macOS settings whose store is `store`, the volumes mounted under `volumes`, on a Mac of macOS 26.1,
-/// beside the rig's own, whose pump is stopped: the test drives it.
+/// beside the rig's own, whose pump is stopped: the test drives it. A look that has not ended in 2 seconds is a store
+/// that does not answer.
 async fn macos_runner(rig: &mut Rig, store: &std::path::Path, volumes: &std::path::Path) -> TestService {
     rig.stop_pump().await;
     rig.github.set_workflow(
@@ -7342,8 +7343,16 @@ async fn macos_runner(rig: &mut Rig, store: &std::path::Path, volumes: &std::pat
                 max_jobs: 1,
             });
             config.macos_host = (volumes, Some("26.1".into()));
+            config.macos_answer = Duration::from_secs(2);
         },
     )
+}
+
+/// Looks whether the Runner runs macOS jobs, and waits for the look's answer.
+fn looked(service: &TestService) {
+    if let Some(look) = service.look_at_macos() {
+        look.join().expect("the look");
+    }
 }
 
 /// Whether the Runner serves a `cf-macos-gpu` label set.
@@ -7407,7 +7416,7 @@ async fn cf_macos_gpu_is_offered_only_while_the_store_is_mounted_with_its_image_
     std::fs::create_dir_all(&volumes).expect("volumes");
     let store = volumes.join("External/codefusion-runner/macos");
     let runner = macos_runner(&mut rig, &store, &volumes).await;
-    runner.look_at_macos();
+    looked(&runner);
     runner.discover().await;
     assert!(
         !serves_macos(&runner),
@@ -7430,7 +7439,7 @@ async fn cf_macos_gpu_is_offered_only_while_the_store_is_mounted_with_its_image_
     std::fs::create_dir_all(store.parent().expect("a parent")).expect("a plain folder");
     install_macos_image(&store);
     rig.later(Duration::from_secs(31));
-    runner.look_at_macos();
+    looked(&runner);
     runner.discover().await;
     assert!(
         !serves_macos(&runner),
@@ -7442,7 +7451,7 @@ async fn cf_macos_gpu_is_offered_only_while_the_store_is_mounted_with_its_image_
     std::fs::create_dir_all(elsewhere.parent().expect("a parent")).expect("a folder");
     install_macos_image(&elsewhere);
     let runner = macos_runner(&mut rig, &elsewhere, &volumes).await;
-    runner.look_at_macos();
+    looked(&runner);
     runner.discover().await;
     assert!(
         serves_macos(&runner),
@@ -7455,11 +7464,11 @@ async fn cf_macos_gpu_is_offered_only_while_the_store_is_mounted_with_its_image_
     );
     std::fs::remove_file(elsewhere.join("images/v1/verified")).expect("the mark");
     rig.later(Duration::from_secs(10));
-    runner.look_at_macos();
+    looked(&runner);
     runner.discover().await;
     assert!(serves_macos(&runner), "looked at again within 30 seconds");
     rig.later(Duration::from_secs(21));
-    runner.look_at_macos();
+    looked(&runner);
     runner.discover().await;
     assert!(
         !serves_macos(&runner),
@@ -7471,6 +7480,163 @@ async fn cf_macos_gpu_is_offered_only_while_the_store_is_mounted_with_its_image_
             .as_str()
             .is_some_and(|why| why.contains("not installed")),
         "{status}"
+    );
+}
+
+/// A macOS store the system holds every open of (a privacy prompt nobody answers at the Mac's screen, a disk that
+/// hangs; here a FIFO in place of the image's manifest, whose open waits for a writer) holds up neither the look nor
+/// the Runner: the look returns at once, and once it has gone without an answer for its time, `cf-macos-gpu` is not
+/// offered, the report says the store does not answer, and the Runner's other label sets are served. No second
+/// look starts while it waits. Once the store answers, the next look offers the image again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_macos_store_that_never_answers_holds_up_neither_the_look_nor_the_report() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    let manifest = store.join("images/v1/manifest.json");
+    std::fs::remove_file(&manifest).expect("the manifest");
+    let fifo = std::ffi::CString::new(manifest.as_os_str().as_encoded_bytes()).expect("a path");
+    // SAFETY: a path that ends in a NUL, and a mode.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "a FIFO");
+    // The FIFO lets go of the open it holds once a writer opens it, so no thread of the test waits on it for good.
+    let release = || {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&manifest);
+    };
+    let runner = Arc::new(macos_runner(&mut rig, &store, &volumes).await);
+
+    let returned = {
+        let runner = Arc::clone(&runner);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = runner.look_at_macos();
+            let _ = done.send(());
+        });
+        tokio::task::spawn_blocking(move || ended.recv_timeout(Duration::from_secs(15)).is_ok())
+            .await
+            .expect("a wait")
+    };
+    if !returned {
+        release();
+        panic!("a look at a macOS store that does not answer held up its caller");
+    }
+    let why = format!("the macOS store {} does not answer", store.display());
+    let said = || {
+        serde_json::to_value(runner.status()).expect("a report")["status"]["macosGpu"]["why"]
+            .as_str()
+            .map(str::to_string)
+    };
+    let mut silent = false;
+    for _ in 0..150 {
+        assert!(
+            runner.look_at_macos().is_none(),
+            "a second look started while the first waits"
+        );
+        if said().is_some_and(|said| said.contains(&why)) {
+            silent = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !silent {
+        release();
+        panic!("a store that does not answer is not said to: {:?}", said());
+    }
+    runner.discover().await;
+    assert!(!serves_macos(&runner), "a store that does not answer was offered");
+    assert!(
+        runner
+            .sets()
+            .iter()
+            .any(|set| !set.labels.iter().any(|label| label == "cf-macos-gpu")),
+        "the Runner's other label sets went with the macOS store"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert_eq!(status["status"]["macosGpu"]["ok"], json!(false), "{status}");
+
+    // The store answers: the held look ends with what it found, and the next one offers the image again.
+    release();
+    std::fs::remove_file(&manifest).expect("the FIFO");
+    std::fs::write(&manifest, macos_manifest()).expect("the manifest");
+    let mut offered = false;
+    for _ in 0..100 {
+        rig.later(Duration::from_secs(31));
+        if let Some(look) = runner.look_at_macos() {
+            look.join().expect("the look");
+        }
+        runner.discover().await;
+        if serves_macos(&runner) {
+            offered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(offered, "a store that answers again was not offered");
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert_eq!(
+        status["status"]["macosGpu"],
+        json!({ "ok": true, "image": "v1 (macOS 26.0)" })
+    );
+}
+
+/// A store that answered, then holds the sweep of a later look (here a FIFO as a left job's owner file): the host
+/// does not go on offering `cf-macos-gpu` on the answer from before, and looks again once the store lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_macos_store_that_holds_a_later_looks_sweep_is_no_longer_offered() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    looked(&runner);
+    runner.discover().await;
+    assert!(serves_macos(&runner), "a store with its image was not offered");
+
+    let left = cf_vmhost::macos::MacStore::new(&store).job("job-1");
+    std::fs::create_dir_all(&left).expect("a left job");
+    let owner = left.join(cf_vmhost::macos::OWNER_FILE);
+    let fifo = std::ffi::CString::new(owner.as_os_str().as_encoded_bytes()).expect("a path");
+    // SAFETY: a path that ends in a NUL, and a mode.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "a FIFO");
+    let release = || {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&owner);
+    };
+    rig.later(Duration::from_secs(31));
+    let held = runner.look_at_macos().expect("a look");
+    let mut withdrawn = false;
+    for _ in 0..150 {
+        let _ = runner.look_at_macos();
+        runner.discover().await;
+        if !serves_macos(&runner) {
+            withdrawn = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    release();
+    assert!(withdrawn, "a store that holds the sweep is still offered");
+    held.join().expect("the look");
+    std::fs::remove_dir_all(&left).expect("the left job");
+    rig.later(Duration::from_secs(31));
+    looked(&runner);
+    runner.discover().await;
+    assert!(
+        serves_macos(&runner),
+        "a store that lets go again was not offered"
     );
 }
 
@@ -7494,7 +7660,7 @@ async fn a_macos_jobs_folder_its_killed_vm_host_left_is_removed_at_the_next_look
     std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
     install_macos_image(&store);
     let runner = macos_runner(&mut rig, &store, &volumes).await;
-    runner.look_at_macos();
+    looked(&runner);
     let jobs = cf_vmhost::macos::MacStore::new(&store);
     let killed = {
         let mut child = std::process::Command::new("/bin/sleep")
@@ -7522,7 +7688,7 @@ async fn a_macos_jobs_folder_its_killed_vm_host_left_is_removed_at_the_next_look
         std::fs::write(folder.join(cf_vmhost::macos::OWNER_FILE), owner.label()).expect("its owner");
     }
     rig.later(Duration::from_secs(31));
-    runner.look_at_macos();
+    looked(&runner);
     assert!(!jobs.job("job-1").exists(), "the killed vm-host's folder is left");
     assert!(jobs.job("job-2").exists(), "a running job's folder went");
 }
@@ -7559,7 +7725,7 @@ async fn a_killed_vm_hosts_macos_folder_is_removed_while_the_image_fails_but_not
         std::fs::write(folder.join(cf_vmhost::macos::OWNER_FILE), killed.label()).expect("its owner");
     };
     leave("job-1");
-    runner.look_at_macos();
+    looked(&runner);
     runner.discover().await;
     assert!(!serves_macos(&runner), "an image no longer verified is offered");
     assert!(!jobs.job("job-1").exists(), "left while the image fails");
@@ -7567,6 +7733,6 @@ async fn a_killed_vm_hosts_macos_folder_is_removed_while_the_image_fails_but_not
     leave("job-2");
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o770)).expect("opened");
     rig.later(Duration::from_secs(31));
-    runner.look_at_macos();
+    looked(&runner);
     assert!(jobs.job("job-2").exists(), "swept a store others may write");
 }

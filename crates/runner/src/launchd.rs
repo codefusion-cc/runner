@@ -226,6 +226,8 @@ mod tests {
         assert_eq!(after("KeepAlive"), "<true/>");
         assert_eq!(after("RunAtLoad"), "<true/>");
         assert_eq!(after("ExitTimeOut"), "<integer>60</integer>");
+        // A Runner held up after a signal ends itself before launchd would: the log says why.
+        assert!(crate::service::END_WAIT < Duration::from_secs(60));
         assert_eq!(
             after("StandardErrorPath"),
             "<string>/Users/someone/Library/Application Support/CodeFusion Runner/logs/launchd.log</string>"

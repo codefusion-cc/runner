@@ -124,6 +124,10 @@ pub struct ServiceConfig {
     pub macos_host: (PathBuf, Option<String>),
     /// How often whether this host runs macOS jobs is looked at again.
     pub macos_every: Duration,
+    /// How long a look at the macOS store, on a thread of its own, may go without ending: macOS may hold every
+    /// open on the store's volume (a privacy prompt nobody answers at the Mac's screen, a disk that hangs). Past it
+    /// the store does not answer until the look ends. Well over a disk waking up or a left machine ended.
+    pub macos_answer: Duration,
 }
 
 impl ServiceConfig {
@@ -162,6 +166,7 @@ impl ServiceConfig {
                 cf_vmhost::macos::host_version(),
             ),
             macos_every: Duration::from_secs(30),
+            macos_answer: Duration::from_secs(30),
         }
     }
 }
@@ -495,6 +500,38 @@ struct MacOsLook {
     at: Option<SystemTime>,
     /// The image a job runs (`v1 (macOS 26.1)`), or why none can.
     found: Option<Result<String, String>>,
+    /// When the look under way began on its thread: no other starts until it ends.
+    under_way: Option<Instant>,
+    /// Whether the look under way has its answer: its own, once it ended, or that the store does not answer.
+    answered: bool,
+}
+
+/// Ends the look under way when dropped, on any way out of the look's thread.
+struct LookEnds<'a>(&'a Mutex<MacOsLook>);
+
+impl Drop for LookEnds<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .under_way = None;
+    }
+}
+
+impl MacOsLook {
+    /// Takes an answer of the look under way: whether it changed what the host offers. The log says when it does.
+    fn take(&mut self, found: Result<String, String>) -> bool {
+        self.answered = true;
+        if self.found.as_ref() == Some(&found) {
+            return false;
+        }
+        match &found {
+            Ok(image) => tracing::info!(%image, "macOS jobs run here: cf-macos-gpu is offered"),
+            Err(why) => tracing::warn!(%why, "macOS jobs do not run here: cf-macos-gpu is not offered"),
+        }
+        self.found = Some(found);
+        true
+    }
 }
 
 /// Why a `cf-macos-gpu` label set is not offered: the report's `macosGpu` says what is missing.
@@ -2651,41 +2688,82 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// Looks whether this host runs macOS jobs ([`cf_vmhost::macos::check`]): the store's volume mounted, the store
     /// there, its image installed, verified and no newer than this Mac. Each look, whatever the image, what macOS jobs
     /// whose vm-host is gone left is ended and removed first, so a machine left running holds none of Apple's two
-    /// places and no registration outlives its job. At most every [`ServiceConfig::macos_every`]; when the answer changes, the label sets are read
-    /// again and the log says why.
-    pub fn look_at_macos(&self) {
+    /// places and no registration outlives its job. At most every [`ServiceConfig::macos_every`]; when the answer
+    /// changes, the label sets are read again and the log says why.
+    ///
+    /// The look has a thread of its own, which this returns, and the caller does not wait for it: macOS may hold an
+    /// open on the store's volume for good, and the loop that calls this also reports, looks at GitHub and ends on a
+    /// signal. A look with no answer [`ServiceConfig::macos_answer`] after it began is a store that does not answer,
+    /// which a call meanwhile says, and no other look starts until it ends.
+    pub fn look_at_macos(&self) -> Option<std::thread::JoinHandle<()>> {
         let shared = &self.shared;
-        let Some(settings) = &shared.config.policy.macos else {
-            return;
-        };
+        let settings = shared.config.policy.macos.as_ref()?;
         let now = shared.clock.now();
         let mut look = shared.macos.lock().expect("macos");
+        if let Some(began) = look.under_way {
+            let answer = shared.config.macos_answer;
+            if !look.answered && began.elapsed() >= answer {
+                let why = format!(
+                    "the macOS store {} does not answer within {answer:?}: macOS may be asking at this Mac's screen \
+                     to let codefusion-runner reach the volume (Privacy & Security, Files and Folders)",
+                    settings.store.display(),
+                );
+                if look.take(Err(why)) {
+                    shared.rediscover.notify_one();
+                }
+            }
+            return None;
+        }
         if look
             .at
             .and_then(|at| now.duration_since(at).ok())
             .is_some_and(|since| since < shared.config.macos_every)
         {
-            return;
+            return None;
         }
         look.at = Some(now);
-        let (volumes, host) = &shared.config.macos_host;
-        let found = cf_vmhost::macos::check(settings, volumes, host.as_deref())
-            .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version));
-        // Every look, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones and
-        // its registration. The sweep leaves a store that is not there or not this user's alone.
-        for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
-            tracing::warn!(%said, "what a macOS job left");
-        }
-        if look.found.as_ref() == Some(&found) {
-            return;
-        }
-        match &found {
-            Ok(image) => tracing::info!(%image, "macOS jobs run here: cf-macos-gpu is offered"),
-            Err(why) => tracing::warn!(%why, "macOS jobs do not run here: cf-macos-gpu is not offered"),
-        }
-        look.found = Some(found);
+        look.under_way = Some(Instant::now());
+        look.answered = false;
         drop(look);
-        shared.rediscover.notify_one();
+        let looking = Arc::clone(shared);
+        let settings = settings.clone();
+        let spawned = std::thread::Builder::new()
+            .name("macos-look".into())
+            .spawn(move || {
+                let shared = &*looking;
+                // However the thread ends, a panic included, the look is no longer under way: the next one starts.
+                let _ended = LookEnds(&shared.macos);
+                let (volumes, host) = &shared.config.macos_host;
+                let found = std::panic::catch_unwind(|| {
+                    // First, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones
+                    // and its registration, which may hold one of Apple's two places; no macOS set is offered before
+                    // they are gone. The sweep leaves a store that is not there or not this user's alone.
+                    for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
+                        tracing::warn!(%said, "what a macOS job left");
+                    }
+                    cf_vmhost::macos::check(&settings, volumes, host.as_deref())
+                        .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version))
+                })
+                .unwrap_or_else(|_| {
+                    Err("the look at the macOS store failed: see the Runner's log".to_string())
+                });
+                if shared.macos.lock().expect("macos").take(found) {
+                    shared.rediscover.notify_one();
+                }
+            });
+        match spawned {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                let mut look = shared.macos.lock().expect("macos");
+                look.under_way = None;
+                if look.take(Err(format!(
+                    "the macOS store is not looked at: no thread ({error})"
+                ))) {
+                    shared.rediscover.notify_one();
+                }
+                None
+            }
+        }
     }
 
     /// Why nothing Docker comes to this host: its last Docker check failed. None while it passed, and before the

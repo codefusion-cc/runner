@@ -419,6 +419,34 @@ pub fn daemon(config: &Path) -> Result<(), String> {
     ran
 }
 
+/// How long the Runner has to end after a signal before it ends at once: under launchd's `ExitTimeOut` (60 s) and
+/// systemd's `TimeoutStopSec` (90 s), and well over the closing of its sessions at GitHub.
+pub const END_WAIT: Duration = Duration::from_secs(55);
+
+/// Set once the service ended after a signal: [`end_on_signal`] waits for it.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Waits on a thread of its own for a signal (`stop`), then has the service end (`trigger`), and ends the program
+/// (`end`) when the service has not ended (`ended`) within `wait`: a loop held up by a call that never returns (an
+/// open on a volume macOS holds) would not see the signal, and the service manager would wait on it for good.
+/// Machines that stand go on and the Runner that starts next finds them, as after any end.
+fn end_on_signal(
+    stop: &AtomicBool,
+    ended: &AtomicBool,
+    wait: Duration,
+    trigger: impl FnOnce(),
+    end: impl FnOnce(),
+) {
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    trigger();
+    hold_until(std::time::Instant::now() + wait, ended);
+    if !ended.load(Ordering::Relaxed) {
+        end();
+    }
+}
+
 /// Waits until `until`, or until `stop` is set.
 fn hold_until(until: std::time::Instant, stop: &AtomicBool) {
     while std::time::Instant::now() < until && !stop.load(Ordering::Relaxed) {
@@ -475,12 +503,20 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         )?;
         let (trigger, stop) = cf_scaleset::shutdown();
         watch_signals();
-        tokio::spawn(async move {
-            while !STOP.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            trigger.trigger();
-        });
+        std::thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                end_on_signal(&STOP, &ENDED, END_WAIT, || trigger.trigger(), || {
+                    tracing::error!(
+                        wait_s = END_WAIT.as_secs(),
+                        "the Runner did not end after the signal: it ends now; machines that stand go on and are found again"
+                    );
+                    // Not an end in order: an update under way counts a program that had to be ended as a failed
+                    // start, and puts the one before back after three.
+                    std::process::exit(1);
+                });
+            })
+            .map_err(|error| format!("no thread for signals: {error}"))?;
         tracing::info!(version = VERSION, machine = %config.machine, "the Runner starts");
         if let Some(policy) = config.trusted_policy() {
             match trusted_rules(&policy) {
@@ -518,6 +554,7 @@ fn run_daemon(config: &Path) -> Result<(), String> {
             () = stays_up => {}
         }
         tracing::info!("the Runner ends; machines that stand go on and are found again");
+        ENDED.store(true, Ordering::Relaxed);
         Ok(())
     });
     // An update's build is ended with the Runner (the console sends its command again to the one that starts
@@ -1165,6 +1202,68 @@ pub fn uninstall(config: &Path, leave: bool, purge: bool) -> Result<(), String> 
 mod tests {
     use super::*;
     use cf_budget::Limits;
+
+    /// [`end_on_signal`] on a thread, with `stop` set: whether the service was asked to end, and whether the program
+    /// was ended, once the thread is done.
+    fn after_signal(ends_within: Option<Duration>, wait: Duration) -> (bool, bool, Duration) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+        let triggered = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (stop, ended, triggered, killed) =
+                (stop.clone(), ended.clone(), triggered.clone(), killed.clone());
+            std::thread::spawn(move || {
+                end_on_signal(
+                    &stop,
+                    &ended,
+                    wait,
+                    || triggered.store(true, Ordering::Relaxed),
+                    || killed.store(true, Ordering::Relaxed),
+                );
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !triggered.load(Ordering::Relaxed),
+            "asked to end before any signal"
+        );
+        let began = std::time::Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        if let Some(after) = ends_within {
+            std::thread::sleep(after);
+            ended.store(true, Ordering::Relaxed);
+        }
+        watcher.join().expect("the watcher");
+        (
+            triggered.load(Ordering::Relaxed),
+            killed.load(Ordering::Relaxed),
+            began.elapsed(),
+        )
+    }
+
+    /// A service held up after the signal (its loop in a call that never returns) does not keep the program from
+    /// ending: it ends once the wait is over, not before.
+    #[test]
+    fn a_runner_held_up_after_a_signal_ends_once_the_wait_is_over() {
+        let (triggered, killed, took) = after_signal(None, Duration::from_millis(600));
+        assert!(triggered, "the service was not asked to end");
+        assert!(killed, "a Runner held up after the signal was left running");
+        assert!(
+            took >= Duration::from_millis(600),
+            "ended before its wait: {took:?}"
+        );
+    }
+
+    /// A service that ends in time after the signal ends as it always did: the program is not ended for it.
+    #[test]
+    fn a_runner_that_ends_in_time_after_a_signal_is_not_ended_for_it() {
+        let (triggered, killed, took) =
+            after_signal(Some(Duration::from_millis(100)), Duration::from_secs(5));
+        assert!(triggered, "the service was not asked to end");
+        assert!(!killed, "a Runner that ended in time was ended");
+        assert!(took < Duration::from_secs(5), "waited the whole wait: {took:?}");
+    }
 
     /// A folder a Runner could start in: its state folder with image `2026.10.1` installed and a token for the
     /// console, and `config.json`, which `write` writes with the mode a settings file must have.
