@@ -38,6 +38,12 @@ fn executable(path: &Path, body: &str) {
 }
 
 fn mac(events: &[&str]) -> Mac {
+    mac_with(events, serde_json::json!({}), false)
+}
+
+/// [`mac`], with `more` settings in the file and, when `older_plutil`, a `plutil` that prints its errors on standard
+/// output, as macOS's before 27 does.
+fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let state = root.path().join("state");
@@ -57,6 +63,9 @@ fn mac(events: &[&str]) -> Mac {
     let config = root.path().join("config.json");
     let mut settings: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
     settings["state_dir"] = state.to_str().unwrap().into();
+    for (key, value) in more.as_object().unwrap() {
+        settings[key] = value.clone();
+    }
     fs::write(&config, settings.to_string()).unwrap();
     let runner = state.join("bin/codefusion-runner");
     let arguments: String = [
@@ -95,6 +104,12 @@ fn mac(events: &[&str]) -> Mac {
         &bin.join("curl"),
         "#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && : > \"$2\"; shift; done\n",
     );
+    if older_plutil {
+        executable(
+            &bin.join("plutil"),
+            "#!/bin/bash\nexec /usr/bin/plutil \"$@\" 2>&1\n",
+        );
+    }
     fs::write(bundle.join("manifest.json"), "{}").unwrap();
     Mac {
         _root: root,
@@ -274,5 +289,38 @@ fn docker_puts_the_file_back_when_no_runner_could_start_on_it() {
         mac.settings()["image"],
         "image-2026.11.01-1",
         "the old file is back"
+    );
+}
+
+#[test]
+fn docker_reads_no_repos_from_an_older_plutil_that_says_why_on_standard_output() {
+    let mac = mac_with(&[NEW_SETTINGS, STARTS], serde_json::json!({}), true);
+    let output = mac.docker();
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert!(
+        mac.settings().get("repos").is_none(),
+        "no `repos` serves every private repository and stays so: {}",
+        said(&output)
+    );
+}
+
+#[test]
+fn docker_adds_its_repositories_to_a_list_that_narrows_the_served_ones() {
+    let mac = mac_with(
+        &[NEW_SETTINGS, STARTS],
+        serde_json::json!({"repos": ["codefusion-cc/heimforge", "codefusion-cc/runner-first-job"]}),
+        false,
+    );
+    let output = mac.docker();
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(
+        mac.settings()["repos"],
+        serde_json::json!([
+            "codefusion-cc/heimforge",
+            "codefusion-cc/runner-first-job",
+            "codefusion-cc/bigusson-presta"
+        ]),
+        "{}",
+        said(&output)
     );
 }

@@ -44,7 +44,8 @@ plutil -replace image -string "$VERSION" "$NEXT"
 plutil -replace docker_repos -json "$REPOS" "$NEXT"
 # The repositories with Docker are served too. An empty or missing `repos` already serves every private repository;
 # one named there would narrow it to that one, so only a list that names some gets them added.
-listed=$(plutil -extract repos json -o - "$NEXT" 2>/dev/null | tr -d '\\' || true)
+# An older plutil prints why it found no `repos` on standard output: only its status says the key is not there.
+if listed=$(plutil -extract repos json -o - "$NEXT" 2>/dev/null); then listed=$(printf '%s' "$listed" | tr -d '\\'); else listed=; fi
 if [ -n "$listed" ] && [ "$listed" != "[]" ]; then
   for repo in $SERVED; do
     printf '%s' "$listed" | grep -qiF "\"$repo\"" || plutil -insert repos -string "$repo" -append "$NEXT"
