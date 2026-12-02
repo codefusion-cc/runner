@@ -184,7 +184,9 @@ that runs; a commit of a branch or a pull request, one older than the running on
 object is refused. Both take no new job until no machine stands and no slot promised to GitHub is left, then
 install and start again. A new program that does not stay up for a minute three times is replaced by the one before,
 and the console hears why; a start that ends as asked (a signal, `restart`) does not count. `restart` ends the Runner
-at once and launchd (systemd on Linux) starts it again; machines that run go on and are adopted.
+at once and launchd (systemd on Linux) starts it again; machines that run go on and are adopted. A Runner that has not
+ended 55 seconds after a SIGTERM or SIGINT (a call that never returns holds its loop) ends at once, under launchd's 60
+and systemd's 90, and says so in its log.
 
 A Linux Runner installed from a release (`host-setup.sh --version`, no `build_folder`) builds nothing: it lists only
 `update-to`, and the console names the commit. It takes that commit's release of this repository, `runner-<version>`
@@ -267,7 +269,12 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   newer than the Mac's macOS.
   It looks every 30 seconds; while something is missing the console's report says what in `status.macosGpu`
   (`{"ok": false, "why": "the volume /Volumes/External of the macOS store is not mounted"}`, `{"ok": true, "image":
-  "v1 (macOS 26.1)"}` once offered).
+  "v1 (macOS 26.1)"}` once offered). Each look has a thread of its own that the Runner does not wait for: macOS
+  holds every open on a removable volume until the Runner's program is allowed there, and asks only at the Mac's
+  screen. A look with no answer after 5 seconds is a store that does not answer: until it ends, `cf-macos-gpu` is
+  not offered, the report says so, no other look starts, and Linux jobs and reports go on. Allow
+  `codefusion-runner` under Privacy & Security, Files and Folders, at the Mac. macOS knows a program signed ad hoc by
+  its hash, so a store on a removable volume may ask again after each update; a store on the Mac's own disk never asks.
 - At every look, whether the image passes or not, the Runner ends a macOS machine whose vm-host is gone (by its
   process, only while that very process runs) and removes that job's folder with its clones and registration, while
   the store is the Runner user's alone; the daemon does the same for a job the moment it sees its vm-host gone. A

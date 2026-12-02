@@ -60,9 +60,26 @@ said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1; }
 for minute in $(seq 1 "$WAIT_MINUTES"); do
   sleep 60
   if [ -n "$(said 'the Runner starts')" ]; then
-    echo "done: the Runner started again with macOS jobs on $VERSION ($CPUS CPUs); the console's status.macosGpu says when it offers cf-macos-gpu"
     rm -f "$CONFIG.before-macos"
-    exit 0
+    # Its first look at the store: macOS may hold the store's volume until the program is allowed there, and asks
+    # only at the Mac's screen. The look says within seconds; Linux jobs go on whatever it says.
+    for _ in $(seq 1 12); do
+      if [ -n "$(said 'macOS jobs run here')" ]; then
+        echo "done: the Runner started again and offers cf-macos-gpu with $VERSION ($CPUS CPUs)"
+        exit 0
+      fi
+      not=$(said 'macOS jobs do not run here')
+      if [ -n "$not" ]; then
+        echo "the Runner started again, but offers no macOS jobs: $not"
+        case $not in *"does not answer"*)
+          echo "allow codefusion-runner at the Mac's screen (System Settings, Privacy & Security, Files and Folders)";;
+        esac
+        exit 1
+      fi
+      sleep 5
+    done
+    echo "the Runner started again and has not said whether it offers macOS jobs; see the console's status.macosGpu"
+    exit 1
   fi
   unusable=$(said 'no Runner could start on it')
   if [ -n "$unusable" ]; then
