@@ -15,6 +15,7 @@ Command Line Tools and GitHub's Actions runner, and it runs exactly one job per 
 - `cf-job.sh` runs in the session of `runner`, a standard user that logs in by itself (`cc.codefusion.job.plist` in
   `/Library/LaunchAgents`). It waits for `cf-start.sh`, runs the Actions runner with the JIT config and powers off.
   `runner` may run `sudo shutdown -h now` and nothing else as root, so a job can't turn the filter off.
+  App Nap is off for `runner`, so a windowless browser's timers and frames are not throttled.
 - Nothing listens: Screen Sharing and Remote Login (`com.openssh.sshd`) are disabled, and `admin`'s password is replaced with a random one
   that nobody keeps.
 - The JIT config is never printed: `cf-start.sh` copies it, and `cf-job.sh` passes it only as the runner's argument.
