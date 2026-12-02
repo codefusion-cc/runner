@@ -7308,3 +7308,157 @@ async fn the_size_the_console_names_to_make_room_for_reaches_the_machines() {
         "named again once it answers"
     );
 }
+
+/// A Runner with macOS settings whose store is `store`, the volumes mounted under `volumes`, on a Mac of macOS 26.1,
+/// beside the rig's own, whose pump is stopped: the test drives it.
+async fn macos_runner(rig: &mut Rig, store: &std::path::Path, volumes: &std::path::Path) -> TestService {
+    rig.stop_pump().await;
+    rig.github.set_workflow(
+        REPO,
+        "macos.yml",
+        "on: push\njobs:\n  app:\n    runs-on: [self-hosted, cf-2g, cf-macos-gpu]\n    steps: []\n",
+    );
+    let (store, volumes) = (store.to_path_buf(), volumes.to_path_buf());
+    service_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            None,
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        move |config| {
+            config.policy.host_labels = vec!["cf-macos".into(), "cf-macos-gpu".into()];
+            config.policy.macos = Some(cf_vmhost::macos::MacOsSettings {
+                store,
+                image: "v1".into(),
+                max_jobs: 1,
+            });
+            config.macos_host = (volumes, Some("26.1".into()));
+        },
+    )
+}
+
+/// Whether the Runner serves a `cf-macos-gpu` label set.
+fn serves_macos(service: &TestService) -> bool {
+    service
+        .sets()
+        .iter()
+        .any(|set| set.labels.iter().any(|label| label == "cf-macos-gpu"))
+}
+
+/// An installed macOS image `v1` in a store at `store`.
+fn install_macos_image(store: &std::path::Path) {
+    use sha2::Digest as _;
+    let bundle = store.with_file_name("bundle");
+    std::fs::create_dir_all(&bundle).expect("a bundle");
+    let mut files = serde_json::Map::new();
+    for name in cf_vmhost::macos::IMAGE_FILES {
+        let bytes = format!("the bytes of {name}").into_bytes();
+        std::fs::write(bundle.join(name), &bytes).expect("a file");
+        let sha256: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        files.insert(name.into(), json!({ "sha256": sha256, "size": bytes.len() }));
+    }
+    let manifest = json!({ "version": "v1", "macos_version": "26.0", "macos_build": "25A354",
+        "ipsw_sha256": "b".repeat(64), "runner_version": "2.330.0", "files": files });
+    std::fs::write(bundle.join("manifest.json"), manifest.to_string()).expect("a manifest");
+    cf_vmhost::macos::MacStore::new(store)
+        .install(&bundle, "v1", Some("26.1"))
+        .expect("installed");
+}
+
+/// The store's volume is not mounted: `cf-macos-gpu` is not offered, and the report says why, not the log alone.
+/// Once it is there with its image, the label is offered and the report names the image. Nothing is looked at more
+/// often than every 30 seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cf_macos_gpu_is_offered_only_while_the_store_is_mounted_with_its_image_and_the_report_says_why_not()
+{
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = volumes.join("External/codefusion-runner/macos");
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    runner.look_at_macos();
+    runner.discover().await;
+    assert!(
+        !serves_macos(&runner),
+        "a store whose volume is not mounted was offered"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    let macos = &status["status"]["macosGpu"];
+    assert_eq!(macos["ok"], json!(false), "{macos}");
+    let why = macos["why"].as_str().unwrap_or_default();
+    assert!(
+        why.contains(&format!(
+            "the volume {} of the macOS store is not mounted",
+            volumes.join("External").display()
+        )),
+        "{macos}"
+    );
+    assert!(macos.get("image").is_none(), "{macos}");
+
+    // A plain folder where the volume would be is still no volume, even with an image in it.
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a plain folder");
+    install_macos_image(&store);
+    rig.later(Duration::from_secs(31));
+    runner.look_at_macos();
+    runner.discover().await;
+    assert!(
+        !serves_macos(&runner),
+        "a plain folder in place of the volume was offered"
+    );
+
+    // A store off the volumes, installed: offered, but not before the next look is due.
+    let elsewhere = disks.path().join("internal/macos");
+    std::fs::create_dir_all(elsewhere.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&elsewhere);
+    let runner = macos_runner(&mut rig, &elsewhere, &volumes).await;
+    runner.look_at_macos();
+    runner.discover().await;
+    assert!(
+        serves_macos(&runner),
+        "a store that is there with its image was not offered"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert_eq!(
+        status["status"]["macosGpu"],
+        json!({ "ok": true, "image": "v1 (macOS 26.0)" })
+    );
+    std::fs::remove_file(elsewhere.join("images/v1/verified")).expect("the mark");
+    rig.later(Duration::from_secs(10));
+    runner.look_at_macos();
+    runner.discover().await;
+    assert!(serves_macos(&runner), "looked at again within 30 seconds");
+    rig.later(Duration::from_secs(21));
+    runner.look_at_macos();
+    runner.discover().await;
+    assert!(
+        !serves_macos(&runner),
+        "an image no longer installed is still offered"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert!(
+        status["status"]["macosGpu"]["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("not installed")),
+        "{status}"
+    );
+}
+
+/// A host without macOS settings says nothing of macOS in its report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_without_macos_settings_reports_nothing_of_macos() {
+    let rig = Rig::new(3).await;
+    let status = serde_json::to_value(rig.service.status()).expect("a report");
+    assert!(status["status"].get("macosGpu").is_none(), "{}", status["status"]);
+}

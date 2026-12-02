@@ -35,7 +35,7 @@ use crate::roster::{Roster, Runner};
 use crate::scaler::{Room, Scaler, ScalerConfig, Start, reconcile, start_runner};
 use crate::secs;
 use crate::test_run::{self, Admission, TestRun, Waited};
-use crate::traits::{Claim, EventKind, Hosts, Slots, Ticket};
+use crate::traits::{Capped, Claim, EventKind, Hosts, Slots, Ticket};
 use crate::update::{Pending, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, commit_from_args};
 use crate::vms::Vms;
 
@@ -119,6 +119,11 @@ pub struct ServiceConfig {
     /// How often a trusted host asks the console for an Actions runner while it has none: the console answers
     /// that no trusted job waits, with a time to ask again, until one does.
     pub trusted_every: Duration,
+    /// Where other volumes are mounted, and this Mac's macOS version: what decides whether the macOS store is there
+    /// and its image runs here ([`cf_vmhost::macos::check`]).
+    pub macos_host: (PathBuf, Option<String>),
+    /// How often whether this host runs macOS jobs is looked at again.
+    pub macos_every: Duration,
 }
 
 impl ServiceConfig {
@@ -152,6 +157,11 @@ impl ServiceConfig {
             app_key_file: None,
             app_key_said: None,
             trusted_every: Duration::from_secs(15),
+            macos_host: (
+                PathBuf::from(cf_vmhost::macos::VOLUMES),
+                cf_vmhost::macos::host_version(),
+            ),
+            macos_every: Duration::from_secs(30),
         }
     }
 }
@@ -225,8 +235,9 @@ pub struct SetState {
     pub labels: Vec<String>,
     /// The size of its machines.
     pub size: Size,
-    /// Whether its jobs get a Docker daemon (`cf-docker`).
-    pub docker: bool,
+    /// The kind its jobs are of when the host runs only so many of them at once: Docker (`cf-docker`) or macOS
+    /// (`cf-macos-gpu`).
+    pub capped: Option<Capped>,
     /// Why its listener is not listening, when it is not.
     pub error: Option<String>,
     /// Since when, in seconds since 1970.
@@ -293,7 +304,7 @@ struct Wanted {
     client: ScaleSetClient,
     labels: Vec<String>,
     size: Size,
-    docker: bool,
+    capped: Option<Capped>,
 }
 
 struct Serving {
@@ -401,6 +412,8 @@ struct Shared<H, V> {
     looked: AtomicBool,
     /// Whether the last look at the Docker check found Docker refused: a change reads the label sets again.
     docker_refused: AtomicBool,
+    /// Whether this host runs macOS jobs, as last looked at ([`Service::look_at_macos`]).
+    macos: Mutex<MacOsLook>,
     /// The key the host still holds, and why it keeps it (for the report): none once taken out.
     held_key: Option<HeldKey>,
     key_kept: Mutex<Option<String>>,
@@ -477,6 +490,22 @@ const QUEUE_READS: usize = 4;
 
 /// `text` cut to `max` characters, with an ellipsis where it was cut: one long error must not make the console
 /// refuse the Mac's whole report.
+/// Whether this host runs macOS jobs, as last looked at.
+#[derive(Debug, Default)]
+struct MacOsLook {
+    /// When it was looked at.
+    at: Option<SystemTime>,
+    /// The image a job runs (`v1 (macOS 26.1)`), or why none can.
+    found: Option<Result<String, String>>,
+    /// Whether what macOS jobs of a Runner before left was ended and removed.
+    swept: bool,
+}
+
+/// Why a `cf-macos-gpu` label set is not offered: the report's `macosGpu` says what is missing.
+pub const MACOS_NOT_READY: &str = "macOS jobs do not run here now (see the report's macosGpu)";
+/// The longest reason the report gives for macOS jobs not running.
+const MACOS_WHY_MAX: usize = 300;
+
 fn cut(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
@@ -730,6 +759,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 looked: AtomicBool::new(false),
                 test_run: Mutex::new(None),
                 docker_refused: AtomicBool::new(false),
+                macos: Mutex::new(MacOsLook::default()),
                 key_kept: Mutex::new(match &parts.held_key {
                     Some(_) => Some(KEY_NOT_ASKED.to_string()),
                     None => app_key_said.map(|said| cut(said, KEY_KEPT_MAX)),
@@ -1187,7 +1217,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 id: 0,
                 labels: want.labels.clone(),
                 size: want.size,
-                docker: want.docker,
+                capped: want.capped,
                 error: None,
                 error_at: None,
                 statistics: None,
@@ -1273,7 +1303,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     client: clients.get(&q.repo)?.clone(),
                     labels: q.set.labels().to_vec(),
                     size: q.size,
-                    docker: q.set.docker(),
+                    capped: Capped::of(&q.set),
                 };
                 Some((name.clone(), want))
             })
@@ -1423,6 +1453,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         settings: &cf_budget::Settings,
     ) -> Result<Size, Option<&'static str>> {
         let policy = &self.shared.config.policy;
+        if set.macos_gpu() {
+            if set.docker() {
+                // A macOS machine gets no Docker daemon: left to no host, as a set nobody serves.
+                return Err(Some("a macOS machine gets no Docker"));
+            }
+            if self.macos_refused().is_some() {
+                return Err(Some(MACOS_NOT_READY));
+            }
+        }
         if set.docker() && self.docker_refused().is_some() {
             // Not offered to GitHub while the host's own check says its machines start no Docker daemon.
             return Err(Some(crate::docker_check::REFUSAL));
@@ -1440,6 +1479,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         // `cf-docker` alone is a machine of the size `self-hosted` means.
         let size = Size::of_labels(set.labels().iter().map(String::as_str))
             .or_else(|| set.docker().then_some(Size::G4))
+            .or_else(|| set.macos_gpu().then_some(Size::G8))
             .ok_or(None)?;
         // Not offered to GitHub at all: a job nobody here can run is left to the other Macs.
         settings.can_run(size).map_err(|refusal| Some(refusal.name()))?;
@@ -1539,7 +1579,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             client: client.clone(),
                             labels: set.labels().to_vec(),
                             size,
-                            docker: set.docker(),
+                            capped: Capped::of(&set),
                         },
                     );
                 }
@@ -1685,7 +1725,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     );
                     continue;
                 }
-                if let Some(ticket) = self.own_slot(state.size, state.docker, first) {
+                if let Some(ticket) = self.own_slot(state.size, state.capped, first) {
                     held.own.tried(now, &set.name, String::new());
                     starts.push((state, set, ticket));
                 }
@@ -1736,13 +1776,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// A slot for an Actions runner of a scale set's own, as the budget gives one to any job it is offered, or to
     /// a job put first when `first` says so ([`Machines::reserve_with`]): none while the host is paused, full, or
     /// someone works on it.
-    fn own_slot(&self, size: Size, docker: bool, first: bool) -> Option<Ticket> {
+    fn own_slot(&self, size: Size, capped: Option<Capped>, first: bool) -> Option<Ticket> {
         let machines = &*self.shared.machines;
-        let promised = machines.reserve_with(size, docker, first).ok()?;
+        let promised = machines.reserve_with(size, capped, first).ok()?;
         match machines.claim(size, Some(promised)) {
             Claim::Start(ticket) => {
-                if docker {
-                    machines.mark_docker(ticket);
+                if let Some(kind) = capped {
+                    machines.mark_capped(ticket, kind);
                 }
                 Some(ticket)
             }
@@ -1830,7 +1870,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         else {
             return;
         };
-        let Some(ticket) = self.own_slot(size, false, false) else {
+        let Some(ticket) = self.own_slot(size, None, false) else {
             return;
         };
         let Some(client) = self.client_for(&repo).await else {
@@ -2193,6 +2233,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         since: (!hold.since.is_empty()).then(|| hold.since.clone()),
                     })
                     .collect(),
+                macos_gpu: self.macos_status(),
                 docker: shared.machines.docker_check().map(|check| DockerStatus {
                     ok: check.ok,
                     checked_at: iso(check.at),
@@ -2580,6 +2621,76 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
+    /// Why no macOS job comes to this host now: no macOS settings, not looked at yet, or what the last look found
+    /// missing. None while it runs them.
+    fn macos_refused(&self) -> Option<String> {
+        self.shared.config.policy.macos.as_ref()?;
+        match &self.shared.macos.lock().expect("macos").found {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(why.clone()),
+            None => Some("not looked at yet".into()),
+        }
+    }
+
+    /// What the report says of macOS jobs: none on a host without macOS settings.
+    fn macos_status(&self) -> Option<cf_console_client::MacOsStatus> {
+        self.shared.config.policy.macos.as_ref()?;
+        let look = self.shared.macos.lock().expect("macos");
+        Some(match look.found.as_ref()? {
+            Ok(image) => cf_console_client::MacOsStatus {
+                ok: true,
+                image: Some(image.clone()),
+                why: None,
+            },
+            Err(why) => cf_console_client::MacOsStatus {
+                ok: false,
+                image: None,
+                why: Some(cut(why.clone(), MACOS_WHY_MAX)),
+            },
+        })
+    }
+
+    /// Looks whether this host runs macOS jobs ([`cf_vmhost::macos::check`]): the store's volume mounted, the store
+    /// there, its image installed, verified and no newer than this Mac. The first time the store is there, what the
+    /// macOS jobs of a Runner before left is ended and removed first, so a machine left running holds none of Apple's
+    /// two places. At most every [`ServiceConfig::macos_every`]; when the answer changes, the label sets are read
+    /// again and the log says why.
+    pub fn look_at_macos(&self) {
+        let shared = &self.shared;
+        let Some(settings) = &shared.config.policy.macos else {
+            return;
+        };
+        let now = shared.clock.now();
+        let mut look = shared.macos.lock().expect("macos");
+        if look
+            .at
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|since| since < shared.config.macos_every)
+        {
+            return;
+        }
+        look.at = Some(now);
+        let (volumes, host) = &shared.config.macos_host;
+        let found = cf_vmhost::macos::check(settings, volumes, host.as_deref())
+            .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version));
+        if found.is_ok() && !look.swept {
+            look.swept = true;
+            for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
+                tracing::warn!(%said, "what a macOS job left");
+            }
+        }
+        if look.found.as_ref() == Some(&found) {
+            return;
+        }
+        match &found {
+            Ok(image) => tracing::info!(%image, "macOS jobs run here: cf-macos-gpu is offered"),
+            Err(why) => tracing::warn!(%why, "macOS jobs do not run here: cf-macos-gpu is not offered"),
+        }
+        look.found = Some(found);
+        drop(look);
+        shared.rediscover.notify_one();
+    }
+
     /// Why nothing Docker comes to this host: its last Docker check failed. None while it passed, and before the
     /// first one ended: Docker is unknown then, not refused.
     fn docker_refused(&self) -> Option<String> {
@@ -2937,6 +3048,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             }
         });
         // The looks at GitHub go on beside the loop: one that waits on GitHub holds up no report and no stop.
+        // Before the first look at GitHub: no macOS set is offered before the store is known to be there, and what
+        // macOS jobs of a Runner before left is gone.
+        self.look_at_macos();
         let (looks_stop, looking) = cf_scaleset::shutdown();
         let looks = tokio::spawn(self.handle().look_now_and_then(looking));
         let mut sweep = tokio::time::interval(config.sweep_every);
@@ -2963,6 +3077,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 _ = news.tick() => {
                     let snapshot = self.look_at_holds();
                     self.look_at_docker();
+                    self.look_at_macos();
                     self.watch_stall(&self.sets(), &snapshot);
                     if self.has_news() {
                         let next = self.report().await;
@@ -3058,13 +3173,13 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
     stop: Shutdown,
 ) {
     let bell = shared.nudge.subscribe();
-    let (name, labels, size, docker, repo) = {
+    let (name, labels, size, capped, repo) = {
         let state = state.lock().expect("set");
         (
             state.name.clone(),
             state.labels.clone(),
             state.size,
-            state.docker,
+            state.capped,
             state.repo.clone(),
         )
     };
@@ -3107,7 +3222,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                         repo,
                         machine: shared.config.machine.clone(),
                         size,
-                        docker,
+                        capped,
                         first_labels: shared.config.policy.first_labels.clone(),
                     },
                     session.clone(),

@@ -95,6 +95,8 @@ pub struct ServePolicy {
     /// runner of the label `trusted` at a time, and its machines refuse every job the rules do not accept. None on a
     /// shared host.
     pub trusted: Option<cf_trusted::Policy>,
+    /// The macOS settings (`cf-macos-gpu`): none on a host that runs no macOS job.
+    pub macos: Option<cf_vmhost::macos::MacOsSettings>,
 }
 
 impl Default for ServePolicy {
@@ -108,6 +110,7 @@ impl Default for ServePolicy {
             only_labels: Vec::new(),
             first_labels: Vec::new(),
             trusted: None,
+            macos: None,
         }
     }
 }

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use cf_budget::{Host, Size, Turn};
 
 use crate::machines::Machines;
-use crate::traits::{Claim, Refusal, SetKey, Slots, Ticket};
+use crate::traits::{Capped, Claim, Refusal, SetKey, Slots, Ticket};
 use crate::vms::Vms;
 
 /// Whether a scale set or a job of these labels goes first: they name one of `first_labels`. GitHub's labels ignore
@@ -54,11 +54,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> First<H, V> {
 
 impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
     fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.machines.reserve_with(size, false, true)
+        self.machines.reserve_with(size, None, true)
     }
 
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.machines.reserve_with(size, true, true)
+    fn reserve_capped(&self, size: Size, kind: Capped) -> Result<Ticket, Refusal> {
+        self.machines.reserve_with(size, Some(kind), true)
     }
 
     fn release(&self, ticket: Ticket) {
@@ -134,12 +134,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
         self.machines.held()
     }
 
-    fn mark_docker(&self, ticket: Ticket) {
-        self.machines.mark_docker(ticket);
+    fn mark_capped(&self, ticket: Ticket, kind: Capped) {
+        self.machines.mark_capped(ticket, kind);
     }
 
-    fn docker_room(&self) -> usize {
-        self.machines.docker_room()
+    fn capped_room(&self, kind: Capped) -> usize {
+        self.machines.capped_room(kind)
     }
 }
 

@@ -27,7 +27,7 @@ use crate::records::{Disagrees, Ending, GithubJob, RULES, Record, Store, TestRun
 use crate::roster::{JobInfo, Roster, Runner};
 use crate::test_run::{self, StartError, TestRun};
 use crate::traits::{
-    Claim, EventKind, Events, HostError, Hosts, JobEvent, Refusal, RunnerSpec, SetKey, Slots, Ticket,
+    Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Refusal, RunnerSpec, SetKey, Slots, Ticket,
 };
 use crate::vms::{Seen, Vms};
 use crate::{secs, time_of};
@@ -56,6 +56,9 @@ pub struct MachineConfig {
     /// The most Docker jobs (`cf-docker`) at once: a daemon and its builds take the Mac's processors more than
     /// other jobs do.
     pub docker_max_jobs: usize,
+    /// The macOS settings (`cf-macos-gpu`): the store, its image and the most macOS jobs at once. None: no macOS job
+    /// starts here.
+    pub macos: Option<cf_vmhost::macos::MacOsSettings>,
     /// The trusted class's rules every job of this Mac is checked against before its first step; none on a shared
     /// Runner.
     pub trusted: Option<cf_trusted::Policy>,
@@ -88,6 +91,7 @@ impl MachineConfig {
             boot: boot.to_string(),
             stand_in: None,
             docker_max_jobs: 1,
+            macos: None,
             trusted: None,
         }
     }
@@ -401,8 +405,8 @@ struct Inner<H> {
     first_sets: BTreeSet<SetKey>,
     /// For which size room is made.
     making: Making,
-    /// The slots of Docker jobs; one given back leaves at the next count.
-    docker: BTreeSet<SlotId>,
+    /// The slots of the jobs of a capped kind (Docker, macOS); one given back leaves at the next count.
+    capped: BTreeMap<SlotId, Capped>,
     /// What the last Docker check found; none before the first ended.
     docker_check: Option<DockerCheck>,
     /// When the last check's machine ended without an answer ([`DockerCheck::of_end`] said none), in seconds since
@@ -411,17 +415,17 @@ struct Inner<H> {
 }
 
 impl<H> Inner<H> {
-    /// How many slots Docker jobs hold: promised, waiting in line, or under a machine (whose grant goes when the
-    /// machine is gone). Those given back are forgotten.
-    fn docker_held(&mut self) -> usize {
+    /// How many slots jobs of the kind hold: promised, waiting in line, or under a machine (whose grant goes when
+    /// the machine is gone). Those given back are forgotten.
+    fn held_of(&mut self, kind: Capped) -> usize {
         let Inner {
-            docker,
+            capped,
             grants,
             waiting,
             ..
         } = self;
-        docker.retain(|slot| grants.contains_key(slot) || waiting.contains(slot));
-        docker.len()
+        capped.retain(|slot, _| grants.contains_key(slot) || waiting.contains(slot));
+        capped.values().filter(|held| **held == kind).count()
     }
 
     /// A machine of `size` got its slot: room made for it is made.
@@ -519,7 +523,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 demand: BTreeMap::new(),
                 first_sets: BTreeSet::new(),
                 making: Making::default(),
-                docker: BTreeSet::new(),
+                capped: BTreeMap::new(),
                 // A failure the Runner before found holds until a check passes: nothing Docker comes meanwhile. A
                 // pass is not kept, so Docker is unknown until this start's own check ends.
                 docker_check: store.docker_failure(),
@@ -638,8 +642,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 (true, Some(size)) => {
                     let grant = inner.budget.adopt(size);
                     inner.grants.insert(grant.slot, grant);
-                    if record.docker {
-                        inner.docker.insert(grant.slot);
+                    if let Some(kind) = record.capped() {
+                        inner.capped.insert(grant.slot, kind);
                     }
                     Some(grant.slot)
                 }
@@ -1548,6 +1552,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             repo: repo.to_string(),
             size: Some(size.label().to_string()),
             docker: request.docker,
+            macos: request.guest == cf_vmhost::GuestKind::MacOs,
             memory_bytes: grant.vm_bytes,
             limit_bytes: grant.job_limit_bytes,
             cpus: grant.cpus,
@@ -1631,6 +1636,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             deadline_s: own.deadline.as_secs(),
             docker: own.docker,
             trusted: None,
+            guest: Default::default(),
+            macos_store: None,
         };
         let mut record = Record {
             unregistered: true,
@@ -1691,7 +1698,9 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     /// claim, so the check never takes the host's room from what it protects, nor runs while the Mac takes no new
     /// job (paused, draining, holding for an update, someone at it). Says the machine's name, or why none started.
     pub fn start_docker_probe(&self, size: Size) -> Result<String, String> {
-        let ticket = self.reserve_for(size, true).map_err(|refusal| refusal.0)?;
+        let ticket = self
+            .reserve_for(size, Some(Capped::Docker))
+            .map_err(|refusal| refusal.0)?;
         let mut inner = self.lock();
         let now = inner.host.now();
         let runner = format!("dk-p{:07x}", rand::random::<u32>() & 0x0fff_ffff);
@@ -1969,11 +1978,42 @@ fn not_first(turn: Turn) -> Turn {
 pub const DOCKER_FULL: &str = "docker-full";
 
 impl<H: Host + Send, V: Vms> Machines<H, V> {
+    /// How many jobs of the kind may hold a slot at once: `docker_max_jobs`, and for macOS the `macos` settings'
+    /// `max_jobs` (none without them), never past Apple's two.
+    fn cap(&self, kind: Capped) -> usize {
+        match kind {
+            Capped::Docker => self.config.docker_max_jobs,
+            Capped::MacOs => self
+                .config
+                .macos
+                .as_ref()
+                .map_or(0, |macos| macos.max_jobs.min(cf_vmhost::macos::APPLE_LIMIT)),
+        }
+    }
+
+    /// Whether one more job of the kind may hold a slot, in the budget's word when not.
+    fn cap_room(&self, inner: &mut Inner<H>, kind: Capped) -> Result<(), Refusal> {
+        let held = inner.held_of(kind);
+        match kind {
+            Capped::Docker if held >= self.cap(kind) => Err(Refusal(DOCKER_FULL.to_string())),
+            Capped::Docker => Ok(()),
+            Capped::MacOs => cf_budget::macos_admit(held, self.cap(kind))
+                .map_err(|refusal| Refusal(refusal.name().to_string())),
+        }
+    }
+
     /// [`Slots::reserve_for`], and for a job put first ([`cf_budget::Turn::first`]) when `first` says so.
-    pub(crate) fn reserve_with(&self, size: Size, docker: bool, first: bool) -> Result<Ticket, Refusal> {
+    pub(crate) fn reserve_with(
+        &self,
+        size: Size,
+        kind: Option<Capped>,
+        first: bool,
+    ) -> Result<Ticket, Refusal> {
         let mut inner = self.lock();
-        if docker && inner.docker_held() >= self.config.docker_max_jobs {
-            return Err(Refusal(DOCKER_FULL.to_string()));
+        if let Some(kind) = kind
+            && let Err(why) = self.cap_room(&mut inner, kind)
+        {
+            return Err(why);
         }
         let now = inner.host.now();
         self.holds(&mut inner, now);
@@ -1989,8 +2029,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             Ok(grant) => {
                 inner.started(size);
                 inner.grants.insert(grant.slot, grant);
-                if docker {
-                    inner.docker.insert(grant.slot);
+                if let Some(kind) = kind {
+                    inner.capped.insert(grant.slot, kind);
                 }
                 let told = Self::owed(&inner, now, true);
                 drop(inner);
@@ -2077,28 +2117,29 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
 
 impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
     fn reserve(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_with(size, false, false)
+        self.reserve_with(size, None, false)
     }
 
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.reserve_with(size, true, false)
+    fn reserve_capped(&self, size: Size, kind: Capped) -> Result<Ticket, Refusal> {
+        self.reserve_with(size, Some(kind), false)
     }
 
-    fn mark_docker(&self, ticket: Ticket) {
+    fn mark_capped(&self, ticket: Ticket, kind: Capped) {
         let mut inner = self.lock();
-        inner.docker.insert(ticket);
-        if inner.docker_held() > self.config.docker_max_jobs {
+        inner.capped.insert(ticket, kind);
+        let held = inner.held_of(kind);
+        if held > self.cap(kind) {
             tracing::info!(
-                held = inner.docker.len(),
-                "GitHub assigned a Docker job past the cap; it runs as any assigned job"
+                held,
+                ?kind,
+                "GitHub assigned a job past its kind's cap; it runs as any assigned job"
             );
         }
     }
 
-    fn docker_room(&self) -> usize {
-        self.config
-            .docker_max_jobs
-            .saturating_sub(self.lock().docker_held())
+    fn capped_room(&self, kind: Capped) -> usize {
+        let held = self.lock().held_of(kind);
+        self.cap(kind).saturating_sub(held)
     }
 
     fn release(&self, ticket: Ticket) {
@@ -2310,6 +2351,7 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
             repo: repo.to_string(),
             size: None,
             docker: false,
+            macos: false,
             memory_bytes: 0,
             limit_bytes: 0,
             cpus: 0,
@@ -2422,20 +2464,46 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
         let Some(grant) = inner.grants.get(&spec.ticket).copied() else {
             return refuse(&mut inner, format!("slot {} is not granted", spec.ticket.0));
         };
+        let kind = inner.capped.get(&spec.ticket).copied();
+        // A macOS job runs the store's image; its machine gets no Docker and no trusted gate, and runs GitHub's
+        // Actions runner whatever a test stands in for it.
+        let macos = match (kind, &self.config.macos) {
+            (Some(Capped::MacOs), Some(macos)) => Some(macos),
+            (Some(Capped::MacOs), None) => {
+                return refuse(&mut inner, "a macOS job on a host without macOS settings".into());
+            }
+            _ => None,
+        };
+        let workload = match macos {
+            Some(_) => Workload::ActionsRunner {
+                jit_config: spec.jit_config,
+            },
+            None => self.config.stand_in.clone().unwrap_or(Workload::ActionsRunner {
+                jit_config: spec.jit_config,
+            }),
+        };
         let request = JobRequest {
             job: name.clone(),
             host: self.config.host.clone(),
             memory_bytes: grant.vm_bytes,
             cpus: grant.cpus,
             scratch_bytes: inner.budget.settings().job_disk_bytes,
-            image: self.config.image.clone(),
-            workload: self.config.stand_in.clone().unwrap_or(Workload::ActionsRunner {
-                jit_config: spec.jit_config,
-            }),
+            image: macos.map_or_else(|| self.config.image.clone(), |macos| macos.image.clone()),
+            workload,
             env: Vec::new(),
             deadline_s: self.config.deadline.as_secs(),
-            docker: inner.docker.contains(&spec.ticket),
-            trusted: self.config.trusted.clone(),
+            docker: kind == Some(Capped::Docker),
+            trusted: if macos.is_some() {
+                None
+            } else {
+                self.config.trusted.clone()
+            },
+            guest: if macos.is_some() {
+                cf_vmhost::GuestKind::MacOs
+            } else {
+                cf_vmhost::GuestKind::Linux
+            },
+            macos_store: macos.map(|macos| macos.store.clone()),
         };
         let record = self.record(
             &spec.name,

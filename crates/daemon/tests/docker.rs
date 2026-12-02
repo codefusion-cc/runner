@@ -6,7 +6,7 @@ mod support;
 
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
-use cf_daemon::{Claim, DOCKER_FULL, EventKind, Slots};
+use cf_daemon::{Capped, Claim, DOCKER_FULL, EventKind, Slots};
 use cf_fake_github::JobState;
 use cf_scaleset::Scaler as _;
 use cf_vmhost::End;
@@ -28,7 +28,9 @@ async fn a_docker_jobs_machine_gets_a_daemon_and_another_does_not() {
     let plain = w.start().await;
     assert!(!docker_of_last_start(&w), "{plain} asked for no Docker");
 
-    let ticket = w.m.reserve_docker(SIZE).expect("room for a Docker job");
+    let ticket =
+        w.m.reserve_capped(SIZE, Capped::Docker)
+            .expect("room for a Docker job");
     let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
         panic!("the promise is claimed");
     };
@@ -44,54 +46,67 @@ async fn a_docker_jobs_machine_gets_a_daemon_and_another_does_not() {
 #[tokio::test]
 async fn one_docker_job_at_a_time_while_other_jobs_still_fit() {
     let w = World::new(3);
-    assert_eq!(w.m.docker_room(), 1);
-    let first = w.m.reserve_docker(SIZE).expect("the first");
-    assert_eq!(w.m.docker_room(), 0);
+    assert_eq!(w.m.capped_room(Capped::Docker), 1);
+    let first = w.m.reserve_capped(SIZE, Capped::Docker).expect("the first");
+    assert_eq!(w.m.capped_room(Capped::Docker), 0);
     assert_eq!(
-        w.m.reserve_docker(SIZE).map_err(|refusal| refusal.0),
+        w.m.reserve_capped(SIZE, Capped::Docker)
+            .map_err(|refusal| refusal.0),
         Err(DOCKER_FULL.to_string())
     );
     assert!(w.m.reserve(SIZE).is_ok(), "a job without Docker still fits");
 
     w.m.release(first);
-    assert_eq!(w.m.docker_room(), 1, "a promise given back frees the place");
-    assert!(w.m.reserve_docker(SIZE).is_ok());
+    assert_eq!(
+        w.m.capped_room(Capped::Docker),
+        1,
+        "a promise given back frees the place"
+    );
+    assert!(w.m.reserve_capped(SIZE, Capped::Docker).is_ok());
 }
 
 #[tokio::test]
 async fn a_docker_machine_holds_its_place_until_it_is_gone() {
     let mut w = World::new(3);
-    let ticket = w.m.reserve_docker(SIZE).unwrap();
+    let ticket = w.m.reserve_capped(SIZE, Capped::Docker).unwrap();
     let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
         panic!("the promise is claimed");
     };
     let runner = w.start_on(ticket).await.unwrap();
     pass(&w.m, 2);
-    assert_eq!(w.m.docker_room(), 0, "a running Docker job holds the place");
+    assert_eq!(
+        w.m.capped_room(Capped::Docker),
+        0,
+        "a running Docker job holds the place"
+    );
 
     w.parts.vms.end(job_name(&runner), End::Ok);
     w.github(EventKind::Completed, &runner, "succeeded");
     w.assert_nothing_left();
-    assert_eq!(w.m.docker_room(), 1, "the place is free once the machine is gone");
+    assert_eq!(
+        w.m.capped_room(Capped::Docker),
+        1,
+        "the place is free once the machine is gone"
+    );
 }
 
 #[tokio::test]
 async fn a_docker_job_github_assigned_past_the_cap_still_runs_with_its_daemon() {
     let mut w = World::new(3);
-    let _promised = w.m.reserve_docker(SIZE).unwrap();
+    let _promised = w.m.reserve_capped(SIZE, Capped::Docker).unwrap();
     let Claim::Start(ticket) = w.m.claim(SIZE, None) else {
         panic!("an assigned job starts where memory allows");
     };
-    w.m.mark_docker(ticket);
+    w.m.mark_capped(ticket, Capped::Docker);
     w.start_on(ticket).await.unwrap();
     assert!(docker_of_last_start(&w));
-    assert_eq!(w.m.docker_room(), 0);
+    assert_eq!(w.m.capped_room(Capped::Docker), 0);
 }
 
 #[tokio::test]
 async fn a_docker_machine_found_after_a_restart_still_holds_the_place() {
     let mut w = World::new(3);
-    let ticket = w.m.reserve_docker(SIZE).unwrap();
+    let ticket = w.m.reserve_capped(SIZE, Capped::Docker).unwrap();
     let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
         panic!("the promise is claimed");
     };
@@ -101,8 +116,8 @@ async fn a_docker_machine_found_after_a_restart_still_holds_the_place() {
     w.restart();
     pass(&w.m, 1);
     assert!(w.up(&runner), "the machine was adopted");
-    assert_eq!(w.m.docker_room(), 0);
-    assert!(w.m.reserve_docker(SIZE).is_err());
+    assert_eq!(w.m.capped_room(Capped::Docker), 0);
+    assert!(w.m.reserve_capped(SIZE, Capped::Docker).is_err());
 }
 
 #[tokio::test]

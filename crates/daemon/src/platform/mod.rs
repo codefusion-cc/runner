@@ -62,8 +62,9 @@ pub trait Platform {
     /// what it says when it cannot start, before its log is open.
     const SERVICE_LOG: &'static str;
 
-    /// The host, with the state folder's disk as the one the budget watches. The folder must be there.
-    fn host(state_dir: &Path) -> Result<Self::Host, HostError>;
+    /// The host, with the state folder's disk as the one the budget watches. The folder must be there. `also` is
+    /// another folder jobs write to (the macOS store), whose volume's free space counts too where the system has one.
+    fn host(state_dir: &Path, also: Option<&Path>) -> Result<Self::Host, HostError>;
 
     /// The budget's settings for a host with these facts. `mode` is whether a person works there, on a system where
     /// one does. A trusted host runs one machine at a time ([`Settings::one_at_a_time`]); in containers each job
@@ -203,7 +204,8 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
     let state = &setup.state_dir;
     let system = |error: HostError| format!("{}: {error}", P::SYSTEM);
     cf_secret::private_dir(state).map_err(|error| format!("{}: {error}", state.display()))?;
-    let host = P::host(state).map_err(system)?;
+    let macos_store = setup.policy.macos.as_ref().map(|macos| macos.store.as_path());
+    let host = P::host(state, macos_store).map_err(system)?;
     let facts = host.facts().map_err(system)?;
     // A record of before another start of the host has no machine, so the start must be known.
     let boot =
@@ -246,6 +248,7 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
     let mut config = MachineConfig::new(&setup.machine, &setup.image, &boot, setup.deadline);
     config.stand_in = setup.stand_in;
     config.docker_max_jobs = setup.policy.docker_max_jobs;
+    config.macos = setup.policy.macos.clone();
     config.trusted = setup.policy.trusted.clone();
     let rings = bell.clone();
     let machines = Machines::restore(MachineParts {

@@ -363,6 +363,12 @@ pub struct Status {
     /// first check ended, and by a Runner from before it checked; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<DockerStatus>,
+    /// Whether this host runs macOS jobs (`cf-macos-gpu`) now: while it does not, it offers no `cf-macos-gpu` label
+    /// set, and `why` says what is missing (the store's volume not mounted, no verified image, an image newer than the
+    /// Mac). Left out on a host without macOS settings, and by a Runner from before them; a console from before
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_gpu: Option<MacOsStatus>,
     /// The holds set on the machine itself (`codefusion-runner pause --hold`), by name, at most [`MAX_HOLDS`]: the
     /// host takes no new job while any is set, whatever the console says, and the console's resume lifts none.
     /// Left out while none is set, and by a Runner from before them; a console from before ignores it.
@@ -668,6 +674,21 @@ pub struct DockerStatus {
     /// When the check's machine ended, RFC 3339.
     pub checked_at: String,
     /// Why it failed, at most 300 characters (the console cuts what is longer); left out when it passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Whether a host runs macOS jobs ([`Status::macos_gpu`]): `{ "ok": true, "image": "<version>" }`, or with
+/// `"ok": false` and `"why"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacOsStatus {
+    /// Whether the label is offered.
+    pub ok: bool,
+    /// The macOS image a job runs, and its macOS (`v1 (macOS 26.1)`), while the label is offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Why the label is not offered, at most 300 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }

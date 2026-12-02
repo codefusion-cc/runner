@@ -107,29 +107,50 @@ pub trait Slots: Send + Sync {
         false
     }
 
-    /// [`Slots::reserve`] for a Docker job (`cf-docker`): refused while as many Docker jobs as the machine allows
-    /// hold a slot, and counted as one from then on ([`Slots::mark_docker`]). A machine without a cap takes it as
-    /// any other.
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
+    /// [`Slots::reserve`] for a job of a kind the machine caps ([`Capped`]): refused while as many jobs of the kind
+    /// as the machine allows hold a slot, and counted as one from then on ([`Slots::mark_capped`]). A machine without
+    /// a cap takes it as any other.
+    fn reserve_capped(&self, size: Size, _kind: Capped) -> Result<Ticket, Refusal> {
         self.reserve(size)
     }
 
-    /// [`Slots::reserve_docker`] for a Docker job, [`Slots::reserve`] for any other.
-    fn reserve_for(&self, size: Size, docker: bool) -> Result<Ticket, Refusal> {
-        if docker {
-            self.reserve_docker(size)
-        } else {
-            self.reserve(size)
+    /// [`Slots::reserve_capped`] for a job of a capped kind, [`Slots::reserve`] for any other.
+    fn reserve_for(&self, size: Size, kind: Option<Capped>) -> Result<Ticket, Refusal> {
+        match kind {
+            Some(kind) => self.reserve_capped(size, kind),
+            None => self.reserve(size),
         }
     }
 
-    /// Counts a slot as a Docker job's until it is given back: its machine gets a Docker daemon, and the cap counts
+    /// Counts a slot as a job of the kind until it is given back: its machine is of that kind, and the cap counts
     /// it. For a job GitHub assigned without a promise, which runs even past the cap, as any assigned job does.
-    fn mark_docker(&self, _ticket: Ticket) {}
+    fn mark_capped(&self, _ticket: Ticket, _kind: Capped) {}
 
-    /// How many more Docker jobs may hold a slot now.
-    fn docker_room(&self) -> usize {
+    /// How many more jobs of the kind may hold a slot now.
+    fn capped_room(&self, _kind: Capped) -> usize {
         usize::MAX
+    }
+}
+
+/// The jobs a machine runs only so many of at once, each under a cap of its own on top of the budget's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capped {
+    /// A job with a Docker daemon of its own (`cf-docker`): a daemon and its builds take more of the processors.
+    Docker,
+    /// A macOS job (`cf-macos-gpu`): Apple runs two macOS machines on a Mac at most.
+    MacOs,
+}
+
+impl Capped {
+    /// The capped kind a label set asks for: `cf-macos-gpu` before `cf-docker`, which a macOS machine never gives.
+    pub fn of(set: &cf_workflows::LabelSet) -> Option<Capped> {
+        if set.macos_gpu() {
+            Some(Capped::MacOs)
+        } else if set.docker() {
+            Some(Capped::Docker)
+        } else {
+            None
+        }
     }
 }
 

@@ -11,7 +11,7 @@ use cf_budget::{Size, Turn};
 use cf_daemon::names::job_name;
 use cf_daemon::test_run::{self, Admission, TestRun, Waited};
 use cf_daemon::testing::pass;
-use cf_daemon::{Claim, EndKind, EventKind, JobReport, Slots, job_event};
+use cf_daemon::{Capped, Claim, EndKind, EventKind, JobReport, Slots, job_event};
 use cf_guest_proto::Workload;
 use cf_vmhost::End;
 use serde_json::{Value, json};
@@ -541,7 +541,9 @@ async fn a_run_takes_room_only_under_the_limits_of_a_mac_in_use() {
 #[tokio::test]
 async fn a_docker_run_past_the_macs_docker_jobs_is_busy() {
     let w = World::new(3);
-    let held = w.m.reserve_docker(Size::G2).expect("a Docker job's promise");
+    let held =
+        w.m.reserve_capped(Size::G2, Capped::Docker)
+            .expect("a Docker job's promise");
     let admission = test_run::admit(&*w.m, &run(json!({"docker": true})), None);
     assert_eq!(admission, Admission::Busy("docker-full".into()));
     assert_eq!(w.slots(), 1);
@@ -562,17 +564,18 @@ async fn a_docker_run_holds_its_docker_room_while_it_waits() {
         panic!("no place in line");
     };
     assert_eq!(
-        w.m.docker_room(),
+        w.m.capped_room(Capped::Docker),
         0,
         "a waiting Docker run left its Docker room to others"
     );
     assert_eq!(
-        w.m.reserve_docker(Size::G2).map_err(|refusal| refusal.0),
+        w.m.reserve_capped(Size::G2, Capped::Docker)
+            .map_err(|refusal| refusal.0),
         Err("docker-full".to_string())
     );
     // Given up, its room is everyone's again.
     w.m.withdraw(ticket);
-    assert_eq!(w.m.docker_room(), 1);
+    assert_eq!(w.m.capped_room(Capped::Docker), 1);
 }
 
 #[test]
