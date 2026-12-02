@@ -1,7 +1,9 @@
 //! What the daemon asks a vm-host for.
 
 use cf_guest_proto::Workload;
+use cf_vmm::GuestKind;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// The memory of a machine that is not the job's: the guest's kernel and the supervisor. A job's limit is its
 /// machine's size less this.
@@ -35,6 +37,17 @@ pub struct JobRequest {
     /// The trusted class's rules on a host of that class: the guest's gate runs the job only when they let it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<cf_trusted::Policy>,
+    /// The system the job's machine runs: Linux unless the job asked for `cf-macos-gpu`. A macOS job's `image` is a
+    /// version in the macOS store, and its workload GitHub's Actions runner only.
+    #[serde(default, skip_serializing_if = "is_linux")]
+    pub guest: GuestKind,
+    /// The macOS store (the `macos` settings' `store`) for a macOS job; `None` for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_store: Option<PathBuf>,
+}
+
+fn is_linux(guest: &GuestKind) -> bool {
+    *guest == GuestKind::Linux
 }
 
 /// Why a request is refused before anything starts.
@@ -96,6 +109,23 @@ impl JobRequest {
             && argv.is_empty()
         {
             return refuse("the command is empty");
+        }
+        match (self.guest, &self.macos_store) {
+            (GuestKind::Linux, None) => {}
+            (GuestKind::Linux, Some(_)) => return refuse("a Linux job names no macOS store"),
+            (GuestKind::MacOs, None) => return refuse("a macOS job names no macOS store"),
+            (GuestKind::MacOs, Some(store)) => {
+                if !store.is_absolute() || store.components().any(|part| part.as_os_str() == "..") {
+                    return refuse("the macOS store is not an absolute path without ..");
+                }
+                // The guest reads its job from a share: GitHub's Actions runner with its configuration, nothing else.
+                if !matches!(self.workload, Workload::ActionsRunner { .. }) {
+                    return refuse("a macOS job runs GitHub's Actions runner only");
+                }
+                if self.docker || self.trusted.is_some() || !self.env.is_empty() {
+                    return refuse("a macOS job gets no Docker, no trusted rules and no variables");
+                }
+            }
         }
         if self.trusted.is_some() {
             // The gate stands in front of the Actions runner's Worker: a command has none, and Docker is a daemon

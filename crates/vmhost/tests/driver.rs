@@ -40,6 +40,8 @@ fn request(job: &str) -> JobRequest {
         deadline_s: 3600,
         docker: false,
         trusted: None,
+        guest: Default::default(),
+        macos_store: None,
     }
 }
 

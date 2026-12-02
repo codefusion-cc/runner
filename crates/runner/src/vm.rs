@@ -116,7 +116,9 @@ pub fn host(state_dir: &str, host: &Host) -> Result<(), String> {
         .map_err(|error| format!("the request: {error}"))?;
     let request = JobRequest::parse(&json).map_err(|error| error.to_string())?;
     drop(json);
-    let guest = guest()?;
+    let macos = request.guest == cf_vmm::GuestKind::MacOs;
+    // A macOS machine boots the image in its store; the embedded guest is Linux's alone.
+    let guest = if macos { None } else { Some(guest()?) };
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: the handler only stores into an atomic, which a signal handler may do.
         unsafe { libc::signal(signal, cancel as extern "C" fn(libc::c_int) as libc::sighandler_t) };
@@ -125,8 +127,22 @@ pub fn host(state_dir: &str, host: &Host) -> Result<(), String> {
     let machine = host.engine.as_ref().map_or("", |(_, machine)| machine.as_str());
     let vmm = machines(&layout.machines(), &layout.programs(), host, machine)?;
     let limits = Limits::for_deadline(Duration::from_secs(request.deadline_s));
-    let state = cf_vmhost::run(vmm.as_ref(), &layout, guest, request, limits, &CANCEL)
-        .map_err(|error| error.to_string())?;
+    let state = match guest {
+        Some(guest) => cf_vmhost::run(vmm.as_ref(), &layout, guest, request, limits, &CANCEL),
+        None if host.engine.is_some() => {
+            return Err("a macOS job runs in a virtual machine, not a container".into());
+        }
+        None => cf_vmhost::macos::run_macos(
+            vmm.as_ref(),
+            &layout,
+            request,
+            limits,
+            cf_vmhost::macos::MacWaits::default(),
+            cf_vmhost::macos::host_version().as_deref(),
+            &CANCEL,
+        ),
+    }
+    .map_err(|error| error.to_string())?;
     // The daemon may be gone by now; the state file has the same.
     let _ = writeln!(
         std::io::stdout(),
@@ -160,6 +176,7 @@ pub fn boot_proof(memory_bytes: u64, timeout: Duration, host: &Host) -> Result<(
         network: Network::None,
         console: console.clone(),
         layer_bytes: None,
+        macos: None,
     };
     let vmm = machines(
         &scratch.path().join("machines"),

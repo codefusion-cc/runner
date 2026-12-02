@@ -33,11 +33,13 @@ mod driver;
 mod host_net;
 mod layout;
 mod machine;
+pub mod macos;
 mod request;
 pub mod scratch;
 mod state;
 pub mod task;
 
+pub use cf_vmm::GuestKind;
 pub use driver::{GUEST_GRACE, Guest, RunError, run};
 pub use host_net::{Network as HostNetwork, host_networks, network_of};
 pub use layout::{Layout, private, write_private};

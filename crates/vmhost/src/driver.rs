@@ -54,6 +54,9 @@ pub enum RunError {
     /// The job's disk could not be made.
     #[error("{0}")]
     Scratch(String),
+    /// A macOS job's image or store is not one this host can run.
+    #[error("{0}")]
+    MacOs(String),
 }
 
 /// What a container's guest waits past its vm-host's longest life before it ends the job by itself
@@ -71,7 +74,7 @@ const QUEUE: usize = 256;
 const EXIT_AFTER_CLOSE: Duration = Duration::from_millis(300);
 
 /// Replaces a file whole: a reader sees the old state or the new one, never half of one.
-fn replace(path: &Path, text: &str) {
+pub(crate) fn replace(path: &Path, text: &str) {
     let partial = path.with_extension("json.new");
     let written = fs::OpenOptions::new()
         .write(true)

@@ -1,0 +1,83 @@
+//! What macOS jobs of an earlier Runner left: their folders, and a machine whose vm-host is gone. Apple runs at most
+//! two macOS machines on a Mac, so one left running would hold a place for good.
+
+use super::store::MacStore;
+use cf_vmm::Owner;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+/// The vm-host of the job, in its folder: `<pid>-<start>-<boot>` ([`Owner::label`]).
+pub const OWNER_FILE: &str = "owner";
+/// The framework's process that runs the job's machine, the same way.
+pub const MACHINE_FILE: &str = "machine";
+/// A folder with no owner yet is one a vm-host is making: left alone this long.
+const MAKING: Duration = Duration::from_secs(60);
+
+fn owner_in(folder: &Path, name: &str) -> Option<Owner> {
+    Owner::parse(fs::read_to_string(folder.join(name)).ok()?.trim())
+}
+
+/// Ends and removes what macOS jobs left whose vm-host no longer runs: the machine, by its process, only while that
+/// very process still runs (its number, start and boot), and then the job's folder with its clones and share. A job
+/// whose vm-host runs is left to it. Says what it did, a line each, for the log.
+pub fn sweep(store: &MacStore) -> Vec<String> {
+    let mut said = Vec::new();
+    let Ok(entries) = fs::read_dir(store.jobs()) else {
+        return said;
+    };
+    for entry in entries.flatten() {
+        let folder = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_file(&folder);
+            continue;
+        }
+        match owner_in(&folder, OWNER_FILE) {
+            Some(owner) if owner.alive() => continue,
+            Some(_) => {}
+            None => {
+                let young = entry
+                    .metadata()
+                    .and_then(|found| found.modified())
+                    .ok()
+                    .and_then(|made| SystemTime::now().duration_since(made).ok())
+                    .is_none_or(|age| age < MAKING);
+                if young {
+                    continue;
+                }
+            }
+        }
+        if let Some(machine) = owner_in(&folder, MACHINE_FILE)
+            && machine.alive()
+            && let Ok(pid) = i32::try_from(machine.pid)
+        {
+            // SAFETY: kill takes two numbers and no pointer; the number is that very process's, checked just now.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            let since = std::time::Instant::now();
+            while machine.alive() && since.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            said.push(format!(
+                "the macOS machine of {name} ran on without its vm-host: ended (process {pid})"
+            ));
+        }
+        match remove_job_folder(&folder) {
+            Ok(()) => said.push(format!("the macOS job folder {name} was left behind: removed")),
+            Err(error) => said.push(format!(
+                "the macOS job folder {name} could not be removed: {error}"
+            )),
+        }
+    }
+    said
+}
+
+/// Removes a job's folder: its share is read-only to everyone, its own user included, so it is opened up first.
+pub fn remove_job_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = fs::set_permissions(folder.join(super::SHARE), fs::Permissions::from_mode(0o700));
+    match fs::remove_dir_all(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}

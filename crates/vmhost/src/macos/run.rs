@@ -1,0 +1,355 @@
+//! One macOS job: the machine runs GitHub's Actions runner from its share by itself and powers off; the vm-host
+//! starts it, watches it end, and ends it at the deadline or on a stop.
+
+use super::store::{AUX, DISK, HARDWARE_MODEL, MacStore, not_newer_than_host};
+use super::sweep::{MACHINE_FILE, OWNER_FILE, remove_job_folder};
+use super::{JITCONFIG, SHARE};
+use crate::control;
+use crate::driver::{RunError, replace};
+use crate::layout::{Layout, make_dir, private, write_private};
+use crate::machine::{Event, Limits};
+use crate::request::{JobRequest, RequestError};
+use crate::state::{End, Ended, JobState, Stage};
+use crate::task::{describe, now_s};
+use cf_guest_proto::{StopReason, Workload};
+use cf_vmm::{Disk, GuestKind, MacOsGuest, Network, Owner, Vm, VmExit, VmSpec, Vmm};
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How a macOS job is ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacWaits {
+    /// From asking the guest to shut down (the deadline, a stop) to stopping the machine by force.
+    pub request: Duration,
+    /// From the forced stop to killing the framework's process.
+    pub stop: Duration,
+}
+
+impl Default for MacWaits {
+    fn default() -> Self {
+        Self {
+            request: Duration::from_secs(30),
+            stop: Duration::from_secs(10),
+        }
+    }
+}
+
+/// How often the machine is looked at when nothing else happens.
+const TICK: Duration = Duration::from_millis(200);
+
+/// Where a job is in being ended.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Running,
+    /// The guest was asked to shut down, at this time.
+    Asked(StopReason, Instant),
+    /// The machine was stopped by force, at this time.
+    Stopped(StopReason, Instant),
+    /// Its process was killed.
+    Killed(StopReason),
+}
+
+/// Runs a macOS job to its end, as [`crate::run`] does a Linux one: the same state file, socket and console log,
+/// but no channel to the guest. Its clones of the image's disks and its share live in `<store>/jobs/<job>/`, gone
+/// when this returns. `host` is this Mac's macOS version, which the image's may not pass.
+pub fn run_macos(
+    vmm: &dyn Vmm,
+    layout: &Layout,
+    request: JobRequest,
+    limits: Limits,
+    waits: MacWaits,
+    host: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<JobState, RunError> {
+    request.check()?;
+    let (GuestKind::MacOs, Some(store)) = (request.guest, &request.macos_store) else {
+        return Err(RequestError::Refused("not a macOS job").into());
+    };
+    let store = MacStore::new(store);
+    let manifest = store.installed(&request.image).map_err(RunError::MacOs)?;
+    not_newer_than_host(&manifest.macos_version, host).map_err(RunError::MacOs)?;
+    let job = request.job.clone();
+    let io = |path: &Path| {
+        let path = path.display().to_string();
+        move |error| RunError::Io(path, error)
+    };
+    for folder in [layout.run(), layout.logs(), store.jobs()] {
+        make_dir(&folder).map_err(io(&folder))?;
+        private(&folder).map_err(RunError::NotPrivate)?;
+    }
+    if layout.state(&job).exists() {
+        return Err(RunError::Exists(job));
+    }
+    let folder = store.job(&job);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => RunError::Exists(job.clone()),
+            _ => RunError::Io(folder.display().to_string(), error),
+        })?;
+    // Who runs the job, first: a Runner that starts again leaves the folder of a vm-host that runs alone.
+    if let Some(me) = Owner::this() {
+        let _ = write_private(&folder.join(OWNER_FILE), me.label().as_bytes());
+    }
+    let result = run_in(vmm, layout, &store, &folder, request, limits, waits, cancel);
+    let _ = remove_job_folder(&folder);
+    let _ = fs::remove_file(layout.socket(&job));
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_in(
+    vmm: &dyn Vmm,
+    layout: &Layout,
+    store: &MacStore,
+    folder: &Path,
+    mut request: JobRequest,
+    limits: Limits,
+    waits: MacWaits,
+    cancel: &AtomicBool,
+) -> Result<JobState, RunError> {
+    let job = request.job.clone();
+    let (state_path, socket_path, console) = (layout.state(&job), layout.socket(&job), layout.console(&job));
+    let _ = fs::remove_file(&console);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&console)
+        .map_err(|error| RunError::Io(console.display().to_string(), error))?;
+    let started = Instant::now();
+    let snapshot = |stage: Stage, boot_ms: Option<u64>, end: Option<Ended>| JobState {
+        job: job.clone(),
+        pid: std::process::id(),
+        started_at: now_s() - started.elapsed().as_secs(),
+        stage,
+        vm_bytes: request.memory_bytes,
+        limit_bytes: request.memory_bytes,
+        cpus: request.cpus,
+        image: request.image.clone(),
+        boots: u32::from(boot_ms.is_some()),
+        boot_ms,
+        usage: None,
+        resident_bytes: None,
+        cpu_load: None,
+        pressure_peak: None,
+        host_cpu: None,
+        host_cpu_peak: None,
+        disk_read_bytes: None,
+        disk_written_bytes: None,
+        oom: None,
+        end,
+    };
+    let published = Arc::new(Mutex::new(String::new()));
+    let publish = |state: &JobState| {
+        let text = serde_json::to_string(state).unwrap_or_default();
+        replace(&state_path, &text);
+        if let Ok(mut published) = published.lock() {
+            *published = text;
+        }
+    };
+    publish(&snapshot(Stage::Booting, None, None));
+    let _ = fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path)
+        .and_then(|listener| {
+            fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map(|()| listener)
+        })
+        .map_err(|error| {
+            let _ = fs::remove_file(&state_path);
+            RunError::Io(socket_path.display().to_string(), error)
+        })?;
+    let (sender, asked) = mpsc::sync_channel::<StopReason>(16);
+    let done = Arc::new(AtomicBool::new(false));
+    control::serve(
+        listener,
+        published.clone(),
+        move |event| {
+            if let Event::StopAsked { reason, .. } = event {
+                let _ = sender.try_send(reason);
+            }
+        },
+        done.clone(),
+    );
+    let ended = |reason: Option<StopReason>, end: End, message: String| {
+        done.store(true, Ordering::Relaxed);
+        let end = reason.map_or(end, End::of_stop);
+        Ended {
+            end,
+            message: Some(message),
+            summary: None,
+            at: now_s(),
+        }
+    };
+
+    // The machine's own copies: clones on the store's volume, which share every block until the guest writes.
+    let image = store.image(&request.image);
+    let (disk, aux, share) = (folder.join(DISK), folder.join(AUX), folder.join(SHARE));
+    let prepared = crate::scratch::copy(&image.join(DISK), &disk)
+        .and_then(|()| crate::scratch::copy(&image.join(AUX), &aux))
+        .and_then(|()| share_job(&share, &mut request.workload));
+    if let Err(why) = prepared {
+        done.store(true, Ordering::Relaxed);
+        let _ = fs::remove_file(&state_path);
+        return Err(RunError::Scratch(why));
+    }
+    let stop_before = cancel
+        .load(Ordering::Relaxed)
+        .then_some(StopReason::Cancelled)
+        .or_else(|| asked.try_recv().ok());
+    if let Some(reason) = stop_before {
+        let state = snapshot(
+            Stage::Ended,
+            None,
+            Some(ended(
+                Some(reason),
+                End::Cancelled,
+                "stopped before its machine started".into(),
+            )),
+        );
+        publish(&state);
+        return Ok(state);
+    }
+
+    let spec = VmSpec {
+        kernel: Default::default(),
+        initramfs: Default::default(),
+        memory_bytes: request.memory_bytes,
+        cpus: request.cpus as usize,
+        disks: vec![Disk {
+            path: disk,
+            id: "macos".into(),
+            read_only: false,
+        }],
+        network: Network::Nat,
+        console: console.clone(),
+        layer_bytes: None,
+        macos: Some(MacOsGuest {
+            aux,
+            hardware_model: image.join(HARDWARE_MODEL),
+            share,
+        }),
+    };
+    let vm = match vmm.start(&spec) {
+        Ok(vm) => vm,
+        Err(error) => {
+            // Not booted again: a refusal (Apple's two machines taken by something else, an image this Mac cannot
+            // run) would only be refused again. The job ends, and its slot goes back.
+            let state = snapshot(
+                Stage::Ended,
+                None,
+                Some(ended(None, End::BootFailed, error.to_string())),
+            );
+            publish(&state);
+            return Ok(state);
+        }
+    };
+    if let Some(process) = vm.process() {
+        let _ = write_private(&folder.join(MACHINE_FILE), process.label().as_bytes());
+    }
+    let boot_ms = Some(started.elapsed().as_millis() as u64);
+    let running = Instant::now();
+    publish(&snapshot(Stage::Running, boot_ms, None));
+
+    let mut ending = Ending::Running;
+    let mut published_at = Instant::now();
+    let exit = loop {
+        if let Some(exit) = vm.wait(TICK) {
+            break exit;
+        }
+        let now = Instant::now();
+        let asked_now = if cancel.load(Ordering::Relaxed) {
+            Some(StopReason::Cancelled)
+        } else if running.elapsed() >= limits.deadline {
+            Some(StopReason::Timeout)
+        } else {
+            asked.try_recv().ok()
+        };
+        ending = match ending {
+            Ending::Running => match asked_now {
+                Some(reason) => {
+                    if vm.request_stop().is_ok() {
+                        Ending::Asked(reason, now)
+                    } else {
+                        force(vm.as_ref(), reason, now)
+                    }
+                }
+                None => Ending::Running,
+            },
+            Ending::Asked(reason, at) if now.duration_since(at) >= waits.request => {
+                force(vm.as_ref(), reason, now)
+            }
+            Ending::Stopped(reason, at) if now.duration_since(at) >= waits.stop => {
+                vm.kill();
+                Ending::Killed(reason)
+            }
+            other => other,
+        };
+        let stage = match ending {
+            Ending::Running => Stage::Running,
+            Ending::Asked(..) => Stage::Stopping,
+            Ending::Stopped(..) | Ending::Killed(_) => Stage::Killing,
+        };
+        if published_at.elapsed() >= limits.publish {
+            published_at = Instant::now();
+            publish(&JobState {
+                resident_bytes: vm.resident(),
+                ..snapshot(stage, boot_ms, None)
+            });
+        }
+    };
+    let reason = match ending {
+        Ending::Running => None,
+        Ending::Asked(reason, _) | Ending::Stopped(reason, _) | Ending::Killed(reason) => Some(reason),
+    };
+    let message = match (&exit, reason) {
+        (VmExit::Guest, None) => "the guest powered off by itself; GitHub has the job's result".to_string(),
+        (exit, _) => describe(exit),
+    };
+    let end = match exit {
+        VmExit::Guest => End::Ok,
+        _ => End::GuestLost,
+    };
+    // Let go of the machine before its files go: the framework's process holds them open.
+    drop(vm);
+    let state = snapshot(Stage::Ended, boot_ms, Some(ended(reason, end, message)));
+    publish(&state);
+    Ok(state)
+}
+
+/// Stops the machine by force, or kills it at once when it takes no stop.
+fn force(vm: &dyn Vm, reason: StopReason, now: Instant) -> Ending {
+    if vm.stop().is_ok() {
+        Ending::Stopped(reason, now)
+    } else {
+        vm.kill();
+        Ending::Killed(reason)
+    }
+}
+
+/// Makes the job's share: one folder the guest mounts read-only, with `jitconfig`, the Actions runner's one-job
+/// configuration, readable by this user alone (0400). The configuration leaves the request here and nowhere else.
+fn share_job(share: &Path, workload: &mut Workload) -> Result<(), String> {
+    let Workload::ActionsRunner { jit_config } = workload else {
+        return Err("a macOS job runs GitHub's Actions runner only".into());
+    };
+    let say = |error: std::io::Error| format!("the job's share: {error}");
+    fs::DirBuilder::new().mode(0o700).create(share).map_err(say)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(share.join(JITCONFIG))
+        .map_err(say)?;
+    file.write_all(jit_config.expose().as_bytes()).map_err(say)?;
+    drop(file);
+    *workload = Workload::Command { argv: Vec::new() };
+    fs::set_permissions(share, fs::Permissions::from_mode(0o500)).map_err(say)
+}

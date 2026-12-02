@@ -55,6 +55,7 @@ impl GuestFiles {
             network,
             console: console.to_path_buf(),
             layer_bytes: None,
+            macos: None,
         }
     }
 }
