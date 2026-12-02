@@ -640,7 +640,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             }
             let slot = match (alive, size) {
                 (true, Some(size)) => {
-                    let grant = inner.budget.adopt(size);
+                    let turn = Turn {
+                        macos: record.capped() == Some(Capped::MacOs),
+                        ..Turn::default()
+                    };
+                    let grant = inner.budget.adopt_in_turn(size, &turn);
                     inner.grants.insert(grant.slot, grant);
                     if let Some(kind) = record.capped() {
                         inner.capped.insert(grant.slot, kind);
@@ -2055,11 +2059,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         if !inner.breaker.admit(now.elapsed) {
             return Err(Refusal(Hold::StartFailures.name().to_string()));
         }
-        let claimed = if first {
-            inner.budget.claim_first(now, size)
-        } else {
-            inner.budget.claim(now, size)
+        let turn = Turn {
+            first,
+            macos: kind == Some(Capped::MacOs),
+            ..Turn::default()
         };
+        let claimed = inner.budget.claim_in_turn(now, size, &turn);
         match claimed {
             Ok(grant) => {
                 inner.started(size);
@@ -2106,11 +2111,13 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     }
 
     /// [`Slots::claim_in_turn`] with the turn as given: [`Turn::first`] only through [`crate::first::First`].
-    pub(crate) fn claim_turn(&self, size: Size, promised: Option<Ticket>, turn: Turn) -> Claim {
+    pub(crate) fn claim_turn(&self, size: Size, promised: Option<Ticket>, mut turn: Turn) -> Claim {
         let mut inner = self.lock();
         let now = inner.host.now();
         self.holds(&mut inner, now);
         if let Some(ticket) = promised {
+            // A promise that ran out was a macOS job's: the job that takes its place is one too.
+            turn.macos |= inner.capped.get(&ticket) == Some(&Capped::MacOs);
             if inner.budget.confirm_in_turn(ticket, &turn).is_ok() {
                 return Claim::Start(ticket);
             }

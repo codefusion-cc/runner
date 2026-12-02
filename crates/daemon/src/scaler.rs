@@ -587,6 +587,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         Turn {
             repo: self.config.repo.clone(),
             first: job.is_some_and(|job| goes_first(&self.config.first_labels, &job.request_labels)),
+            macos: self.config.capped == Some(Capped::MacOs),
             ..job.map(turn_of).unwrap_or_default()
         }
     }

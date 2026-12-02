@@ -275,6 +275,7 @@ async fn an_urgent_test_run_goes_before_a_ci_job_that_waited_longer() {
             repo: "org/other".into(),
             refusable: false,
             first: false,
+            macos: false,
         },
     ) else {
         panic!("the CI job got room");

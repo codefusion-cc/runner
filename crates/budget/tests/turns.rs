@@ -13,6 +13,7 @@ fn pull(repo: &str) -> Turn {
         repo: repo.into(),
         refusable: false,
         first: false,
+        macos: false,
     }
 }
 
@@ -22,6 +23,7 @@ fn main_of(repo: &str) -> Turn {
         repo: repo.into(),
         refusable: false,
         first: false,
+        macos: false,
     }
 }
 
@@ -216,7 +218,7 @@ proptest! {
             }
             while next < jobs.len() && arrive_at <= at {
                 let job = &jobs[next];
-                let turn = Turn { urgent: job.urgent, repo: format!("acme/{}", job.repo), refusable: false, first: false };
+                let turn = Turn { urgent: job.urgent, repo: format!("acme/{}", job.repo), refusable: false, first: false, macos: false };
                 match budget.assign_in_turn(secs(at), Size::G8, turn) {
                     Assigned::Start(grant) => {
                         prop_assert!(running.is_none() && waiting.is_empty());

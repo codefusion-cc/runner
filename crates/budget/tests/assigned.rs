@@ -114,6 +114,7 @@ fn a_job_the_mac_may_turn_away_waits_for_the_person_and_its_status_says_so() {
         repo: "test-run".into(),
         refusable: true,
         first: false,
+        macos: false,
     };
     let (slot, why) = waits(budget.assign_in_turn(secs(61), Size::G4, turn));
     assert_eq!(why, Refusal::PersonThere);

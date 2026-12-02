@@ -24,6 +24,9 @@ pub struct Turn {
     /// apply of a host's infrastructure. It goes before every other job that waits, and it may take one machine of
     /// its size beyond the owner's counts ([`Budget::claim_first`]), so it never waits for a slot behind them.
     pub first: bool,
+    /// A macOS machine (`cf-macos-gpu`): it gets the macOS vCPUs ([`Settings::macos_vcpus`]), not its size's, and
+    /// admission counts those.
+    pub macos: bool,
 }
 
 /// One assigned job that waits for room.
@@ -322,6 +325,25 @@ pub fn admit(
     charges: &[Charge],
     size: Size,
 ) -> Result<(), Refusal> {
+    admit_with(
+        settings,
+        limits,
+        available_bytes,
+        charges,
+        size,
+        settings.vcpus_of(size),
+    )
+}
+
+/// [`admit`] for a VM of `size` with `cpus` vCPUs, which are not its size's for a macOS machine.
+fn admit_with(
+    settings: &Settings,
+    limits: &Profile,
+    available_bytes: u64,
+    charges: &[Charge],
+    size: Size,
+    cpus: u32,
+) -> Result<(), Refusal> {
     let mut committed_bytes = 0u64;
     let mut committed_cpus = 0u32;
     let mut to_come = 0u64;
@@ -352,7 +374,7 @@ pub fn admit(
             committed_bytes: held_bytes,
         });
     }
-    if committed_cpus.saturating_add(settings.vcpus_of(size)) > limits.cpus {
+    if committed_cpus.saturating_add(cpus) > limits.cpus {
         return Err(Refusal::Cpus {
             cap: limits.cpus,
             committed: committed_cpus,
@@ -535,6 +557,7 @@ impl Budget {
                 continue;
             };
             let size = self.waiting[index].size;
+            let cpus = self.settings.vcpus_as(size, self.waiting[index].turn.macos);
             if self.waiter_fits(now, size, &self.waiting[index].turn).is_err() {
                 // A job that may be turned away holds up nobody behind it while it is, nor one the host itself
                 // keeps out ([`Budget::holds_up`]): each behind it asks for itself.
@@ -547,7 +570,7 @@ impl Budget {
                 break;
             };
             self.started(&waiter.turn);
-            started.push(self.insert(slot, size, None, self.assigned_origin(now)));
+            started.push(self.insert(slot, size, cpus, None, self.assigned_origin(now)));
         }
         Observed {
             level: self.level(now),
@@ -561,8 +584,23 @@ impl Budget {
     /// Reserves a slot of `size` if it fits now. The reservation counts in full at once and is given back after
     /// [`Settings::reservation_ttl`] unless [`Budget::confirm`] comes first.
     pub fn claim(&mut self, now: Now, size: Size) -> Result<Grant, Refusal> {
-        self.fits(now, size)?;
-        Ok(self.reserved(now, size))
+        self.claim_in_turn(now, size, &Turn::default())
+    }
+
+    /// [`Budget::claim`] for a job whose kind is known: [`Budget::claim_first`] for one put first ([`Turn::first`]),
+    /// and a macOS machine ([`Turn::macos`]) with the macOS vCPUs.
+    pub fn claim_in_turn(&mut self, now: Now, size: Size, turn: &Turn) -> Result<Grant, Refusal> {
+        let cpus = self.settings.vcpus_as(size, turn.macos);
+        let reading = self.takes_jobs(now)?;
+        let limits = profile_for(&self.settings, Some(reading));
+        if turn.first {
+            self.first_in_turn(now)?;
+            self.admits_first(reading, limits, size, cpus)?;
+        } else {
+            self.in_turn(now, size)?;
+            self.admits(reading, limits, size, cpus)?;
+        }
+        Ok(self.reserved(now, size, cpus))
     }
 
     /// Takes a job that GitHub assigned without asking: a poll with spare capacity can get one while the Mac is
@@ -600,7 +638,8 @@ impl Budget {
         match fits {
             Ok(()) => {
                 self.started(&turn);
-                Assigned::Start(self.insert(slot, size, None, self.assigned_origin(now)))
+                let cpus = self.settings.vcpus_as(size, turn.macos);
+                Assigned::Start(self.insert(slot, size, cpus, None, self.assigned_origin(now)))
             }
             Err(why) => {
                 // A job that comes later has waited no longer, whatever a clock that went back says: the line stays
@@ -697,22 +736,27 @@ impl Budget {
     pub fn fits(&self, now: Now, size: Size) -> Result<(), Refusal> {
         let reading = self.takes_jobs(now)?;
         self.in_turn(now, size)?;
-        self.admits(reading, profile_for(&self.settings, Some(reading)), size)
+        let cpus = self.settings.vcpus_of(size);
+        self.admits(reading, profile_for(&self.settings, Some(reading)), size, cpus)
     }
 
     /// [`Budget::claim`] for a job put first ([`Turn::first`]): it goes before the assigned jobs that wait, but
     /// those put first, and past room made for another size, and it may take one machine of its size beyond the
     /// owner's counts ([`Budget::fits_first`]).
     pub fn claim_first(&mut self, now: Now, size: Size) -> Result<Grant, Refusal> {
-        self.fits_first(now, size)?;
-        Ok(self.reserved(now, size))
+        let first = Turn {
+            first: true,
+            ..Turn::default()
+        };
+        self.claim_in_turn(now, size, &first)
     }
 
-    /// A slot of `size` reserved now, which runs out after [`Settings::reservation_ttl`] unless confirmed.
-    fn reserved(&mut self, now: Now, size: Size) -> Grant {
+    /// A slot of `size` with `cpus` vCPUs reserved now, which runs out after [`Settings::reservation_ttl`] unless
+    /// confirmed.
+    fn reserved(&mut self, now: Now, size: Size, cpus: u32) -> Grant {
         let expires = now.elapsed.plus(self.settings.reservation_ttl);
         let slot = self.next_id();
-        self.insert(slot, size, Some(expires), Origin::Claimed)
+        self.insert(slot, size, cpus, Some(expires), Origin::Claimed)
     }
 
     /// Whether [`Budget::claim_first`] would grant a slot of `size` now. The cap, the CPUs, CI's memory and the most
@@ -722,7 +766,8 @@ impl Budget {
     pub fn fits_first(&self, now: Now, size: Size) -> Result<(), Refusal> {
         let reading = self.takes_jobs(now)?;
         self.first_in_turn(now)?;
-        self.admits_first(reading, profile_for(&self.settings, Some(reading)), size)
+        let cpus = self.settings.vcpus_of(size);
+        self.admits_first(reading, profile_for(&self.settings, Some(reading)), size, cpus)
     }
 
     /// The job for a reserved slot arrived: the reservation no longer runs out. Confirming twice is fine (GitHub
@@ -746,8 +791,14 @@ impl Budget {
     /// memory is taken whether the budget likes it or not. Adopt the oldest VM first, since the newest slot is
     /// the first to be stopped when memory runs short.
     pub fn adopt(&mut self, size: Size) -> Grant {
+        self.adopt_in_turn(size, &Turn::default())
+    }
+
+    /// [`Budget::adopt`] for a VM whose kind is known: a macOS machine ([`Turn::macos`]) counts with the macOS vCPUs.
+    pub fn adopt_in_turn(&mut self, size: Size, turn: &Turn) -> Grant {
         let slot = self.next_id();
-        self.insert(slot, size, None, Origin::Adopted)
+        let cpus = self.settings.vcpus_as(size, turn.macos);
+        self.insert(slot, size, cpus, None, Origin::Adopted)
     }
 
     /// Records what a slot's VM uses, measured no later than `now`. What the VM has taken from the host stops
@@ -930,48 +981,63 @@ impl Budget {
 
     /// Whether an assigned job of `size` may start now: the Mac's health, the widest cap and CPUs it has, and the
     /// floor in force.
-    fn assigned_fits(&self, now: Now, size: Size) -> Result<(), Refusal> {
+    fn assigned_fits(&self, now: Now, size: Size, cpus: u32) -> Result<(), Refusal> {
         let reading = self.health(now)?;
         self.made_for(size)?;
-        self.admits(reading, &self.assigned_limits(reading), size)
+        self.admits(reading, &self.assigned_limits(reading), size, cpus)
     }
 
     /// Whether a job of this turn may start now: an assigned one as [`Budget::assigned_fits`] says, one that may be
     /// turned away ([`Turn::refusable`]) as a claim would be, under the limits in force.
     fn waiter_fits(&self, now: Now, size: Size, turn: &Turn) -> Result<(), Refusal> {
+        let cpus = self.settings.vcpus_as(size, turn.macos);
         if turn.first {
             // Room made for another size holds back none put first: it is short and goes first.
             let reading = self.health(now)?;
-            return self.admits_first(reading, &self.assigned_limits(reading), size);
+            return self.admits_first(reading, &self.assigned_limits(reading), size, cpus);
         }
         if !turn.refusable {
-            return self.assigned_fits(now, size);
+            return self.assigned_fits(now, size, cpus);
         }
         let reading = self.takes_jobs(now)?;
         self.made_for(size)?;
-        self.admits(reading, profile_for(&self.settings, Some(reading)), size)
+        self.admits(reading, profile_for(&self.settings, Some(reading)), size, cpus)
     }
 
-    /// The arithmetic for one more slot of `size` under `limits`, on what `reading` shows.
-    fn admits(&self, reading: &HostReading, limits: &Profile, size: Size) -> Result<(), Refusal> {
-        admit(
+    /// The arithmetic for one more slot of `size` with `cpus` vCPUs under `limits`, on what `reading` shows.
+    fn admits(&self, reading: &HostReading, limits: &Profile, size: Size, cpus: u32) -> Result<(), Refusal> {
+        admit_with(
             &self.settings,
             limits,
             reading.available_bytes,
             &self.charges(),
             size,
+            cpus,
         )
     }
 
     /// [`Budget::admits`] with one machine of `size` more allowed than the counts say: the cap, the CPUs, CI's memory
     /// and the most machines. The floor and the memory the Mac has are not raised.
-    fn admits_first(&self, reading: &HostReading, limits: &Profile, size: Size) -> Result<(), Refusal> {
-        let (settings, limits) = self.raised(limits, size);
-        admit(&settings, &limits, reading.available_bytes, &self.charges(), size)
+    fn admits_first(
+        &self,
+        reading: &HostReading,
+        limits: &Profile,
+        size: Size,
+        cpus: u32,
+    ) -> Result<(), Refusal> {
+        let (settings, limits) = self.raised(limits, size, cpus);
+        admit_with(
+            &settings,
+            &limits,
+            reading.available_bytes,
+            &self.charges(),
+            size,
+            cpus,
+        )
     }
 
-    /// The settings and limits with room for one machine of `size` more.
-    fn raised(&self, limits: &Profile, size: Size) -> (Settings, Profile) {
+    /// The settings and limits with room for one machine of `size` with `cpus` vCPUs more.
+    fn raised(&self, limits: &Profile, size: Size, cpus: u32) -> (Settings, Profile) {
         let mut settings = self.settings.clone();
         settings.max_machines = settings.max_machines.map(|cap| cap.saturating_add(1));
         settings.ci_bytes = settings
@@ -979,7 +1045,7 @@ impl Budget {
             .map(|bytes| bytes.saturating_add(self.settings.host_bytes(size)));
         let limits = Profile {
             cap_bytes: limits.cap_bytes.saturating_add(size.vm_bytes()),
-            cpus: limits.cpus.saturating_add(self.settings.vcpus_of(size)),
+            cpus: limits.cpus.saturating_add(cpus),
             ..*limits
         };
         (settings, limits)
@@ -1059,12 +1125,13 @@ impl Budget {
         let ours = self.slots.values().fold(0u64, |sum, slot| {
             sum.saturating_add(slot.held_bytes().max(slot.charge().resident_bytes))
         });
-        admit(
+        admit_with(
             &self.settings,
             &limits,
             reading.available_bytes.saturating_add(ours),
             &[],
             waiter.size,
+            self.settings.vcpus_as(waiter.size, waiter.turn.macos),
         )
         .is_ok()
     }
@@ -1179,8 +1246,14 @@ impl Budget {
         Some(Eviction { slot, cause })
     }
 
-    fn insert(&mut self, slot: SlotId, size: Size, expires: Option<Millis>, origin: Origin) -> Grant {
-        let cpus = self.settings.vcpus_of(size);
+    fn insert(
+        &mut self,
+        slot: SlotId,
+        size: Size,
+        cpus: u32,
+        expires: Option<Millis>,
+        origin: Origin,
+    ) -> Grant {
         let host_bytes = self.settings.host_bytes(size);
         self.inserted += 1;
         self.slots.insert(

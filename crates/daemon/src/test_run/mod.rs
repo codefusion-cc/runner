@@ -275,6 +275,7 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
         // Not GitHub's job: no room the Mac would refuse a claim, and none while someone is at it.
         refusable: true,
         first: false,
+        macos: false,
     };
     let admission = match slots.claim_in_turn(run.size, None, turn) {
         Claim::Start(ticket) => Admission::Start(ticket),

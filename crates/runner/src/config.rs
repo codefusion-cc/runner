@@ -189,6 +189,10 @@ pub struct MacOsConfig {
     /// The most macOS jobs at once: 1 or 2, Apple's limit; left out for 1.
     #[serde(default = "macos_max_jobs")]
     pub max_jobs: usize,
+    /// The vCPUs of each macOS machine, whatever its size: from 2 to the CPUs CI may use on the host; left out for 4.
+    /// The budget counts them against `ci_cpus` as it counts a Linux machine's.
+    #[serde(default = "macos_cpus")]
+    pub cpus: u32,
 }
 
 impl MacOsConfig {
@@ -226,12 +230,22 @@ impl MacOsConfig {
         if !(1..=cf_vmhost::macos::APPLE_LIMIT).contains(&self.max_jobs) {
             return Err("macos.max_jobs: 1 or 2; Apple runs two macOS machines on a Mac at most".into());
         }
+        if !(Settings::MACOS_VCPUS_LEAST..=CI_CPUS_MAX).contains(&self.cpus) {
+            return Err(format!(
+                "macos.cpus: from {} to the CPUs CI may use on this host",
+                Settings::MACOS_VCPUS_LEAST
+            ));
+        }
         Ok(())
     }
 }
 
 const fn macos_max_jobs() -> usize {
     1
+}
+
+const fn macos_cpus() -> u32 {
+    4
 }
 
 fn sandbox<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Sandbox, D::Error> {
@@ -605,6 +619,7 @@ impl Config {
             disk_hold_bytes: gb_bytes(self.disk_hold_gb.as_ref()),
             disk_evict_bytes: gb_bytes(self.disk_stop_gb.as_ref()),
             job_disk_bytes: gb_bytes(self.job_disk_gb.as_ref()),
+            macos_vcpus: self.macos.as_ref().map(|macos| macos.cpus),
         }
     }
 
@@ -1147,6 +1162,44 @@ mod tests {
             .max_jobs,
             2
         );
+    }
+
+    /// A macOS machine's vCPUs: 4 left out, at least 2, and counted by the budget, which refuses more than CI may use
+    /// on the host.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpus_are_4_left_out_and_at_least_2() {
+        assert_eq!(with(macos).expect("default").limits().macos_vcpus, Some(4));
+        assert_eq!(with(|_| ()).expect("none").limits().macos_vcpus, None);
+        for (cpus, ok) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (6, true),
+            (CI_CPUS_MAX, true),
+            (CI_CPUS_MAX + 1, false),
+        ] {
+            let made = with(|v| {
+                macos(v);
+                v["macos"]["cpus"] = cpus.into();
+            });
+            assert_eq!(made.is_ok(), ok, "cpus {cpus}: {made:?}");
+            match made {
+                Ok(config) => assert_eq!(config.limits().macos_vcpus, Some(cpus)),
+                Err(error) => assert!(error.contains("macos.cpus: from 2"), "{error}"),
+            }
+        }
+        refused_cpus(-1);
+        refused_cpus("6");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refused_cpus(cpus: impl Into<serde_json::Value>) {
+        let made = with(|v| {
+            macos(v);
+            v["macos"]["cpus"] = cpus.into();
+        });
+        assert!(made.is_err(), "{made:?}");
     }
 
     #[test]

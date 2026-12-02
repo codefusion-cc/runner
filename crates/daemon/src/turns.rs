@@ -22,6 +22,7 @@ pub fn turn_of(job: &JobBase) -> Turn {
         repo: job.repository(),
         refusable: false,
         first: false,
+        macos: false,
     }
 }
 

@@ -256,3 +256,82 @@ async fn a_macos_job_filling_the_store_is_the_one_stopped_for_disk() {
         [(job_name(&macos).to_string(), StopReason::EvictedDisk)]
     );
 }
+
+/// A Mac that gives CI 8 CPUs, with macOS machines of 6 vCPUs and cf-2g ones of 3.
+fn six_vcpus() -> World {
+    let mut budget = cf_daemon::testing::settings_for(3);
+    budget.away.cpus = 8;
+    budget.in_use.cpus = 8;
+    budget.vcpus[cf_budget::Size::G2.index()] = 3;
+    budget.macos_vcpus = Some(6);
+    let mut w = World::on(budget);
+    w.m = w.parts.machines_with(|config| config.macos = Some(settings(1)));
+    w
+}
+
+/// A macOS machine gets the macOS vCPUs, promised or assigned, and after a restart counts with them still: a Linux
+/// job that would take the vCPUs past the 8 CI may use is refused beside it.
+#[tokio::test]
+async fn a_macos_machine_gets_its_own_vcpus_and_the_budget_counts_them() {
+    let mut w = six_vcpus();
+    let ticket =
+        w.m.reserve_capped(SIZE, Capped::MacOs)
+            .expect("room for a macOS job");
+    let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
+        panic!("the promise is claimed");
+    };
+    w.start_on(ticket).await.expect("the machine starts");
+    assert_eq!(last_start(&w).cpus, 6, "the machine has the macOS vCPUs");
+    assert_eq!(w.m.settings().vcpus_of(SIZE), 3);
+    let refused = |w: &World| w.m.reserve(SIZE).map(|_| ()).map_err(|refusal| refusal.0);
+    assert_eq!(refused(&w), Err("cpus".to_string()), "6 + 3 is past 8");
+    w.restart();
+    pass(&w.m, 61);
+    assert_eq!(refused(&w), Err("cpus".to_string()), "adopted with its 6 vCPUs");
+
+    let mut w = six_vcpus();
+    let macos = cf_budget::Turn {
+        macos: true,
+        ..cf_budget::Turn::default()
+    };
+    let Claim::Start(ticket) = w.m.claim_in_turn(SIZE, None, macos) else {
+        panic!("an assigned macOS job starts");
+    };
+    w.m.mark_capped(ticket, Capped::MacOs);
+    w.start_on(ticket).await.expect("the machine starts");
+    assert_eq!(last_start(&w).cpus, 6);
+    assert_eq!(refused(&w), Err("cpus".to_string()));
+}
+
+/// The jobs GitHub assigns a macOS scale set get the macOS vCPUs from its scaler's turn, without a promise.
+#[tokio::test]
+async fn an_assigned_macos_job_gets_the_macos_vcpus() {
+    use cf_scaleset::Scaler as _;
+    use support::{Parts, harness_on, scaler_capped, stats};
+    let mut budget = cf_daemon::testing::settings_for(3);
+    budget.macos_vcpus = Some(6);
+    let mut h = harness_on(budget, cf_fake_github::Options::default()).await;
+    h.machines = h.parts.machines_with(|config| config.macos = Some(settings(1)));
+    h.slots = support::Spy::new(h.machines.clone());
+    h.hosts = h.slots.clone();
+    h.scaler = scaler_capped(
+        &Parts {
+            client: &h.client,
+            set: &h.set,
+            session: &h.session,
+            slots: &h.slots,
+            hosts: &h.hosts,
+            roster: &h.roster,
+            clock: &h.clock,
+            events: &h.events,
+        },
+        support::REPO,
+        Some(Capped::MacOs),
+    );
+    h.scaler.scale(Some(&stats(1))).await.unwrap();
+    let started = h.slots.machines.vms().started();
+    assert_eq!(
+        started.iter().map(|request| request.cpus).collect::<Vec<_>>(),
+        [6]
+    );
+}

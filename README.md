@@ -248,7 +248,7 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
 
 ```json
 "macos": { "store": "/Volumes/External/codefusion-runner/macos", "image": "v1",
-           "image_sha256": "<shasum -a 256 manifest.json>", "max_jobs": 1 }
+           "image_sha256": "<shasum -a 256 manifest.json>", "max_jobs": 1, "cpus": 4 }
 ```
 
 - `store`: an absolute folder on an APFS volume, which may be another volume than `state_dir`'s. It holds
@@ -258,6 +258,10 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   volume is the one stopped.
 - `image`: the image every macOS job runs. `image_sha256`: the SHA-256 of that image's `manifest.json`, which names
   every other file's: the owner's word for which image it is. `max_jobs`: 1 or 2 (1).
+- `cpus`: each macOS machine's vCPUs, whatever its size: from 2 to the CPUs CI may use on the host (`ci_cpus`, or
+  the default), 4 when left out. The budget counts them against those CPUs as it counts a Linux machine's, so a
+  Linux job that would take the sum past them waits while a macOS job runs. A larger or smaller number is refused
+  when the settings load.
 - The host adds `cf-macos-gpu` to its `labels` itself, and offers it only while the store's volume is mounted, the
   store is the Runner user's alone (0700), and the image is installed, verified, the one `image_sha256` names and no
   newer than the Mac's macOS.

@@ -460,13 +460,18 @@ pub fn scaler_for(parts: &Parts<'_>, repo: &str) -> TestScaler {
 
 /// A scaler of `repo`'s scale set on the parts' machines, whose jobs get Docker when `docker` says so.
 pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
+    scaler_capped(parts, repo, docker.then_some(Capped::Docker))
+}
+
+/// A scaler of `repo`'s scale set on the parts' machines, whose jobs are of the capped kind.
+pub fn scaler_capped(parts: &Parts<'_>, repo: &str, capped: Option<Capped>) -> TestScaler {
     Scaler::new(
         ScalerConfig {
             scale_set_id: parts.set.id,
             repo: repo.into(),
             machine: MACHINE.into(),
             size: SIZE,
-            capped: docker.then_some(Capped::Docker),
+            capped,
             first_labels: vec![],
         },
         parts.session.clone(),
