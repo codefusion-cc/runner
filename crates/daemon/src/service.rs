@@ -488,8 +488,6 @@ const MAX_LABELS: usize = 30;
 /// How many repositories' queues are read at once.
 const QUEUE_READS: usize = 4;
 
-/// `text` cut to `max` characters, with an ellipsis where it was cut: one long error must not make the console
-/// refuse the Mac's whole report.
 /// Whether this host runs macOS jobs, as last looked at.
 #[derive(Debug, Default)]
 struct MacOsLook {
@@ -497,8 +495,6 @@ struct MacOsLook {
     at: Option<SystemTime>,
     /// The image a job runs (`v1 (macOS 26.1)`), or why none can.
     found: Option<Result<String, String>>,
-    /// Whether what macOS jobs of a Runner before left was ended and removed.
-    swept: bool,
 }
 
 /// Why a `cf-macos-gpu` label set is not offered: the report's `macosGpu` says what is missing.
@@ -506,6 +502,8 @@ pub const MACOS_NOT_READY: &str = "macOS jobs do not run here now (see the repor
 /// The longest reason the report gives for macOS jobs not running.
 const MACOS_WHY_MAX: usize = 300;
 
+/// `text` cut to `max` characters, with an ellipsis where it was cut: one long error must not make the console
+/// refuse the Mac's whole report.
 fn cut(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
@@ -2651,9 +2649,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     }
 
     /// Looks whether this host runs macOS jobs ([`cf_vmhost::macos::check`]): the store's volume mounted, the store
-    /// there, its image installed, verified and no newer than this Mac. The first time the store is there, what the
-    /// macOS jobs of a Runner before left is ended and removed first, so a machine left running holds none of Apple's
-    /// two places. At most every [`ServiceConfig::macos_every`]; when the answer changes, the label sets are read
+    /// there, its image installed, verified and no newer than this Mac. Each time the store is there, what macOS jobs
+    /// whose vm-host is gone left is ended and removed first, so a machine left running holds none of Apple's two
+    /// places and no registration outlives its job. At most every [`ServiceConfig::macos_every`]; when the answer changes, the label sets are read
     /// again and the log says why.
     pub fn look_at_macos(&self) {
         let shared = &self.shared;
@@ -2673,8 +2671,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let (volumes, host) = &shared.config.macos_host;
         let found = cf_vmhost::macos::check(settings, volumes, host.as_deref())
             .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version));
-        if found.is_ok() && !look.swept {
-            look.swept = true;
+        // Every look: a vm-host killed while its Runner runs leaves its machine, its clones and its registration.
+        if found.is_ok() {
             for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
                 tracing::warn!(%said, "what a macOS job left");
             }

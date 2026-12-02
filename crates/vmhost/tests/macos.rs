@@ -5,7 +5,7 @@ use cf_guest_proto::{Secret, StopReason, Workload};
 use cf_vmhost::control::{self, Request};
 use cf_vmhost::macos::{
     self, AUX, BLOCKED, DISK, HARDWARE_MODEL, IMAGE_FILES, Installed, JITCONFIG, MACHINE_FILE, MANIFEST,
-    MacOsSettings, MacStore, MacWaits, OWNER_FILE, SHARE, blocked_networks, run_macos, sweep,
+    MacOsSettings, MacStore, MacWaits, OWNER_FILE, SHARE, blocked_networks, clear_job, run_macos, sweep,
 };
 use cf_vmhost::{End, JobRequest, JobState, Layout, Limits, RunError, Stage};
 use cf_vmm::testing::{FakeVmm, Script, Stop};
@@ -787,4 +787,29 @@ fn a_job_folder_loses_its_share_before_its_disks() {
     }
     assert!(removed.is_err());
     assert!(!share_left, "the share outlived the disks");
+}
+
+/// The daemon clears one job whose vm-host it saw go: its machine is ended and its folder removed, young or not, and
+/// only while no vm-host of it runs.
+#[test]
+fn a_job_cleared_after_its_vm_host_went_loses_its_machine_and_folder_and_one_whose_vm_host_runs_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = installed(dir.path());
+    let (machine, reaped) = machine_process();
+    let left = left_folder(&store, "job-1", Some(gone()), Some(machine));
+    let said = clear_job(&store, "job-1");
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(reaped.join().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(!left.exists());
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().all(|line| !line.contains(TOKEN)));
+
+    let young = left_folder(&store, "job-2", None, None);
+    assert_eq!(clear_job(&store, "job-2").len(), 1);
+    assert!(!young.exists(), "a vm-host that is gone makes no folder");
+
+    let running = left_folder(&store, "job-3", Owner::this(), None);
+    assert!(clear_job(&store, "job-3").is_empty());
+    assert!(running.join(SHARE).join(JITCONFIG).exists());
+    assert!(clear_job(&store, "job-4").is_empty(), "a job with no folder");
 }

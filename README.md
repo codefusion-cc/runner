@@ -258,8 +258,9 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   It looks every 30 seconds; while something is missing the console's report says what in `status.macosGpu`
   (`{"ok": false, "why": "the volume /Volumes/External of the macOS store is not mounted"}`, `{"ok": true, "image":
   "v1 (macOS 26.1)"}` once offered).
-- At its start, before it offers the label, the Runner ends a macOS machine a stopped Runner left running (by its
-  process, only while that very process runs) and removes what such jobs left in `jobs/`.
+- At every look, before it offers the label, the Runner ends a macOS machine whose vm-host is gone (by its process,
+  only while that very process runs) and removes that job's folder with its clones and registration; the daemon does
+  the same for a job the moment it sees its vm-host gone.
 
 An image is a folder with `disk.img`, `aux.img`, `hardware-model.bin` and `manifest.json`: `{"version", "macos_version",
 "macos_build", "ipsw_sha256", "runner_version", "files": {"<name>": {"sha256", "size"}}}`. `macos-image install`

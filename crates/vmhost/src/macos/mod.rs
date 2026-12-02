@@ -4,7 +4,8 @@
 //! - `<store>/images/<version>/`: an installed image ([`store`]): `disk.img`, `aux.img`, `hardware-model.bin` and
 //!   `manifest.json`, verified once when installed.
 //! - `<store>/jobs/<job>/`: a running job's clones of the image's disks and its share, gone with the job
-//!   ([`run`]); what a Runner that stopped left there is ended and removed at its next start ([`sweep`]).
+//!   ([`run`]); what a vm-host that was killed or a Runner that stopped left there is ended and removed at the
+//!   Runner's next look ([`sweep`]).
 //!
 //! There is no channel to the guest. The image starts GitHub's Actions runner at login with the one-job
 //! configuration it finds in its share, and powers the machine off when the job is done.
@@ -20,7 +21,7 @@ pub use store::{
     AUX, DISK, FileEntry, HARDWARE_MODEL, IMAGE_FILES, Installed, MANIFEST, MacStore, Manifest, host_version,
     not_newer_than_host, parse_version,
 };
-pub use sweep::{MACHINE_FILE, OWNER_FILE, remove_job_folder, sweep};
+pub use sweep::{MACHINE_FILE, OWNER_FILE, clear_job, remove_job_folder, sweep};
 
 /// The one folder of a job the guest sees, read-only: macOS mounts it at `/Volumes/My Shared Files`.
 pub const SHARE: &str = "share";

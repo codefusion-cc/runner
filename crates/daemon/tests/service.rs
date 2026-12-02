@@ -7462,3 +7462,48 @@ async fn a_host_without_macos_settings_reports_nothing_of_macos() {
     let status = serde_json::to_value(rig.service.status()).expect("a report");
     assert!(status["status"].get("macosGpu").is_none(), "{}", status["status"]);
 }
+
+/// A vm-host that was killed leaves its macOS job's folder, the registration in it: the next look removes it, not
+/// the Runner's next start. A job whose vm-host runs keeps its folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_macos_jobs_folder_its_killed_vm_host_left_is_removed_at_the_next_look() {
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    runner.look_at_macos();
+    let jobs = cf_vmhost::macos::MacStore::new(&store);
+    let killed = {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("a vm-host");
+        let owner = cf_vmm::Owner::of(child.id()).expect("its start");
+        child.kill().expect("killed");
+        child.wait().expect("gone");
+        owner
+    };
+    for (job, owner) in [
+        ("job-1", killed),
+        ("job-2", cf_vmm::Owner::this().expect("this test")),
+    ] {
+        let folder = jobs.job(job);
+        std::fs::create_dir_all(folder.join(cf_vmhost::macos::SHARE)).expect("a share");
+        std::fs::write(
+            folder
+                .join(cf_vmhost::macos::SHARE)
+                .join(cf_vmhost::macos::JITCONFIG),
+            "jit",
+        )
+        .expect("jit");
+        std::fs::write(folder.join(cf_vmhost::macos::OWNER_FILE), owner.label()).expect("its owner");
+    }
+    rig.later(Duration::from_secs(31));
+    runner.look_at_macos();
+    assert!(!jobs.job("job-1").exists(), "the killed vm-host's folder is left");
+    assert!(jobs.job("job-2").exists(), "a running job's folder went");
+}

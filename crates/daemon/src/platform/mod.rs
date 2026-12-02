@@ -258,7 +258,8 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
                 P::vm_hosts(&setup.program, state).in_engine(engine, &setup.machine)
             }
             (Sandbox::Container, None) => return Err("a container host names its engine's socket".into()),
-            (Sandbox::Vm, _) => P::vm_hosts(&setup.program, state),
+            (Sandbox::Vm, _) => P::vm_hosts(&setup.program, state)
+                .with_macos_store(setup.policy.macos.as_ref().map(|macos| macos.store.clone())),
         },
         settings,
         config,
