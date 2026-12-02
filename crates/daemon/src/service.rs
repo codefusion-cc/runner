@@ -2794,8 +2794,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// Looks whether the job disks' own folder takes Linux jobs' disks now ([`cf_vmhost::JobDisks::ready`]): its
     /// volume mounted, the folder there, this user's alone, on APFS. While it does not, no Linux label set is offered
     /// and the report's discovery error says why; once it does again, they are, without a restart. Each look that
-    /// finds it ready removes what jobs whose vm-host is gone left there. See [`Service::look_on_thread`] for when
-    /// and how.
+    /// finds it ready marks it as skipped by Time Machine and removes what jobs whose vm-host is gone left there. See
+    /// [`Service::look_on_thread`] for when and how.
     pub fn look_at_job_disks(&self) -> Option<std::thread::JoinHandle<()>> {
         let disks = self.shared.config.policy.job_disks.clone()?;
         let silent = format!(
@@ -2810,6 +2810,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             silent,
             move |shared| {
                 disks.ready()?;
+                // Skipped by Time Machine, as the state folder is: every job rewrites its disk.
+                #[cfg(target_os = "macos")]
+                if let Err(error) = cf_host_macos::exclude_from_backup(&disks.dir) {
+                    tracing::warn!(%error, folder = %disks.dir.display(), "the job disks' folder stays in Time Machine's backups");
+                }
                 for said in shared.machines.vms().sweep_job_disks() {
                     tracing::warn!(%said, "what a Linux job left");
                 }

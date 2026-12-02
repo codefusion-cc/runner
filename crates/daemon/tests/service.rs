@@ -7486,6 +7486,19 @@ async fn linux_jobs_are_offered_only_while_the_job_disks_folder_is_ready_and_the
     );
     assert_eq!(runner.discovery_error(), None);
     assert!(open.run().is_dir() && open.scratch().is_dir(), "made by the look");
+    // Skipped by Time Machine, as the state folder is: every job rewrites its disk.
+    #[cfg(target_os = "macos")]
+    {
+        let mark = std::process::Command::new("/usr/bin/xattr")
+            .args(["-px", cf_host_macos::ATTRIBUTE])
+            .arg(&open.dir)
+            .output()
+            .expect("xattr runs");
+        assert!(
+            mark.status.success(),
+            "the job disks' folder carries no Time Machine mark"
+        );
+    }
 
     // It goes away again: withdrawn at the next look.
     std::fs::set_permissions(&open.dir, std::fs::Permissions::from_mode(0o770)).expect("open to the group");
