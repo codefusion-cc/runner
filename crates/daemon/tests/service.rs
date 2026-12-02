@@ -27,6 +27,7 @@ use cf_ghapp::{Clock as _, Http, RetryPolicy};
 use cf_guest_proto::{Pressure as Stalls, Psi, StopReason};
 use cf_harness::{
     REPO, TestClock, Ticks, admin_requests_from_machines, app_on, enrolled, fast, key_app, key_tokens, until,
+    until_empty,
 };
 use cf_scaleset::ScaleSetClient;
 use cf_secret::Secret;
@@ -475,7 +476,15 @@ impl Rig {
 
     /// Nothing is left of any job on the Mac or at GitHub.
     async fn nothing_left(&self) {
-        let registered = until_or_what(|| self.github.runners()).await;
+        let records = || {
+            self.parts
+                .store
+                .load()
+                .into_iter()
+                .map(|record| record.runner)
+                .collect::<Vec<_>>()
+        };
+        let registered = until_empty(|| self.github.runners()).await;
         assert!(
             registered.is_empty(),
             "gave up waiting for no registration at GitHub: {registered:?} still registered, machines started {:?}, \
@@ -487,31 +496,25 @@ impl Rig {
                 .map(|start| &start.job)
                 .collect::<Vec<_>>(),
             self.standing(),
-            self.parts
-                .store
-                .load()
-                .iter()
-                .map(|record| &record.runner)
-                .collect::<Vec<_>>(),
+            records(),
         );
-        until("no machine", || self.parts.vms.standing().is_empty()).await;
-        until("no slot", || self.machines.snapshot().budget.slots.is_empty()).await;
-        until("no record", || self.parts.store.load().is_empty()).await;
+        let standing = until_empty(|| self.standing()).await;
+        assert!(
+            standing.is_empty(),
+            "gave up waiting for no machine: {standing:?} still standing"
+        );
+        let slots = until_empty(|| self.machines.snapshot().budget.slots).await;
+        assert!(
+            slots.is_empty(),
+            "gave up waiting for no slot: {slots:?} still held"
+        );
+        let left = until_empty(records).await;
+        assert!(
+            left.is_empty(),
+            "gave up waiting for no record: {left:?} still recorded"
+        );
         until("no report waits", || self.outbox.is_empty()).await;
         assert_eq!(self.parts.vms.files(), Vec::<String>::new());
-    }
-}
-
-/// Waits (in real time) as [`until`] does, for at most eight seconds, until `left` is empty, and says what is still
-/// left then: a failure names it rather than only what was waited for.
-async fn until_or_what<T>(left: impl Fn() -> Vec<T>) -> Vec<T> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        let now = left();
-        if now.is_empty() || std::time::Instant::now() >= deadline {
-            return now;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
