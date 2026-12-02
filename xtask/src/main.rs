@@ -18,7 +18,8 @@
 //! - `fakes serve --code-file F --urls-file F [--timeout-s N]`: GitHub and the console as fakes, for a fresh host
 //!   that `scripts/host-setup.sh` sets up: writes a connect code and their addresses, and ends once a host enrolled
 //!   with it serves the fake's repository on GitHub tokens from the console alone (`xtask/src/fakes.rs`).
-//! - `build`: the guest, then the release binary: on macOS ad hoc signed with the entitlement, on Linux with the
+//! - `build`: the guest, then the release binary: on macOS signed with the entitlement (ad hoc, or with the host's
+//!   own identity when `~/.config/codefusion-runner/signing.json` names one, `xtask/src/sign.rs`), on Linux with the
 //!   monitor in it.
 
 mod arch;
@@ -30,6 +31,7 @@ mod it;
 mod kernel;
 mod keys;
 mod pinned;
+mod sign;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -91,13 +93,13 @@ fn build(root: &Path) -> Result<()> {
         println!("built {}", binary.display());
         return Ok(());
     }
-    run_command(
-        Command::new("codesign")
-            .args(["--force", "--sign", "-", "--entitlements"])
-            .arg(root.join("crates/runner/runner.entitlements"))
-            .arg(&binary),
+    let identity = sign::identity_of(std::env::var_os("HOME").as_deref().map(Path::new))?;
+    let how = sign::sign(
+        identity.as_ref(),
+        &root.join("crates/runner/runner.entitlements"),
+        &binary,
     )?;
-    println!("built and ad hoc signed {}", binary.display());
+    println!("built and {how} {}", binary.display());
     Ok(())
 }
 
