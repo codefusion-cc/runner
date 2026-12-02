@@ -590,17 +590,8 @@ impl Budget {
     /// [`Budget::claim`] for a job whose kind is known: [`Budget::claim_first`] for one put first ([`Turn::first`]),
     /// and a macOS machine ([`Turn::macos`]) with the macOS vCPUs.
     pub fn claim_in_turn(&mut self, now: Now, size: Size, turn: &Turn) -> Result<Grant, Refusal> {
-        let cpus = self.settings.vcpus_as(size, turn.macos);
-        let reading = self.takes_jobs(now)?;
-        let limits = profile_for(&self.settings, Some(reading));
-        if turn.first {
-            self.first_in_turn(now)?;
-            self.admits_first(reading, limits, size, cpus)?;
-        } else {
-            self.in_turn(now, size)?;
-            self.admits(reading, limits, size, cpus)?;
-        }
-        Ok(self.reserved(now, size, cpus))
+        self.fits_in_turn(now, size, turn)?;
+        Ok(self.reserved(now, size, self.settings.vcpus_as(size, turn.macos)))
     }
 
     /// Takes a job that GitHub assigned without asking: a poll with spare capacity can get one while the Mac is
@@ -734,10 +725,46 @@ impl Budget {
     /// Whether a slot of `size` would be granted now, without reserving it. The answer may be out of date by the
     /// time it is read: only [`Budget::claim`] decides.
     pub fn fits(&self, now: Now, size: Size) -> Result<(), Refusal> {
+        self.fits_in_turn(now, size, &Turn::default())
+    }
+
+    /// Whether [`Budget::claim_in_turn`] would grant a slot of `size` for a job of this turn now: as
+    /// [`Budget::fits_first`] for one put first, and with the macOS vCPUs for a macOS machine.
+    pub fn fits_in_turn(&self, now: Now, size: Size, turn: &Turn) -> Result<(), Refusal> {
+        let cpus = self.settings.vcpus_as(size, turn.macos);
         let reading = self.takes_jobs(now)?;
-        self.in_turn(now, size)?;
-        let cpus = self.settings.vcpus_of(size);
-        self.admits(reading, profile_for(&self.settings, Some(reading)), size, cpus)
+        let limits = profile_for(&self.settings, Some(reading));
+        if turn.first {
+            self.first_in_turn(now)?;
+            self.admits_first(reading, limits, size, cpus)
+        } else {
+            self.in_turn(now, size)?;
+            self.admits(reading, limits, size, cpus)
+        }
+    }
+
+    /// Whether one more slot of `size` for a job of this turn fits now with a slot of each of `offered` counted as
+    /// held, as [`Budget::free_beside`] counts them.
+    pub fn fits_beside(&self, now: Now, offered: &[Size], size: Size, turn: &Turn) -> bool {
+        let Ok(reading) = self.takes_jobs(now) else {
+            return false;
+        };
+        if self.in_turn(now, size).is_err() {
+            return false;
+        }
+        let mut charges = self.charges();
+        charges.extend(offered.iter().map(|&size| self.unstarted(size)));
+        let cpus = self.settings.vcpus_as(size, turn.macos);
+        let limits = profile_for(&self.settings, Some(reading));
+        admit_with(
+            &self.settings,
+            limits,
+            reading.available_bytes,
+            &charges,
+            size,
+            cpus,
+        )
+        .is_ok()
     }
 
     /// [`Budget::claim`] for a job put first ([`Turn::first`]): it goes before the assigned jobs that wait, but
@@ -764,10 +791,11 @@ impl Budget {
     /// slot behind the others; the memory the Mac keeps for itself (the floor), its health, the holds and the person
     /// being there count as for any claim. Nothing that runs is stopped for it.
     pub fn fits_first(&self, now: Now, size: Size) -> Result<(), Refusal> {
-        let reading = self.takes_jobs(now)?;
-        self.first_in_turn(now)?;
-        let cpus = self.settings.vcpus_of(size);
-        self.admits_first(reading, profile_for(&self.settings, Some(reading)), size, cpus)
+        let first = Turn {
+            first: true,
+            ..Turn::default()
+        };
+        self.fits_in_turn(now, size, &first)
     }
 
     /// The job for a reserved slot arrived: the reservation no longer runs out. Confirming twice is fine (GitHub
@@ -890,12 +918,7 @@ impl Budget {
             return Free::default();
         };
         let limits = profile_for(&self.settings, Some(reading));
-        let unstarted = |size: Size| Charge {
-            vm_bytes: size.vm_bytes(),
-            host_bytes: self.settings.host_bytes(size),
-            resident_bytes: 0,
-            cpus: self.settings.vcpus_of(size),
-        };
+        let unstarted = |size: Size| self.unstarted(size);
         let mut held = self.charges();
         held.extend(offered.iter().copied().map(unstarted));
         Free(Size::ALL.map(|size| {
@@ -1140,6 +1163,16 @@ impl Budget {
     fn started(&mut self, turn: &Turn) {
         self.starts += 1;
         self.started_last.insert(turn.repo.clone(), self.starts);
+    }
+
+    /// A slot of `size` offered but not taken yet, as admission counts it: all of it still to come.
+    fn unstarted(&self, size: Size) -> Charge {
+        Charge {
+            vm_bytes: size.vm_bytes(),
+            host_bytes: self.settings.host_bytes(size),
+            resident_bytes: 0,
+            cpus: self.settings.vcpus_of(size),
+        }
     }
 
     /// Every slot as admission counts it.

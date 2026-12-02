@@ -335,3 +335,38 @@ async fn an_assigned_macos_job_gets_the_macos_vcpus() {
         [6]
     );
 }
+
+/// A macOS scale set offers GitHub room only for a machine of the macOS vCPUs, and a Linux one of the same size
+/// still for its own: 6 of 8 CPUs taken, a macOS machine of 6 has no room where a Linux cf-2g of 2 has. A macOS
+/// set passed over goes first, as any set does, so the Linux set asks before it.
+#[tokio::test]
+async fn a_macos_scale_set_offers_room_by_the_macos_vcpus() {
+    let mut budget = cf_daemon::testing::settings_for(3);
+    budget.away.cpus = 8;
+    budget.in_use.cpus = 8;
+    budget.vcpus[cf_budget::Size::G2.index()] = 2;
+    budget.macos_vcpus = Some(6);
+    let mut w = World::on(budget);
+    w.m = w.parts.machines_with(|config| config.macos = Some(settings(2)));
+    let set = |id: i64| -> cf_daemon::SetKey { (support::world::REPO.to_string(), id) };
+    assert_eq!(
+        w.m.offer_room(&set(1), SIZE, Some(Capped::MacOs)),
+        1,
+        "6 of 8 free"
+    );
+    w.m.withdraw_offer(&set(1));
+    let ticket =
+        w.m.reserve_capped(SIZE, Capped::MacOs)
+            .expect("room for a macOS job");
+    let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
+        panic!("the promise is claimed");
+    };
+    w.start_on(ticket).await.expect("the machine starts");
+    assert_eq!(w.m.offer_room(&set(2), SIZE, None), 1, "a Linux cf-2g of 2 fits");
+    w.m.withdraw_offer(&set(2));
+    assert_eq!(
+        w.m.offer_room(&set(1), SIZE, Some(Capped::MacOs)),
+        0,
+        "6 more past 8"
+    );
+}

@@ -261,8 +261,8 @@ impl Slots for Spy {
         self.machines.open_slots(size)
     }
 
-    fn offer_room(&self, set: &cf_daemon::SetKey, size: Size) -> usize {
-        self.machines.offer_room(set, size)
+    fn offer_room(&self, set: &cf_daemon::SetKey, size: Size, kind: Option<cf_daemon::Capped>) -> usize {
+        self.machines.offer_room(set, size, kind)
     }
 
     fn offers_place(&self, size: Size) -> bool {

@@ -105,16 +105,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
         self.machines.open_slots(size)
     }
 
-    fn offer_room(&self, set: &SetKey, size: Size) -> usize {
+    fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>) -> usize {
         let plain_waits = {
             let mut plain = self.plain();
             plain.retain(|&ticket| self.machines.waits(ticket));
             !plain.is_empty()
         };
         if plain_waits {
-            self.machines.offer_room(set, size)
+            self.machines.offer_room(set, size, kind)
         } else {
-            self.machines.first_offer(set, size)
+            self.machines.first_offer(set, size, kind)
         }
     }
 

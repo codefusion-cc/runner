@@ -281,7 +281,7 @@ impl Settings {
     /// No Mac keeps less than this for itself, whatever a setting asks for.
     pub const LEAST_FLOOR: u64 = GIB;
 
-    /// The fewest vCPUs a macOS machine gets: macOS and a job's runner need two.
+    /// The fewest vCPUs a macOS machine gets: macOS and a job's Actions runner need two.
     pub const MACOS_VCPUS_LEAST: u32 = 2;
 
     /// The free disk under which no job starts unless the host's settings name another

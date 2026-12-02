@@ -647,7 +647,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             self.slots.withdraw_offer(&set);
             (0, Room::None)
         } else {
-            let open = self.slots.offer_room(&set, size);
+            let open = self.slots.offer_room(&set, size, self.config.capped);
             let room = if self.slots.offers_place(size) {
                 Room::None
             } else if open > 0 {

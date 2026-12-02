@@ -640,11 +640,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             }
             let slot = match (alive, size) {
                 (true, Some(size)) => {
-                    let turn = Turn {
-                        macos: record.capped() == Some(Capped::MacOs),
-                        ..Turn::default()
-                    };
-                    let grant = inner.budget.adopt_in_turn(size, &turn);
+                    let grant = inner.budget.adopt_in_turn(size, &turn_of_kind(record.capped()));
                     inner.grants.insert(grant.slot, grant);
                     if let Some(kind) = record.capped() {
                         inner.capped.insert(grant.slot, kind);
@@ -1984,6 +1980,14 @@ fn facts(record: &Record) -> MachineFacts {
 
 /// A turn as a scale set that does not go first may give it: GitHub matches labels without regard to case, so such
 /// a set may be handed a job that names a label put first, and only [`crate::first::First`] gives that room.
+/// The budget's turn for a job of this capped kind: a macOS one counts with the macOS vCPUs.
+fn turn_of_kind(kind: Option<Capped>) -> Turn {
+    Turn {
+        macos: kind == Some(Capped::MacOs),
+        ..Turn::default()
+    }
+}
+
 fn not_first(turn: Turn) -> Turn {
     Turn { first: false, ..turn }
 }
@@ -2061,8 +2065,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         }
         let turn = Turn {
             first,
-            macos: kind == Some(Capped::MacOs),
-            ..Turn::default()
+            ..turn_of_kind(kind)
         };
         let claimed = inner.budget.claim_in_turn(now, size, &turn);
         match claimed {
@@ -2091,18 +2094,22 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     /// ([`cf_budget::Budget::fits_first`]), 1 or 0, which it shares with no other scale set's poll. Without jobs
     /// queued it offers what any scale set does: GitHub may hand it a job that asks for only some of its labels,
     /// which is not put first.
-    pub(crate) fn first_offer(&self, set: &SetKey, size: Size) -> usize {
+    pub(crate) fn first_offer(&self, set: &SetKey, size: Size, kind: Option<Capped>) -> usize {
         let mut inner = self.lock();
         inner.first_sets.insert(set.clone());
         if !inner.demand.get(set).copied().unwrap_or(true) {
             drop(inner);
-            return self.offer_room(set, size);
+            return self.offer_room(set, size, kind);
         }
         inner.standing.remove(set);
         inner.passed_over.remove(set);
         let now = inner.host.now();
         self.holds(&mut inner, now);
-        usize::from(inner.budget.fits_first(now, size).is_ok())
+        let turn = Turn {
+            first: true,
+            ..turn_of_kind(kind)
+        };
+        usize::from(inner.budget.fits_in_turn(now, size, &turn).is_ok())
     }
 
     /// Whether the job of this ticket waits in line for room.
@@ -2277,7 +2284,7 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         0
     }
 
-    fn offer_room(&self, set: &SetKey, size: Size) -> usize {
+    fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>) -> usize {
         let open = self.open_slots(size);
         let mut inner = self.lock();
         let now = inner.host.now();
@@ -2316,8 +2323,12 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
                     .map(|(_, passed)| passed.size),
             );
         }
-        let fits = if inner.budget.fits(now, size).is_ok() {
-            inner.budget.free_beside(now, &others).of(size) > 0
+        let turn = turn_of_kind(kind);
+        let fits = if inner.budget.fits_in_turn(now, size, &turn).is_ok() {
+            inner.budget.fits_beside(now, &others, size, &turn)
+        } else if turn.macos && inner.budget.fits(now, size).is_ok() {
+            // A Linux machine of the size fits, so the room is no place in line: the macOS vCPUs do not fit it.
+            false
         } else {
             // A place in line, made room for: one scale set offers it.
             !others.contains(&size)

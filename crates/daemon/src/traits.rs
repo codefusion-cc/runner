@@ -79,8 +79,8 @@ pub trait Slots: Send + Sync {
     /// Whether the poll scale set `set` is about to send may offer GitHub room for one more job of `size`: 1 or 0.
     /// The machine's scale sets share its room: a slot one poll in flight offers is offered by no other until that
     /// poll ends, so GitHub never assigns the machine more jobs than it can start. Scale sets with jobs queued go
-    /// before those without.
-    fn offer_room(&self, _set: &SetKey, size: Size) -> usize {
+    /// before those without. A job of a capped kind (`kind`) is counted as one: a macOS machine with its vCPUs.
+    fn offer_room(&self, _set: &SetKey, size: Size, _kind: Option<Capped>) -> usize {
         self.open_slots(size).min(1)
     }
 
