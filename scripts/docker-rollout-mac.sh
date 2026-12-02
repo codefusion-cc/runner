@@ -60,10 +60,12 @@ fi
 # Swapped in; the running Runner looks every 30 seconds.
 lines=$(wc -l < "$LOG" | tr -d ' ')
 mv "$NEXT" "$CONFIG"
-said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1; }
+# The newest new line that holds `$1`, or nothing; a line not there yet must not end the script under pipefail.
+said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1 || true; }
 for minute in $(seq 1 "$WAIT_MINUTES"); do
   sleep 60
-  if [ -n "$(said 'the Runner starts')" ]; then
+  # The start itself: the "new settings" line also says "then the Runner starts again".
+  if [ -n "$(said 'the Runner starts version=')" ]; then
     echo "done: the Runner started again on image $(plutil -extract image raw -o - "$CONFIG"), docker_repos $(plutil -extract docker_repos json -o - "$CONFIG" | tr -d '\\'), repos $(plutil -extract repos json -o - "$CONFIG" 2>/dev/null | tr -d '\\' || echo 'every private one')"
     rm -f "$CONFIG.before-docker"
     exit 0
