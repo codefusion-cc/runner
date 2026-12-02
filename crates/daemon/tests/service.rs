@@ -7496,6 +7496,30 @@ async fn linux_jobs_are_offered_only_while_the_job_disks_folder_is_ready_and_the
     assert!(runner.discovery_error().is_some());
 }
 
+/// A look that cannot read GitHub still says why no Linux job runs: the owner who fixes GitHub would see no reason
+/// otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_cannot_read_github_still_says_the_job_disks_folder_is_not_ready() {
+    let mut rig = Rig::new(3).await;
+    let root = tempfile::tempdir().expect("a folder");
+    let volumes = root.path().join("Volumes");
+    let disks = cf_vmhost::JobDisks {
+        dir: volumes.join("External/jobs"),
+        volumes: volumes.clone(),
+    };
+    let runner = job_disks_runner(&mut rig, Some(disks)).await;
+    assert!(looked_at_job_disks(&runner));
+    rig.console.fail_next(1000, 503);
+    runner.discover().await;
+    let said = runner.discovery_error().expect("said");
+    assert!(said.starts_with("GitHub: "), "{said}");
+    assert!(
+        said.contains("Linux jobs do not run here now: the volume")
+            && said.contains("of the job disks is not mounted"),
+        "{said}"
+    );
+}
+
 /// Without a job disks' folder nothing is looked at, and the Linux label sets are offered as always.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_job_disks_folder_nothing_is_looked_at_and_linux_jobs_are_offered_as_before() {

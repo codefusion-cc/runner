@@ -1191,7 +1191,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             Err(error) => {
                 // Nothing is known: everything stays as it is.
                 tracing::warn!(%error, "the App's installations could not be read");
-                *shared.discovery_error.lock().expect("discovery") = Some(format!("GitHub: {error}"));
+                *shared.discovery_error.lock().expect("discovery") =
+                    self.with_job_disks_refused(vec![format!("GitHub: {error}")]);
                 shared.looked.store(true, Ordering::SeqCst);
                 return vec!["GitHub could not be asked for this host's scale sets".into()];
             }
@@ -1316,25 +1317,23 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         kept
     }
 
+    /// What the console's page says a look found wrong: `problems`, and why Linux sets are not served while the job
+    /// disks' folder is not ready, which is no problem the caller waits on. None when nothing is wrong.
+    fn with_job_disks_refused(&self, problems: Vec<String>) -> Option<String> {
+        let refused = self
+            .job_disks_refused()
+            .map(|why| format!("{JOB_DISKS_NOT_READY}: {why}"));
+        let said: Vec<String> = problems.into_iter().chain(refused).collect();
+        (!said.is_empty()).then(|| said.join("; "))
+    }
+
     /// Keeps what a look found wrong for the console, and logs it: `always`, or when it is news.
     fn say(&self, problems: Vec<String>, served: usize, always: bool) -> Vec<String> {
         let shared = &self.shared;
         shared.looked.store(true, Ordering::SeqCst);
         *shared.not_serving.lock().expect("not serving") = (served == 0 && problems.is_empty())
             .then(|| "the App is installed on no repository this host serves".to_string());
-        // The console's page says why Linux sets are not served beside what went wrong with GitHub; it is no problem
-        // the caller waits on.
-        let refused = self
-            .job_disks_refused()
-            .map(|why| format!("{JOB_DISKS_NOT_READY}: {why}"));
-        let said = (!problems.is_empty() || refused.is_some()).then(|| {
-            problems
-                .iter()
-                .cloned()
-                .chain(refused)
-                .collect::<Vec<_>>()
-                .join("; ")
-        });
+        let said = self.with_job_disks_refused(problems.clone());
         let before = std::mem::replace(
             &mut *shared.discovery_error.lock().expect("discovery"),
             said.clone(),
