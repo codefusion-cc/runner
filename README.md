@@ -50,6 +50,9 @@ ran, each in a machine that was gone when the job ended. What is there:
   `docker compose` work as on GitHub's runners. Its containers, privileged ones too, reach what the job reaches and
   nothing more, and are root of the sandbox, not of the machine. One Docker job at a time per Mac
   (`docker_max_jobs`); `docs/docker.md` says how and why,
+- macOS for a job that asks for it with `cf-macos-gpu`, on a Mac with `macos` settings: a macOS machine with a GPU
+  (Apple's paravirtualized one, 1920x1080), from an image in a store of its own. Apple lets a Mac run two macOS
+  machines at once, so a Mac runs one or two such jobs (`macos.max_jobs`). See "macOS jobs" below,
 - host labels, for a job that must run on a kind of host: `runs-on: [cf-8g, cf-macos]` runs only on a host whose
   `labels` has `cf-macos`. A host label is `cf-` and a name that is no label jobs ask for by itself (a size,
   `cf-docker`); alone it names no size, so it goes beside a size or `self-hosted`. Each host has its system's by default (`cf-macos`, `cf-linux`).
@@ -99,6 +102,8 @@ A configuration file says what the Mac is:
   on a Mac, `["cf-linux"]` on Linux) and `only_labels` (labels of `labels` the host is kept for: it then serves only
   the jobs that ask for one of them, so a host with `"labels": ["cf-linux", "cf-ops"], "only_labels": ["cf-ops"]`
   is always free for `runs-on: [cf-2g, cf-ops]`, and the tests go elsewhere).
+- Optional: `macos` (`{"store": "/Volumes/External/codefusion-runner/macos", "image": "v1", "max_jobs": 1}`) for
+  macOS jobs, below.
 - Optional: `first_labels` (`["cf-ops"]`): host labels whose jobs go first. A job that asks for one starts before
   every job in line and, when the host's slots are full, on one machine beyond `max_machines` and the memory and CPU
   caps. It never stops a running job and never takes the memory the Mac keeps for itself. `[]` turns it off.
@@ -225,6 +230,42 @@ machine. A failure is kept in the records' folder (`docker-check.failed`) and ho
 passes; a pass is not kept, so the Runner checks again at every start. The console's report carries the last check in `status.docker`: `{"ok": false, "checkedAt":
 "2026-10-18T08:00:00Z", "why": "docker info did not answer in 2 minutes (exit 1); cf-supervisor: the Docker sandbox
 ended: exit status: 70"}`, `{"ok": true, "checkedAt": "…"}` after a pass, and nothing before the first check ended.
+
+### macOS jobs
+
+`runs-on: [self-hosted, cf-8g, cf-macos-gpu]` runs a job in a macOS machine of its own: Apple's Virtualization
+framework with its GPU, a display of 1920x1080 that no window shows, NAT, a keyboard and a pointer. `cf-macos-gpu`
+alone is a machine of 8 GB. Each job boots from APFS clones of the image's disk and auxiliary storage, with a new
+machine identifier, so nothing of one job is in the next. The guest gets one read-only shared folder holding only
+`jitconfig`, the job's one-job registration; the image starts GitHub's Actions runner with it at log-in and powers the
+machine off when the job is done. At the deadline or a stop the guest is asked to shut down, stopped after 30 s and
+its process killed after 10 s more. A machine that does not start (Apple's two machines taken by something else, an
+image this Mac cannot run) fails the job with the framework's reason, once.
+
+```json
+"macos": { "store": "/Volumes/External/codefusion-runner/macos", "image": "v1", "max_jobs": 1 }
+```
+
+- `store`: an absolute folder on an APFS volume, which may be another volume than `state_dir`'s. It holds
+  `images/<version>/` and each running job's `jobs/<job>/`. The disk settings hold for its volume too.
+- `image`: the image every macOS job runs. `max_jobs`: 1 or 2 (1).
+- The host adds `cf-macos-gpu` to its `labels` itself, and offers it only while the store's volume is mounted, the
+  store is the Runner user's alone (0700), and the image is installed, verified and no newer than the Mac's macOS.
+  It looks every 30 seconds; while something is missing the console's report says what in `status.macosGpu`
+  (`{"ok": false, "why": "the volume /Volumes/External of the macOS store is not mounted"}`, `{"ok": true, "image":
+  "v1 (macOS 26.1)"}` once offered).
+- At its start, before it offers the label, the Runner ends a macOS machine a stopped Runner left running (by its
+  process, only while that very process runs) and removes what such jobs left in `jobs/`.
+
+An image is a folder with `disk.img`, `aux.img`, `hardware-model.bin` and `manifest.json`: `{"version", "macos_version",
+"macos_build", "ipsw_sha256", "runner_version", "files": {"<name>": {"sha256", "size"}}}`. `macos-image install`
+clones each file into the store when the folder is on the same volume and copies it otherwise, checking its size
+and SHA-256 as it goes. It refuses a file the manifest does not name, one missing, a link, a mismatch and an image
+newer than the Mac. One install runs at a time.
+
+```sh
+codefusion-runner macos-image install <folder> --version v1 --config <file>
+```
 
 `uninstall` stops the agent and every machine, removes every scale set and registration at GitHub and says what it
 could not remove; `--leave` also tells the console the Mac is gone, `--purge` deletes the state folder with its images.
