@@ -119,7 +119,7 @@ pub enum Action {
     Finish,
 }
 
-const CONSOLE_FULL: &str = "the machine wrote more to its console than a job's log may hold";
+pub(crate) const CONSOLE_FULL: &str = "the machine wrote more to its console than a job's log may hold";
 
 fn disk_full(most: u64) -> String {
     format!("the job wrote more than its disk of {} MiB holds", most >> 20)

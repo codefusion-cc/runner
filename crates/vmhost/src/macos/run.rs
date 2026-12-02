@@ -7,7 +7,7 @@ use super::{BLOCKED, JITCONFIG, SHARE};
 use crate::control;
 use crate::driver::{RunError, bind_control, fresh_console, replace, socket_fits};
 use crate::layout::{Layout, make_dir, private, write_private};
-use crate::machine::{Event, Limits};
+use crate::machine::{CONSOLE_FULL, Event, Limits};
 use crate::request::{JobRequest, RequestError};
 use crate::state::{End, Ended, JobState, Stage};
 use crate::task::{describe, now_s};
@@ -52,10 +52,10 @@ enum Ending {
     Running,
     /// The guest was asked to shut down, at this time.
     Asked(StopReason, Instant),
-    /// The machine was stopped by force, at this time.
-    Stopped(StopReason, Instant),
+    /// The machine was stopped by force, at this time: for a stop, or for a console past its cap.
+    Stopped(Option<StopReason>, Instant),
     /// Its process was killed.
-    Killed(StopReason),
+    Killed(Option<StopReason>),
 }
 
 /// Runs a macOS job to its end, as [`crate::run`] does a Linux one: the same state file, socket and console log,
@@ -269,12 +269,22 @@ fn run_in(
     publish(&snapshot(Stage::Running, boot_ms, None));
 
     let mut ending = Ending::Running;
+    let mut console_full = false;
     let mut published_at = Instant::now();
     let exit = loop {
         if let Some(exit) = vm.wait(TICK) {
             break exit;
         }
         let now = Instant::now();
+        // As a Linux job's: a guest past the console's cap is stopped by force at once, before it fills the disk.
+        if !console_full && fs::metadata(&console).is_ok_and(|log| log.len() > limits.console_bytes) {
+            console_full = true;
+            ending = match ending {
+                Ending::Running => force(vm.as_ref(), None, now),
+                Ending::Asked(reason, _) => force(vm.as_ref(), Some(reason), now),
+                other => other,
+            };
+        }
         let asked_now = if cancel.load(Ordering::Relaxed) {
             Some(StopReason::Cancelled)
         } else if running.elapsed() >= limits.deadline {
@@ -288,13 +298,13 @@ fn run_in(
                     if vm.request_stop().is_ok() {
                         Ending::Asked(reason, now)
                     } else {
-                        force(vm.as_ref(), reason, now)
+                        force(vm.as_ref(), Some(reason), now)
                     }
                 }
                 None => Ending::Running,
             },
             Ending::Asked(reason, at) if now.duration_since(at) >= waits.request => {
-                force(vm.as_ref(), reason, now)
+                force(vm.as_ref(), Some(reason), now)
             }
             Ending::Stopped(reason, at) if now.duration_since(at) >= waits.stop => {
                 vm.kill();
@@ -317,14 +327,16 @@ fn run_in(
     };
     let reason = match ending {
         Ending::Running => None,
-        Ending::Asked(reason, _) | Ending::Stopped(reason, _) | Ending::Killed(reason) => Some(reason),
+        Ending::Asked(reason, _) => Some(reason),
+        Ending::Stopped(reason, _) | Ending::Killed(reason) => reason,
     };
     let message = match (&exit, reason) {
+        _ if console_full => CONSOLE_FULL.to_string(),
         (VmExit::Guest, None) => "the guest powered off by itself; GitHub has the job's result".to_string(),
         (exit, _) => describe(exit),
     };
     let end = match exit {
-        VmExit::Guest => End::Ok,
+        VmExit::Guest if !console_full => End::Ok,
         _ => End::GuestLost,
     };
     // Let go of the machine before its files go: the framework's process holds them open.
@@ -359,7 +371,7 @@ fn allocated(files: &[std::path::PathBuf]) -> Option<u64> {
 }
 
 /// Stops the machine by force, or kills it at once when it takes no stop.
-fn force(vm: &dyn Vm, reason: StopReason, now: Instant) -> Ending {
+fn force(vm: &dyn Vm, reason: Option<StopReason>, now: Instant) -> Ending {
     if vm.stop().is_ok() {
         Ending::Stopped(reason, now)
     } else {

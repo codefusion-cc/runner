@@ -944,3 +944,41 @@ fn a_clone_owns_only_the_blocks_written_into_it() {
     );
     assert!(macos::owned_bytes(&dir.path().join("none")).is_none());
 }
+
+/// A guest that floods its console (the job's user writing to the virtio tty) is ended as a Linux one is past
+/// `Limits::console_bytes`, before it fills the host's disk: stopped by force at once, lost, with the reason.
+#[test]
+fn a_guest_flooding_its_console_is_ended() {
+    let job = job();
+    let vmm = FakeVmm::new([Script::Machine {
+        powers_off_after: None,
+        heeds_request: true,
+        stop: Stop::Obeys,
+    }]);
+    let console = job.layout.console("job-1");
+    let limit = quick(Duration::from_secs(20)).console_bytes;
+    let writer = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !console.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let mut file = fs::OpenOptions::new().append(true).open(&console).unwrap();
+        std::io::Write::write_all(&mut file, &vec![b'x'; (limit * 2) as usize]).unwrap();
+    });
+    let started = Instant::now();
+    let state = job
+        .run(&vmm, Duration::from_secs(20), &AtomicBool::new(false))
+        .unwrap();
+    writer.join().unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "ran on for {took:?}");
+    assert_eq!(
+        ended(&state),
+        (
+            End::GuestLost,
+            "the machine wrote more to its console than a job's log may hold".to_string()
+        )
+    );
+    assert!(!job.store.job("job-1").exists(), "the job's folder is left");
+}
