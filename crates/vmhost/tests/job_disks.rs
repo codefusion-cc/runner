@@ -5,7 +5,7 @@ use cf_guest_proto::{
     GuestEnd, GuestMessage, HostMessage, PROTOCOL, Secret, Summary, Task, Usage, Workload, read_message,
     write_message,
 };
-use cf_vmhost::{End, Guest, JobDisks, JobRequest, JobState, Layout, Limits, RunError, run};
+use cf_vmhost::{End, Guest, JobDisks, JobRequest, JobState, Layout, Limits, RunError, Stage, run};
 use cf_vmm::testing::{FakeVmm, PowerSwitch, Script};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
@@ -110,6 +110,21 @@ fn exited(code: i32) -> Summary {
         oom: None,
         wall_ms: 1,
     }
+}
+
+/// Waits, as the guest, until the driver's state file says the workload runs: what the guest does next then
+/// happens to a running job, not one still booting.
+fn until_running(state: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let read = std::fs::read(state).ok();
+        let job = read.and_then(|bytes| serde_json::from_slice::<JobState>(&bytes).ok());
+        if job.is_some_and(|job| job.stage == Stage::Running) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the driver never said the job runs");
 }
 
 fn say(stream: &mut UnixStream, message: GuestMessage) {
@@ -281,11 +296,12 @@ fn a_disk_that_goes_away_mid_job_ends_the_job_as_failed_and_stops_its_machine() 
     let layout = &folders.layout;
     let disks = folders.disks().clone();
     let (gone_tx, gone) = mpsc::channel();
+    let state = layout.state("a");
     let vmm = Arc::new(FakeVmm::new([
         formatter(),
         job(move |mut stream, power| {
             say(&mut stream, GuestMessage::Heartbeat(usage()));
-            std::thread::sleep(Duration::from_millis(100));
+            until_running(&state);
             // The volume goes: what was on it, the job's folder with its disk, is no longer there. The guest's
             // writes would fail; it says nothing more, as a guest whose disk hangs would.
             std::fs::remove_dir_all(disks.run()).unwrap();
@@ -320,10 +336,12 @@ fn a_disk_gone_just_before_the_guest_fails_or_its_machine_ends_is_why_the_job_fa
         let folders = Folders::new();
         let layout = &folders.layout;
         let run = folders.disks().run();
+        let state = layout.state("a");
         let vmm = Arc::new(FakeVmm::new([
             formatter(),
             job(move |mut stream, power| {
                 say(&mut stream, GuestMessage::Heartbeat(usage()));
+                until_running(&state);
                 std::fs::remove_dir_all(&run).unwrap();
                 if crashes {
                     power.crash("the storage device failed");
@@ -346,10 +364,12 @@ fn a_disk_swapped_for_another_file_mid_job_is_gone_too() {
     let folders = Folders::new();
     let layout = &folders.layout;
     let disk = layout.job_dir("a").join("scratch.img");
+    let state = layout.state("a");
     let vmm = Arc::new(FakeVmm::new([
         formatter(),
         job(move |mut stream, power| {
             say(&mut stream, GuestMessage::Heartbeat(usage()));
+            until_running(&state);
             // A volume mounted again in its place holds other files at the same paths. Made before the disk goes,
             // so the file system cannot give it the disk's inode again.
             let other = disk.with_extension("other");
