@@ -293,6 +293,7 @@ fn run_in(
 
     let mut ending = Ending::Running;
     let mut console_full = false;
+    let (mut cancelled, mut timed_out) = (false, false);
     let mut published_at = Instant::now();
     let exit = loop {
         if let Some(exit) = vm.wait(TICK) {
@@ -317,17 +318,24 @@ fn run_in(
             }
             other => other,
         };
-        let asked_now = if cancel.load(Ordering::Relaxed) {
-            Some((StopReason::Cancelled, waits.request))
-        } else if running.elapsed() >= limits.deadline {
-            Some((StopReason::Timeout, waits.request))
-        } else {
-            asked.try_recv().ok()
-        };
         // As a Linux job's stop: the guest has the grace it was given, and no stop gives it longer than the deadline
-        // would have. The first reason is the job's; a later stop can only make the end sooner.
+        // would have. A cancel and the deadline are asked once each, so the daemon's stops behind them are read; every
+        // stop queued is taken in the order it came. The first reason is the job's; a later stop only ends it sooner.
+        let mut asks = Vec::new();
+        if !cancelled && cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            asks.push((StopReason::Cancelled, waits.request));
+        }
+        if !timed_out && running.elapsed() >= limits.deadline {
+            timed_out = true;
+            asks.push((StopReason::Timeout, waits.request));
+        }
+        asks.extend(asked.try_iter());
         let latest = now.max(running + limits.deadline) + waits.request;
-        let until = asked_now.map(|(reason, grace)| (reason, (now + grace).min(latest)));
+        let until = asks
+            .into_iter()
+            .map(|(reason, grace)| (reason, (now + grace).min(latest)))
+            .reduce(|(first, at), (_, later)| (first, at.min(later)));
         ending = match (ending, until) {
             (Ending::Running, Some((reason, until))) => {
                 if vm.request_stop().is_ok() {

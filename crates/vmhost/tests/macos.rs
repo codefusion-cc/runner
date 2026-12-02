@@ -1087,3 +1087,80 @@ fn a_stop_gives_the_guest_the_grace_it_names() {
     assert_eq!(ended(&state).0, End::EvictedDisk);
     job.left_clean(&state);
 }
+
+/// A sooner stop that comes after the deadline's own stop, or after a cancel, still wins: those two are asked once,
+/// not on every tick, so the daemon's stops behind them are read. The first reason stays the job's.
+#[test]
+fn a_sooner_stop_after_the_deadline_or_a_cancel_wins() {
+    for after_cancel in [false, true] {
+        let job = job();
+        let vmm = FakeVmm::new([Script::Machine {
+            powers_off_after: None,
+            heeds_request: false,
+            stop: Stop::Obeys,
+        }]);
+        let layout = job.layout.clone();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let asker = std::thread::spawn(move || {
+            let since = Instant::now();
+            loop {
+                assert!(since.elapsed() < Duration::from_secs(10), "never stopping");
+                if after_cancel {
+                    if let Ok(state) = control::ask(&layout, "job-1", &Request::State, Duration::from_secs(1))
+                        && state.stage == Stage::Running
+                    {
+                        std::thread::sleep(Duration::from_millis(500));
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(500));
+                        break;
+                    }
+                } else if let Ok(state) =
+                    control::ask(&layout, "job-1", &Request::State, Duration::from_secs(1))
+                    && state.stage == Stage::Stopping
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let stop = Request::Stop {
+                reason: StopReason::Cancelled,
+                grace_ms: 0,
+            };
+            let _ = control::ask(&layout, "job-1", &stop, Duration::from_secs(1));
+            Instant::now()
+        });
+        let deadline = if after_cancel {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(300)
+        };
+        let state = run_macos(
+            &vmm,
+            &job.layout,
+            request("job-1", job.store.root()),
+            quick(deadline),
+            MacWaits {
+                request: Duration::from_secs(20),
+                stop: Duration::from_millis(300),
+            },
+            HOST,
+            &cancel,
+        )
+        .unwrap();
+        let took = asker.join().unwrap().elapsed();
+        assert!(
+            took < Duration::from_secs(3),
+            "after_cancel={after_cancel}: the sooner stop waited {took:?}, {:?}",
+            ended(&state)
+        );
+        let first = if after_cancel {
+            End::Cancelled
+        } else {
+            End::Timeout
+        };
+        assert_eq!(ended(&state).0, first, "after_cancel={after_cancel}");
+        job.left_clean(&state);
+    }
+}
