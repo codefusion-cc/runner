@@ -113,8 +113,9 @@ A configuration file says what the Mac is:
   file system can never meet, or a job's disk larger than it, is refused. `check` prints the disk line.
 - Optional, on a Mac whose own disk is small: `job_disk_dir` (`"/Volumes/External/codefusion-runner/jobs"`), the
   folder Linux jobs' disks and their templates go in instead of `state_dir`. It must be absolute, without `..`, reached
-  through no link, on APFS (a job's disk is a free clone of its template), and this user's alone (`chmod 700`); the
-  Runner makes it when the volume is there. It may not hold or be inside `state_dir` or the macOS store. Then
+  through no link, on APFS (a job's disk is a free clone of its template), and this user's alone (`chmod 700`), on a
+  volume that does not ignore ownership, as external disks often do (`sudo diskutil enableOwnership /Volumes/External`
+  turns that off); the Runner makes it when the volume is there. It may not hold or be inside `state_dir` or the macOS store. Then
   `job_disk_gb` is checked against that volume, and `disk_hold_gb` and `disk_stop_gb` hold for both volumes: the
   free disk is the less free of the two. While the folder is not ready (the volume is not mounted, say), the Runner
   runs but offers no Linux job, and the console's page says why; it looks again every 30 seconds and offers them once

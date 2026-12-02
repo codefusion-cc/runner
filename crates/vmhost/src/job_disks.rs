@@ -3,7 +3,7 @@
 //! Runner runs: a volume that is not there takes no job, and a job whose disk goes away mid-job ends.
 
 use crate::layout::{Layout, make_dir, private};
-use crate::volume::{VOLUMES, volume_mounted};
+use crate::volume::{FileSystem, VOLUMES, file_system, volume_mounted};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,7 +42,8 @@ impl JobDisks {
     /// there. Refused, with the reason in words for the console: a path that is not absolute or goes through `..`
     /// or a link, a volume that is not mounted (whose plain folder in its place is the Mac's own disk), a folder that
     /// is not this user's alone or that others can write, and on macOS one not on APFS, which alone clones a
-    /// template into a job's disk at no cost. Never a fallback to the state folder.
+    /// template into a job's disk at no cost, or on a volume that ignores ownership, where every user may write it.
+    /// Never a fallback to the state folder.
     pub fn ready(&self) -> Result<(), String> {
         self.looked_at(true)
     }
@@ -62,6 +63,13 @@ impl JobDisks {
         }
         volume_mounted(dir, &self.volumes, WHAT)?;
         no_link_on_the_way(dir)?;
+        // Before anything is made: a volume that is not APFS gets no folder, and says so rather than what its
+        // file system makes of modes.
+        #[cfg(target_os = "macos")]
+        fits(
+            dir,
+            self.nearest().and_then(|folder| file_system(&folder)).as_ref(),
+        )?;
         for folder in [dir.clone(), self.run(), self.scratch()] {
             if !make && fs::symlink_metadata(&folder).is_err() {
                 continue;
@@ -69,13 +77,6 @@ impl JobDisks {
             make_dir(&folder).map_err(|error| format!("{WHAT}' folder {}: {error}", folder.display()))?;
             private(&folder)?;
         }
-        #[cfg(target_os = "macos")]
-        apfs(
-            dir,
-            self.nearest()
-                .and_then(|folder| crate::volume::file_system(&folder))
-                .as_deref(),
-        )?;
         Ok(())
     }
 
@@ -121,21 +122,33 @@ fn no_link_on_the_way(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuses a file system other than APFS, named `found` (`None`: the system would not say).
+/// Refuses a file system other than APFS, and one that ignores ownership, where every user is each file's owner.
+/// `found`: what macOS says of it, `None` when it would not say.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn apfs(dir: &Path, found: Option<&str>) -> Result<(), String> {
-    match found {
-        Some("apfs") => Ok(()),
-        Some(other) => Err(format!(
-            "{WHAT}' folder {} is on {other}, not APFS: a job's disk is a clone of its template, which APFS alone \
-             makes for free",
-            dir.display()
-        )),
-        None => Err(format!(
+fn fits(dir: &Path, found: Option<&FileSystem>) -> Result<(), String> {
+    let Some(found) = found else {
+        return Err(format!(
             "{WHAT}' folder {}: macOS does not say what file system it is on",
             dir.display()
-        )),
+        ));
+    };
+    if found.name != "apfs" {
+        return Err(format!(
+            "{WHAT}' folder {} is on {}, not APFS: a job's disk is a clone of its template, which APFS alone makes \
+             for free",
+            dir.display(),
+            found.name
+        ));
     }
+    if found.owners_ignored {
+        let volume = found.mounted_on.display();
+        return Err(format!(
+            "{WHAT}' folder {}: the volume {volume} ignores ownership, so every user of this Mac could change the \
+             job disks: turn that off with `sudo diskutil enableOwnership {volume}`",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Removes what jobs left in the job disks' `run/`: a folder whose job has nothing in the state folder's `run/` (no
@@ -292,16 +305,26 @@ mod tests {
     }
 
     #[test]
-    fn only_apfs_takes_job_disks_and_a_file_system_macos_does_not_name_is_refused_too() {
+    fn only_apfs_with_owners_takes_job_disks_and_a_file_system_macos_does_not_name_is_refused_too() {
         let dir = Path::new("/Volumes/External/jobs");
-        apfs(dir, Some("apfs")).expect("apfs");
+        let on = |name: &str, owners_ignored: bool| FileSystem {
+            name: name.into(),
+            mounted_on: PathBuf::from("/Volumes/External"),
+            owners_ignored,
+        };
+        fits(dir, Some(&on("apfs", false))).expect("apfs");
         for (found, said) in [
-            (Some("exfat"), "is on exfat, not APFS"),
-            (Some("hfs"), "is on hfs, not APFS"),
-            (Some(""), "is on , not APFS"),
+            (Some(on("exfat", false)), "is on exfat, not APFS"),
+            (Some(on("hfs", false)), "is on hfs, not APFS"),
+            (Some(on("", false)), "is on , not APFS"),
             (None, "does not say what file system"),
+            (
+                Some(on("apfs", true)),
+                "/Volumes/External ignores ownership, so every user of this Mac could change the job disks: \
+                 turn that off with `sudo diskutil enableOwnership /Volumes/External`",
+            ),
         ] {
-            let error = apfs(dir, found).unwrap_err();
+            let error = fits(dir, found.as_ref()).unwrap_err();
             assert!(error.contains(said), "{found:?}: {error}");
         }
     }

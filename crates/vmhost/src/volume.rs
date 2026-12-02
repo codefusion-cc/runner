@@ -33,9 +33,20 @@ pub fn volume_mounted(path: &Path, volumes: &Path, of: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// The name of the file system `path` is on (`apfs`, `hfs`, `exfat`); `None` when the system will not say, or off
-/// macOS, where the name is not asked.
-pub fn file_system(path: &Path) -> Option<String> {
+/// What macOS says of the file system a path is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSystem {
+    /// Its kind (`apfs`, `hfs`, `exfat`).
+    pub name: String,
+    /// Where it is mounted (`/Volumes/External`).
+    pub mounted_on: PathBuf,
+    /// Whether it is mounted with ownership ignored (Finder's "Ignore ownership on this volume"): every user of the
+    /// Mac then reads as each file's owner and may write what is mode 0700.
+    pub owners_ignored: bool,
+}
+
+/// The file system `path` is on; `None` when the system will not say, or off macOS, where it is not asked.
+pub fn file_system(path: &Path) -> Option<FileSystem> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt as _;
@@ -47,9 +58,18 @@ pub fn file_system(path: &Path) -> Option<String> {
         }
         // SAFETY: the call succeeded, so it filled the struct in.
         let stats = unsafe { stats.assume_init() };
-        // SAFETY: the kernel ends the name with a NUL inside the array.
-        let name = unsafe { std::ffi::CStr::from_ptr(stats.f_fstypename.as_ptr()) };
-        Some(name.to_string_lossy().into_owned())
+        // SAFETY: the kernel ends both names with a NUL inside their arrays.
+        let (name, mounted_on) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(stats.f_fstypename.as_ptr()),
+                std::ffi::CStr::from_ptr(stats.f_mntonname.as_ptr()),
+            )
+        };
+        Some(FileSystem {
+            name: name.to_string_lossy().into_owned(),
+            mounted_on: PathBuf::from(std::ffi::OsStr::from_bytes(mounted_on.to_bytes())),
+            owners_ignored: stats.f_flags & libc::MNT_IGNORE_OWNERSHIP as u32 != 0,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -98,8 +118,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_file_system_of_the_macs_own_disk_is_apfs_and_of_a_path_not_there_is_unknown() {
-        assert_eq!(file_system(Path::new("/")).as_deref(), Some("apfs"));
+    fn the_file_system_of_the_macs_own_disk_is_apfs_with_owners_and_of_a_path_not_there_is_unknown() {
+        assert_eq!(
+            file_system(Path::new("/")),
+            Some(FileSystem {
+                name: "apfs".into(),
+                mounted_on: PathBuf::from("/"),
+                owners_ignored: false,
+            })
+        );
         assert_eq!(file_system(Path::new("/nonexistent/cf-runner")), None);
     }
 }
