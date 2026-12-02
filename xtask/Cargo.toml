@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Build tasks: the guest image, keys, the signed release, the ad hoc signed binary."
+description = "Build tasks: the guest image, keys, the signed release, the signed binary."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ cf-fake-console = { path = "../crates/fake-console" }
 cf-fake-github = { path = "../crates/fake-github" }
 cf-harness = { path = "../crates/harness" }
 cf-image = { path = "../crates/image" }
+cf-secret = { path = "../crates/secret" }
 flate2 = "1"
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,7 +26,7 @@ cf-daemon = { path = "../crates/daemon" }
 cf-ghapp = { path = "../crates/ghapp" }
 cf-guest-proto = { path = "../crates/guest-proto" }
 cf-scaleset = { path = "../crates/scaleset" }
-cf-secret = { path = "../crates/secret" }
+security-framework = "3"
 tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
