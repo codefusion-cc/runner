@@ -272,7 +272,7 @@ else, an image this Mac cannot run) fails the job with the framework's reason, o
   process, only while that very process runs) and removes that job's folder with its clones and registration, while
   the store is the Runner user's alone; the daemon does the same for a job the moment it sees its vm-host gone. A
   machine whose process cannot be written into its folder is killed at once and its job fails.
-- A stop gives the guest the grace it names to shut down, the deadline 20 seconds. A guest that writes more than
+- A stop gives the guest the grace it names to shut down; the deadline gives it 20 seconds. A guest that writes more than
   16 MiB to its console is stopped by force and its job lost, as a Linux one is.
 
 An image is a folder with `disk.img`, `aux.img`, `hardware-model.bin` and `manifest.json`: `{"version", "macos_version",
