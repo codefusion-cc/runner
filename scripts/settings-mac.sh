@@ -8,7 +8,9 @@
 #
 # It ends once the Runner started again on the new file, or says why not: settings the Runner refuses (nothing
 # changes), a file it would not start on (the file goes back), or a wait for the machines that ran out. When the
-# settings name `macos`, it also waits for the Runner to say whether it offers macOS jobs.
+# settings set `macos` or a key in it, it also waits for the Runner to say whether it offers macOS jobs. Settings the file
+# already holds change nothing. A file that changed again while the script waited (the console's settings) never goes
+# back.
 set -euo pipefail
 [ $# -gt 0 ] || { echo "no settings: give key=<json> pairs, such as disk_stop_gb=10"; exit 1; }
 # A key is a setting's name, or a path into one such as macos.cpus: plutil reads dots as that path.
@@ -29,19 +31,32 @@ echo "Runner $("$RUNNER" version), config $CONFIG"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 NEXT=$CONFIG.next
+cp -p "$CONFIG" "$WORK/read"
 cp -p "$CONFIG" "$NEXT"
 macos=
 for pair in "$@"; do
   key=${pair%%=*}
   value=${pair#*=}
-  [ "$key" = macos ] && macos=1
+  # Without macOS settings the Runner says nothing about macOS jobs.
+  [ "${key%%.*}" = macos ] && [ -n "$value" ] && macos=1
   plutil -remove "$key" "$NEXT" 2>/dev/null || true
   if [ -n "$value" ] && ! plutil -insert "$key" -json "$value" "$NEXT" 2> "$WORK/plutil.txt"; then
     rm -f "$NEXT"
-    echo "not changed: $key=$value is no JSON value: $(cat "$WORK/plutil.txt")"
+    echo "not changed: cannot set $key=$value: $(cat "$WORK/plutil.txt")"
     exit 1
   fi
 done
+# The same settings again would change nothing the Runner reads, and plutil writes keys in no set order: so the files
+# are compared as XML, whose keys it sorts.
+same_settings() {
+  local a b
+  a=$(plutil -convert xml1 -o - "$1" 2>/dev/null) && b=$(plutil -convert xml1 -o - "$2" 2>/dev/null) && [ "$a" = "$b" ]
+}
+if same_settings "$NEXT" "$CONFIG"; then
+  rm -f "$NEXT"
+  echo "unchanged: the file already holds $*"
+  exit 0
+fi
 
 if ! "$RUNNER" check --config "$NEXT" > "$WORK/check.txt" 2>&1; then
   rm -f "$NEXT"
@@ -50,11 +65,27 @@ if ! "$RUNNER" check --config "$NEXT" > "$WORK/check.txt" 2>&1; then
   exit 1
 fi
 
-# Swapped in; the running Runner looks every 30 seconds.
+# Swapped in, unless the file changed since it was read; the running Runner looks every 30 seconds.
+if ! cmp -s "$CONFIG" "$WORK/read"; then
+  rm -f "$NEXT"
+  echo "not changed: the file changed while this ran (the console's settings?); run it again"
+  exit 1
+fi
 BEFORE=$CONFIG.before-settings
-cp -p "$CONFIG" "$BEFORE"
+cp -p "$WORK/read" "$BEFORE"
+cp -p "$NEXT" "$WORK/swapped"
 lines=$(wc -l < "$LOG" | tr -d ' ')
 mv "$NEXT" "$CONFIG"
+# Puts the file before back, unless it changed again since the swap: then it stays, and so does the one before.
+put_back() {
+  if cmp -s "$CONFIG" "$WORK/swapped"; then
+    mv "$BEFORE" "$CONFIG"
+    echo "not changed: $1; the file went back"
+  else
+    echo "$1; the file changed again since the swap (the console's settings?), so it stays, and the one before is at $BEFORE"
+  fi
+  exit 1
+}
 # The newest new line that holds `$1`, or nothing; a line not there yet must not end the script under pipefail.
 said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1 || true; }
 for minute in $(seq 1 "$WAIT_MINUTES"); do
@@ -88,14 +119,10 @@ for minute in $(seq 1 "$WAIT_MINUTES"); do
   fi
   unusable=$(said 'no Runner could start on it')
   if [ -n "$unusable" ]; then
-    mv "$BEFORE" "$CONFIG"
-    echo "not changed: the Runner would not start on the new file, which went back: $unusable"
-    exit 1
+    put_back "the Runner would not start on the new file: $unusable"
   fi
   if [ "$minute" = 2 ] && [ -z "$(said 'new settings')" ]; then
-    mv "$BEFORE" "$CONFIG"
-    echo "not changed: this Runner does not take up a changed file by itself (update it first); the file went back"
-    exit 1
+    put_back "this Runner does not take up a changed file by itself (update it first)"
   fi
   gave_up=$(said 'new settings were not taken up')
   if [ -n "$gave_up" ]; then

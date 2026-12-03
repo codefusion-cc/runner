@@ -135,7 +135,8 @@ A configuration file says what the Mac is:
   changes. So `image install` the image first, then name it here; `scripts/docker-rollout-mac.sh` does both.
 - `scripts/settings-mac.sh key=<json> ...` changes settings this way on a Mac, such as
   `scripts/settings-mac.sh disk_stop_gb=10 job_disk_gb=24` (`key=` removes one): it changes a copy, has `check` accept
-  it, swaps it in and waits for the Runner to start again on it. A file the Runner would not start on goes back.
+  it, swaps it in and waits for the Runner to start again on it. A file the Runner would not start on goes back, unless
+  the console changed it again meanwhile. Settings the file already holds change nothing.
 
 The Mac needs Rust to build the Runner (below) and nothing else. Images are public, so a Mac without `gh` fetches a
 release with `curl -fLO https://github.com/codefusion-cc/runner/releases/download/<v>/<file>` for `Image`,

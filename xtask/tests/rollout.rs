@@ -1,5 +1,6 @@
-//! `scripts/macos-rollout-mac.sh` and `scripts/docker-rollout-mac.sh` swap the Runner's settings file and read its log
-//! until the Runner started again on it. The log lines are the Runner's own; each minute the script waits, the fake
+//! `scripts/settings-mac.sh`, `scripts/macos-rollout-mac.sh` (which sets its settings with it) and
+//! `scripts/docker-rollout-mac.sh` swap the Runner's settings file and read its log until the Runner started again on
+//! it. The log lines are the Runner's own; each minute the script waits, the fake
 //! `sleep` adds the next one. The Runner's "new settings" line says "then the Runner starts again on them", which is
 //! not the Runner starting; and a line that never comes must not end the script before it says what happened.
 #![cfg(target_os = "macos")]
@@ -19,9 +20,13 @@ const UNUSABLE: &str = "2026-12-02T21:59:30Z WARN  cf_daemon::service the settin
 const GAVE_UP: &str = "2026-12-02T22:55:00Z WARN  cf_daemon::service new settings were not taken up; the Runner goes on with the ones it has until the file changes again waited=55m";
 
 const BEFORE: &str = r#"{"machine":"mini-vm","image":"image-2026.11.01-1"}"#;
+const CONSOLE_WRITES: &str = "console writes ";
 
 /// A Mac with a Runner installed: its launchd file, settings file, state folder and log, and a `PATH` whose `sleep`
-/// adds the next of `events` to the log (one per call; an empty one adds nothing) and whose `curl` writes empty files.
+/// adds the next of `events` to the log (one per call; an empty one adds nothing, and one that starts with
+/// [`CONSOLE_WRITES`] writes the rest into the settings file, as the console's settings command has the Runner do) and
+/// whose `curl` writes empty files. Its `check` refuses a file whose `disk_stop_gb` is above 25, and first puts
+/// `console-writes` in the state folder, when there is one, over the settings file.
 struct Mac {
     _root: tempfile::TempDir,
     home: PathBuf,
@@ -86,7 +91,10 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
     .unwrap();
     executable(
         &runner,
-        "#!/bin/bash\ncase $1 in\n  version) echo 'codefusion-runner 0.1.0+test';;\n  help) echo '  macos-image install <folder>'; exit 1;;\n  check) [ ! -f \"$(dirname \"$0\")/../refuse\" ] || { echo 'disk_stop_gb: above disk_hold_gb'; exit 1; };;\n  *) exit 0;;\nesac\n",
+        &format!(
+            "#!/bin/bash\ncase $1 in\n  version) echo 'codefusion-runner 0.1.0+test';;\n  help) echo '  macos-image install <folder>'; exit 1;;\n  check) [ ! -f \"$(dirname \"$0\")/../console-writes\" ] || mv \"$(dirname \"$0\")/../console-writes\" {config:?}; stop=$(/usr/bin/plutil -extract disk_stop_gb raw -o - \"$3\" 2>/dev/null) || exit 0; [ \"$stop\" -le 25 ] || {{ echo 'disk_stop_gb: above disk_hold_gb'; exit 1; }};;\n  *) exit 0;;\nesac\n",
+            config = config.to_str().unwrap(),
+        ),
     );
     let log = state.join("logs/runner.log");
     fs::write(&log, "2026-12-02T21:15:31Z INFO  codefusion_runner::service the Runner starts version=\"old\" machine=mini-vm\n").unwrap();
@@ -95,9 +103,10 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
     executable(
         &bin.join("sleep"),
         &format!(
-            "#!/bin/bash\nevents={events:?}\nline=$(head -1 \"$events\")\ntail -n +2 \"$events\" > \"$events.rest\" && mv \"$events.rest\" \"$events\"\n[ -z \"$line\" ] || printf '%s\\n' \"$line\" >> {log:?}\n",
+            "#!/bin/bash\nevents={events:?}\nline=$(head -1 \"$events\")\ntail -n +2 \"$events\" > \"$events.rest\" && mv \"$events.rest\" \"$events\"\ncase $line in\n  '') ;;\n  '{CONSOLE_WRITES}'*) printf '%s' \"${{line#{CONSOLE_WRITES}}}\" > {config:?};;\n  *) printf '%s\\n' \"$line\" >> {log:?};;\nesac\n",
             events = events_file.to_str().unwrap(),
             log = log.to_str().unwrap(),
+            config = config.to_str().unwrap(),
         ),
     );
     executable(
@@ -147,11 +156,6 @@ impl Mac {
 
     fn settings(&self, pairs: &[&str]) -> Output {
         self.run("settings-mac.sh", pairs)
-    }
-
-    /// The Runner's `check` refuses every file from now on.
-    fn refuse(&self) {
-        fs::write(self.log.parent().unwrap().parent().unwrap().join("refuse"), "").unwrap();
     }
 
     fn docker(&self) -> Output {
@@ -226,8 +230,10 @@ fn macos_puts_the_file_back_when_no_runner_could_start_on_it() {
     let mac = mac(&[NEW_SETTINGS, UNUSABLE]);
     let output = mac.macos();
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    let line = last(&output);
     assert!(
-        last(&output).starts_with("not changed: the Runner would not start on the new file, which went back"),
+        line.starts_with("not changed: the Runner would not start on the new file: ")
+            && line.ends_with("why=bad; the file went back"),
         "{}",
         said(&output)
     );
@@ -379,8 +385,8 @@ fn settings_sets_and_removes_keys_and_waits_for_the_runner_to_start() {
 
 #[test]
 fn settings_the_runner_refuses_change_nothing() {
+    // Only the new file is one the Runner refuses: the live one has no disk_stop_gb.
     let mac = mac(&[NEW_SETTINGS, STARTS]);
-    mac.refuse();
     let before = fs::read(&mac.config).unwrap();
     let output = mac.settings(&["disk_stop_gb=30"]);
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
@@ -428,10 +434,118 @@ fn settings_refuses_a_value_that_is_no_json() {
     let output = mac.settings(&["job_disk_gb=24", "labels=[cf-macos"]);
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
     assert!(
-        last(&output).starts_with("not changed: labels=[cf-macos is no JSON value"),
+        last(&output).starts_with("not changed: cannot set labels=[cf-macos: "),
         "{}",
         said(&output)
     );
     assert_eq!(fs::read(&mac.config).unwrap(), before);
     assert!(!mac.backup("next"));
+}
+
+#[test]
+fn settings_that_remove_macos_wait_only_for_the_start() {
+    // Without macOS settings the Runner says nothing about macOS jobs: removing them must not wait for that line.
+    let mac = mac_with(
+        &[NEW_SETTINGS, STARTS],
+        serde_json::json!({"macos": {"image": "macos-1", "cpus": 4}}),
+        false,
+    );
+    let output = mac.settings(&["macos="]);
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(last(&output), "done: the Runner started again on macos=");
+    assert!(mac.settings_now().get("macos").is_none());
+    assert!(!mac.backup("before-settings"));
+}
+
+#[test]
+fn settings_into_macos_wait_for_the_runner_to_say_it_offers_macos_jobs() {
+    let mac = mac_with(
+        &[NEW_SETTINGS, STARTS, "", MACOS_RUNS],
+        serde_json::json!({"macos": {"image": "macos-2026.12.02-25G83-5", "cpus": 4}}),
+        false,
+    );
+    let output = mac.settings(&["macos.cpus=8"]);
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(
+        last(&output),
+        "done: the Runner started again and offers cf-macos-gpu with macos-2026.12.02-25G83-5 (8 CPUs)"
+    );
+    assert_eq!(mac.settings_now()["macos"]["cpus"], 8);
+}
+
+#[test]
+fn settings_into_a_key_that_is_not_there_change_nothing() {
+    let mac = mac(&[NEW_SETTINGS, STARTS]);
+    let before = fs::read(&mac.config).unwrap();
+    let output = mac.settings(&["macos.cpus=8"]);
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    assert!(
+        last(&output).starts_with("not changed: cannot set macos.cpus=8: "),
+        "{}",
+        said(&output)
+    );
+    assert_eq!(fs::read(&mac.config).unwrap(), before);
+    assert!(!mac.backup("next"));
+}
+
+#[test]
+fn settings_the_file_already_holds_change_nothing_and_end_at_once() {
+    // The same settings again change nothing the Runner reads; waiting for it would put the file back and blame the
+    // Runner. plutil writes keys in no set order, so the second run's file would differ in bytes.
+    let mac = mac(&[NEW_SETTINGS, STARTS]);
+    let first = mac.settings(&["disk_stop_gb=10"]);
+    assert_eq!(
+        last(&first),
+        "done: the Runner started again on disk_stop_gb=10",
+        "{}",
+        said(&first)
+    );
+    let before = fs::read(&mac.config).unwrap();
+    let log = fs::read(&mac.log).unwrap();
+    let again = mac.settings(&["disk_stop_gb=10"]);
+    assert_eq!(again.status.code(), Some(0), "{}", said(&again));
+    assert_eq!(last(&again), "unchanged: the file already holds disk_stop_gb=10");
+    assert_eq!(fs::read(&mac.config).unwrap(), before);
+    assert!(!mac.backup("next") && !mac.backup("before-settings"));
+    assert_eq!(fs::read(&mac.log).unwrap(), log, "no wait began");
+}
+
+#[test]
+fn settings_never_put_back_over_a_file_the_console_changed_since() {
+    let console = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
+    let mac = mac(&[&format!("{CONSOLE_WRITES}{console}"), UNUSABLE]);
+    let output = mac.settings(&["disk_stop_gb=10"]);
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    let line = last(&output);
+    assert!(
+        line.starts_with("the Runner would not start on the new file: ")
+            && line.contains("the file changed again since the swap"),
+        "{}",
+        said(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(&mac.config).unwrap(),
+        console,
+        "the console's file stays"
+    );
+    assert!(mac.backup("before-settings"), "the one before is kept");
+}
+
+#[test]
+fn settings_never_swap_over_a_file_the_console_changed_while_they_ran() {
+    let console = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
+    let mac = mac(&[NEW_SETTINGS, STARTS]);
+    fs::write(
+        mac.log.parent().unwrap().parent().unwrap().join("console-writes"),
+        console,
+    )
+    .unwrap();
+    let output = mac.settings(&["disk_stop_gb=10"]);
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    assert_eq!(
+        last(&output),
+        "not changed: the file changed while this ran (the console's settings?); run it again"
+    );
+    assert_eq!(fs::read_to_string(&mac.config).unwrap(), console);
+    assert!(!mac.backup("next") && !mac.backup("before-settings"));
 }
