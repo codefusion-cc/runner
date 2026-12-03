@@ -86,7 +86,7 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
     .unwrap();
     executable(
         &runner,
-        "#!/bin/bash\ncase $1 in\n  version) echo 'codefusion-runner 0.1.0+test';;\n  help) echo '  macos-image install <folder>'; exit 1;;\n  *) exit 0;;\nesac\n",
+        "#!/bin/bash\ncase $1 in\n  version) echo 'codefusion-runner 0.1.0+test';;\n  help) echo '  macos-image install <folder>'; exit 1;;\n  check) [ ! -f \"$(dirname \"$0\")/../refuse\" ] || { echo 'disk_stop_gb: above disk_hold_gb'; exit 1; };;\n  *) exit 0;;\nesac\n",
     );
     let log = state.join("logs/runner.log");
     fs::write(&log, "2026-12-02T21:15:31Z INFO  codefusion_runner::service the Runner starts version=\"old\" machine=mini-vm\n").unwrap();
@@ -145,11 +145,20 @@ impl Mac {
         )
     }
 
+    fn settings(&self, pairs: &[&str]) -> Output {
+        self.run("settings-mac.sh", pairs)
+    }
+
+    /// The Runner's `check` refuses every file from now on.
+    fn refuse(&self) {
+        fs::write(self.log.parent().unwrap().parent().unwrap().join("refuse"), "").unwrap();
+    }
+
     fn docker(&self) -> Output {
         self.run("docker-rollout-mac.sh", &["image-2026.12.02-1"])
     }
 
-    fn settings(&self) -> serde_json::Value {
+    fn settings_now(&self) -> serde_json::Value {
         serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap()
     }
 
@@ -187,9 +196,9 @@ fn macos_waits_past_the_new_settings_line_for_the_runner_to_start() {
         "{}",
         said(&output)
     );
-    assert_eq!(mac.settings()["macos"]["image"], "macos-2026.12.02-25G83-5");
+    assert_eq!(mac.settings_now()["macos"]["image"], "macos-2026.12.02-25G83-5");
     assert!(
-        !mac.backup("before-macos"),
+        !mac.backup("before-settings"),
         "the old file is dropped once the Runner runs on the new one"
     );
 }
@@ -209,7 +218,7 @@ fn macos_keeps_the_old_file_while_the_runner_has_not_started() {
         "{}",
         said(&output)
     );
-    assert!(mac.backup("before-macos"), "{}", said(&output));
+    assert!(mac.backup("before-settings"), "{}", said(&output));
 }
 
 #[test]
@@ -222,7 +231,7 @@ fn macos_puts_the_file_back_when_no_runner_could_start_on_it() {
         "{}",
         said(&output)
     );
-    assert!(mac.settings().get("macos").is_none(), "the old file is back");
+    assert!(mac.settings_now().get("macos").is_none(), "the old file is back");
 }
 
 #[test]
@@ -286,7 +295,7 @@ fn docker_puts_the_file_back_when_no_runner_could_start_on_it() {
         said(&output)
     );
     assert_eq!(
-        mac.settings()["image"],
+        mac.settings_now()["image"],
         "image-2026.11.01-1",
         "the old file is back"
     );
@@ -304,7 +313,7 @@ fn docker_reads_no_repos_from_an_older_plutil_that_says_why_on_standard_output()
         said(&output)
     );
     assert!(
-        mac.settings().get("repos").is_none(),
+        mac.settings_now().get("repos").is_none(),
         "no `repos` serves every private repository and stays so: {}",
         said(&output)
     );
@@ -327,7 +336,7 @@ fn docker_adds_its_repositories_to_a_list_that_narrows_the_served_ones() {
         said(&output)
     );
     assert_eq!(
-        mac.settings()["repos"],
+        mac.settings_now()["repos"],
         serde_json::json!([
             "codefusion-cc/heimforge",
             "codefusion-cc/runner-first-job",
@@ -336,4 +345,93 @@ fn docker_adds_its_repositories_to_a_list_that_narrows_the_served_ones() {
         "{}",
         said(&output)
     );
+}
+
+#[test]
+fn settings_sets_and_removes_keys_and_waits_for_the_runner_to_start() {
+    let mac = mac_with(
+        &[NEW_SETTINGS, DRAINING, "", STARTS],
+        serde_json::json!({"disk_hold_gb": 25, "docker_max_jobs": 2}),
+        false,
+    );
+    let output = mac.settings(&[
+        "disk_stop_gb=10",
+        "job_disk_gb=24",
+        "docker_max_jobs=",
+        r#"labels=["cf-macos","cf-ops"]"#,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(
+        last(&output),
+        r#"done: the Runner started again on disk_stop_gb=10 job_disk_gb=24 docker_max_jobs= labels=["cf-macos","cf-ops"]"#
+    );
+    let settings = mac.settings_now();
+    assert_eq!(settings["disk_stop_gb"], 10);
+    assert_eq!(settings["job_disk_gb"], 24);
+    assert_eq!(settings["disk_hold_gb"], 25, "what is not named stays");
+    assert!(
+        settings.get("docker_max_jobs").is_none(),
+        "an empty value removes the key"
+    );
+    assert_eq!(settings["labels"], serde_json::json!(["cf-macos", "cf-ops"]));
+    assert!(!mac.backup("before-settings") && !mac.backup("next"));
+}
+
+#[test]
+fn settings_the_runner_refuses_change_nothing() {
+    let mac = mac(&[NEW_SETTINGS, STARTS]);
+    mac.refuse();
+    let before = fs::read(&mac.config).unwrap();
+    let output = mac.settings(&["disk_stop_gb=30"]);
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        out.contains("not changed: the Runner refused the new settings:"),
+        "{}",
+        said(&output)
+    );
+    assert_eq!(last(&output), "disk_stop_gb: above disk_hold_gb");
+    assert_eq!(fs::read(&mac.config).unwrap(), before);
+    assert!(!mac.backup("next"));
+}
+
+#[test]
+fn settings_refuses_what_is_no_setting_before_it_reads_anything() {
+    for pairs in [
+        &[][..],
+        &["disk_stop_gb"][..],
+        &["=10"][..],
+        &["Disk=1"][..],
+        &["job disk=1"][..],
+        &["macos..cpus=1"][..],
+        &["a;b=1"][..],
+        &["job_disk_gb=24", "x"][..],
+    ] {
+        let mac = mac(&[]);
+        let before = fs::read(&mac.config).unwrap();
+        let output = mac.settings(pairs);
+        assert_eq!(output.status.code(), Some(1), "{pairs:?}: {}", said(&output));
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            out.starts_with("no settings") || out.starts_with("not a setting"),
+            "{pairs:?} is refused before the Runner is asked anything: {}",
+            said(&output)
+        );
+        assert_eq!(fs::read(&mac.config).unwrap(), before, "{pairs:?}");
+    }
+}
+
+#[test]
+fn settings_refuses_a_value_that_is_no_json() {
+    let mac = mac(&[]);
+    let before = fs::read(&mac.config).unwrap();
+    let output = mac.settings(&["job_disk_gb=24", "labels=[cf-macos"]);
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    assert!(
+        last(&output).starts_with("not changed: labels=[cf-macos is no JSON value"),
+        "{}",
+        said(&output)
+    );
+    assert_eq!(fs::read(&mac.config).unwrap(), before);
+    assert!(!mac.backup("next"));
 }
