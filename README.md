@@ -133,6 +133,10 @@ A configuration file says what the Mac is:
   `install` changes) changes nothing; a wait that outlasts the update's limit (50 minutes) gives up on that version
   of the file, and the Runner takes jobs again. Both stay on the console's page (`settingsError`) until the file
   changes. So `image install` the image first, then name it here; `scripts/docker-rollout-mac.sh` does both.
+- `scripts/settings-mac.sh key=<json> ...` changes settings this way on a Mac, such as
+  `scripts/settings-mac.sh disk_stop_gb=10 job_disk_gb=24` (`key=` removes one): it changes a copy, has `check` accept
+  it, swaps it in and waits for the Runner to start again on it. A file the Runner would not start on goes back, unless
+  the console changed it again meanwhile. Settings the file already holds change nothing.
 
 The Mac needs Rust to build the Runner (below) and nothing else. Images are public, so a Mac without `gh` fetches a
 release with `curl -fLO https://github.com/codefusion-cc/runner/releases/download/<v>/<file>` for `Image`,
@@ -315,8 +319,8 @@ codefusion-runner macos-image install <folder> --version v1 --config <file>
 ```
 
 `scripts/macos-rollout-mac.sh <bundle folder> <version> [cpus]` does both on a Mac: it installs the bundle, adds the
-`macos` settings with the manifest's SHA-256 to a copy of the configuration, has `check` accept it, swaps it in and
-waits for the Runner to start again on it. A file the Runner would not start on goes back.
+`macos` settings with the manifest's SHA-256 with `scripts/settings-mac.sh`, and waits until the Runner says whether
+it offers macOS jobs.
 
 `uninstall` stops the agent and every machine, removes every scale set and registration at GitHub and says what it
 could not remove; `--leave` also tells the console the Mac is gone, `--purge` deletes the state folder with its images.

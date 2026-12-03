@@ -1,8 +1,7 @@
 #!/bin/bash
 # macOS jobs (cf-macos-gpu) on one Mac: installs a macOS image bundle (image/macos/build.sh made it) into the store,
-# then adds the `macos` settings to the Runner's configuration file. The running Runner takes the new file up by
-# itself: it takes no new job until no machine stands, then starts again on it (README, the configuration), and
-# offers cf-macos-gpu once the store and the image are ready. Run as the Mac's own user, on the Mac:
+# then sets the `macos` settings with scripts/settings-mac.sh, which swaps the Runner's configuration file and waits
+# until the Runner started again on it and offers cf-macos-gpu. Run as the Mac's own user, on the Mac:
 #
 #   scripts/macos-rollout-mac.sh <bundle folder> <version> [cpus]
 #
@@ -14,7 +13,6 @@ VERSION=${2:?the image version, macos-YYYY.MM.DD-<build>[-n]}
 CPUS=${3:-4}
 STORE=${MACOS_STORE:-/Volumes/External/codefusion-runner/macos}
 MAX_JOBS=1
-WAIT_MINUTES=55
 
 [ -f "$BUNDLE/manifest.json" ] || { echo "no manifest.json in $BUNDLE"; exit 1; }
 PLIST=$HOME/Library/LaunchAgents/cc.codefusion.vm-runner.plist
@@ -31,75 +29,20 @@ grep -q 'macos-image install' <<<"$commands" || { echo "this Runner has no macOS
 
 # The new settings, with the manifest's hash pinned: the install and every readiness check refuse another manifest.
 SHA=$(shasum -a 256 "$BUNDLE/manifest.json" | cut -d' ' -f1)
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
-NEXT=$CONFIG.next
-cp -p "$CONFIG" "$NEXT"
-plutil -remove macos "$NEXT" 2>/dev/null || true
-plutil -insert macos -json "{\"store\":\"$STORE\",\"image\":\"$VERSION\",\"image_sha256\":\"$SHA\",\"max_jobs\":$MAX_JOBS,\"cpus\":$CPUS}" "$NEXT"
+MACOS="{\"store\":\"$STORE\",\"image\":\"$VERSION\",\"image_sha256\":\"$SHA\",\"max_jobs\":$MAX_JOBS,\"cpus\":$CPUS}"
 
-# The image, checked against its manifest by the Runner as it installs it; one already there and verified stays.
+# The image, checked against its manifest by the Runner as it installs it into the store those settings name; one
+# already there and verified stays.
 if [ -f "$STORE/images/$VERSION/verified" ]; then
   echo "image $VERSION is already in $STORE"
 else
-  "$RUNNER" macos-image install "$BUNDLE" --version "$VERSION" --config "$NEXT"
+  WORK=$(mktemp -d)
+  trap 'rm -rf "$WORK"' EXIT
+  cp -p "$CONFIG" "$WORK/config.json"
+  plutil -remove macos "$WORK/config.json" 2>/dev/null || true
+  plutil -insert macos -json "$MACOS" "$WORK/config.json"
+  "$RUNNER" macos-image install "$BUNDLE" --version "$VERSION" --config "$WORK/config.json"
+  rm -rf "$WORK"
 fi
 
-if ! "$RUNNER" check --config "$NEXT" > "$WORK/check.txt" 2>&1; then
-  rm -f "$NEXT"
-  echo "not changed: the Runner refused the new settings:"
-  tail -20 "$WORK/check.txt"
-  exit 1
-fi
-
-# Swapped in; the running Runner looks every 30 seconds.
-cp -p "$CONFIG" "$CONFIG.before-macos"
-lines=$(wc -l < "$LOG" | tr -d ' ')
-mv "$NEXT" "$CONFIG"
-# The newest new line that holds `$1`, or nothing; a line not there yet must not end the script under pipefail.
-said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1 || true; }
-for minute in $(seq 1 "$WAIT_MINUTES"); do
-  sleep 60
-  # The start itself: the "new settings" line also says "then the Runner starts again".
-  if [ -n "$(said 'the Runner starts version=')" ]; then
-    rm -f "$CONFIG.before-macos"
-    # Its first look at the store: macOS may hold the store's volume until the program is allowed there, and asks
-    # only at the Mac's screen. The look says within seconds; Linux jobs go on whatever it says.
-    for _ in $(seq 1 12); do
-      if [ -n "$(said 'macOS jobs run here')" ]; then
-        echo "done: the Runner started again and offers cf-macos-gpu with $VERSION ($CPUS CPUs)"
-        exit 0
-      fi
-      not=$(said 'macOS jobs do not run here')
-      if [ -n "$not" ]; then
-        echo "the Runner started again, but offers no macOS jobs: $not"
-        case $not in *"does not answer"*)
-          echo "allow codefusion-runner at the Mac's screen (System Settings, Privacy & Security, Files and Folders)";;
-        esac
-        exit 1
-      fi
-      sleep 5
-    done
-    echo "the Runner started again and has not said whether it offers macOS jobs; see the console's status.macosGpu"
-    exit 1
-  fi
-  unusable=$(said 'no Runner could start on it')
-  if [ -n "$unusable" ]; then
-    mv "$CONFIG.before-macos" "$CONFIG"
-    echo "not changed: the Runner would not start on the new file, which went back: $unusable"
-    exit 1
-  fi
-  if [ "$minute" = 2 ] && [ -z "$(said 'new settings')" ]; then
-    mv "$CONFIG.before-macos" "$CONFIG"
-    echo "not changed: this Runner does not take up a changed file by itself (update it first); the file went back"
-    exit 1
-  fi
-  gave_up=$(said 'new settings were not taken up')
-  if [ -n "$gave_up" ]; then
-    echo "waiting gave up: $gave_up. The new file stays; the Runner takes it up when it next starts, or when the file changes."
-    exit 1
-  fi
-  [ $((minute % 5)) = 0 ] && echo "still waiting for the machines that stand to end ($minute min)"
-done
-echo "still waiting after $WAIT_MINUTES minutes; the new file stays and the Runner takes it up once no machine stands"
-exit 1
+"$(dirname "$0")/settings-mac.sh" "macos=$MACOS"
