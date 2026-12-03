@@ -62,9 +62,10 @@ pub trait Platform {
     /// what it says when it cannot start, before its log is open.
     const SERVICE_LOG: &'static str;
 
-    /// The host, with the state folder's disk as the one the budget watches. The folder must be there. `also` is
-    /// another folder jobs write to (the macOS store), whose volume's free space counts too where the system has one.
-    fn host(state_dir: &Path, also: Option<&Path>) -> Result<Self::Host, HostError>;
+    /// The host, with the state folder's disk as the one the budget watches. The folder must be there. `also` are
+    /// other folders jobs write to (the macOS store, the job disks' own folder), whose volumes' free space counts too
+    /// where the system has them.
+    fn host(state_dir: &Path, also: &[&Path]) -> Result<Self::Host, HostError>;
 
     /// The budget's settings for a host with these facts. `mode` is whether a person works there, on a system where
     /// one does. A trusted host runs one machine at a time ([`Settings::one_at_a_time`]); in containers each job
@@ -126,23 +127,42 @@ pub fn state_disk_bytes<P: Platform>(state_dir: &Path) -> u64 {
     state_dir.ancestors().find_map(P::disk_bytes).unwrap_or(0)
 }
 
+/// The size of the file system the job disks' own folder is on, in bytes: `None` without one, where the job disks are
+/// on the state folder's ([`state_disk_bytes`]), and 0 while its volume is not mounted (nothing is checked then).
+pub fn job_disks_bytes<P: Platform>(job_disks: Option<&cf_vmhost::JobDisks>) -> Option<u64> {
+    job_disks.map(|disks| disks.measured(P::disk_bytes).unwrap_or(0))
+}
+
 /// The budget's numbers on a host of this platform: its defaults with what the owner set on top (`limits`), checked,
 /// and checked against the state folder's file system of `disk_bytes` ([`state_disk_bytes`], 0 to check nothing
-/// against it: [`Settings::check_disk`]). With the settings comes what the disk settings leave short of, which the
-/// Runner starts on and says.
+/// against it: [`Settings::check_disk`]). With job disks of their own, of `job_disks_bytes` ([`job_disks_bytes`]),
+/// a job's disk is checked against theirs, and the free disk under which no job starts against both: it holds for
+/// both. With the settings comes what the disk settings leave short of, which the Runner starts on and says.
 pub fn budget_settings<P: Platform>(
     facts: HostFacts,
     mode: Mode,
     trusted: bool,
     sandbox: Sandbox,
     limits: &Limits,
-    disk_bytes: u64,
+    (disk_bytes, job_disks_bytes): (u64, Option<u64>),
 ) -> Result<(Settings, Option<DiskShort>), String> {
     let said = |error: cf_budget::SettingsError| format!("the limits for jobs: {error}");
     let settings = P::settings(facts, mode, trusted, sandbox)
         .limited(limits)
         .map_err(said)?;
-    let short = settings.check_disk(limits, sandbox, disk_bytes).map_err(said)?;
+    let short = match job_disks_bytes {
+        None => settings.check_disk(limits, sandbox, disk_bytes),
+        Some(jobs) => {
+            let state_only = Limits {
+                job_disk_bytes: None,
+                ..*limits
+            };
+            settings
+                .check_disk(&state_only, sandbox, disk_bytes)
+                .and_then(|_| settings.check_disk(limits, sandbox, jobs))
+        }
+    }
+    .map_err(said)?;
     Ok((settings, short))
 }
 
@@ -195,6 +215,14 @@ pub struct HostSetup {
     pub held_key: Option<crate::HeldKey>,
 }
 
+/// The folders besides the state folder on whose volumes jobs write, whose free space the budget watches too: the
+/// macOS store's and the job disks' own. None on a host with neither.
+fn also_written(policy: &ServePolicy) -> Vec<&Path> {
+    (policy.macos.iter().map(|macos| macos.store.as_path()))
+        .chain(policy.job_disks.iter().map(|disks| disks.dir.as_path()))
+        .collect()
+}
+
 /// Builds the machines and the service of this host, and finds what a Runner before left: records, vm-hosts,
 /// waiting job events. Nothing runs yet; [`Service::run`] starts it.
 ///
@@ -204,8 +232,8 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
     let state = &setup.state_dir;
     let system = |error: HostError| format!("{}: {error}", P::SYSTEM);
     cf_secret::private_dir(state).map_err(|error| format!("{}: {error}", state.display()))?;
-    let macos_store = setup.policy.macos.as_ref().map(|macos| macos.store.as_path());
-    let host = P::host(state, macos_store).map_err(system)?;
+    let job_disks = setup.policy.job_disks.clone();
+    let host = P::host(state, &also_written(&setup.policy)).map_err(system)?;
     let facts = host.facts().map_err(system)?;
     // A record of before another start of the host has no machine, so the start must be known.
     let boot =
@@ -240,7 +268,10 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
         setup.policy.trusted.is_some(),
         setup.sandbox.0,
         &setup.limits,
-        state_disk_bytes::<P>(state),
+        (
+            state_disk_bytes::<P>(state),
+            job_disks_bytes::<P>(job_disks.as_ref()),
+        ),
     )?;
     if let Some(short) = short {
         tracing::warn!(%short, "the disk settings leave a job's disk short");
@@ -259,7 +290,8 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
             }
             (Sandbox::Container, None) => return Err("a container host names its engine's socket".into()),
             (Sandbox::Vm, _) => P::vm_hosts(&setup.program, state)
-                .with_macos_store(setup.policy.macos.as_ref().map(|macos| macos.store.clone())),
+                .with_macos_store(setup.policy.macos.as_ref().map(|macos| macos.store.clone()))
+                .with_job_disks(job_disks),
         },
         settings,
         config,
@@ -294,4 +326,77 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
         held_key: setup.held_key,
     });
     Ok((machines, service))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cf_budget::GIB;
+
+    /// With job disks of their own, a job's disk is measured against their file system alone, and the free disk under
+    /// which no job starts against both: the state folder keeps its floor. Without them, or while their volume cannot
+    /// be measured (0), everything is measured against the state folder's as before.
+    #[test]
+    fn with_job_disks_a_jobs_disk_is_checked_against_their_volume_and_the_hold_against_both() {
+        let facts = This::host(Path::new("/"), &[])
+            .and_then(|host| host.facts())
+            .expect("facts");
+        let limits = Limits {
+            disk_hold_bytes: Some(3 * GIB),
+            disk_evict_bytes: Some(GIB),
+            job_disk_bytes: Some(6 * GIB),
+            ..Limits::default()
+        };
+        let checked = |disks: (u64, Option<u64>)| {
+            budget_settings::<This>(facts, Mode::Dedicated, false, Sandbox::Vm, &limits, disks).map(|_| ())
+        };
+        let refused = |disks: (u64, Option<u64>), words: &str| {
+            let error = checked(disks).expect_err(words);
+            assert!(error.contains(words), "{disks:?}: {error}");
+        };
+        // Off: the state folder's file system holds the job's disk, as before.
+        checked((100 * GIB, None)).expect("room for both");
+        refused((5 * GIB, None), "a job's disk of");
+        // A small own disk and a large volume: the job's disk fits on the volume.
+        checked((5 * GIB, Some(100 * GIB))).expect("the disk is on the volume");
+        refused((100 * GIB, Some(5 * GIB)), "a job's disk of");
+        // The hold holds for both.
+        refused((3 * GIB, Some(100 * GIB)), "no job would ever start");
+        refused((100 * GIB, Some(3 * GIB)), "no job would ever start");
+        // A volume not mounted (0) is not measured: the state folder's still is, and the vm-host refuses the job.
+        checked((5 * GIB, Some(0))).expect("nothing measured on the volume");
+        refused((3 * GIB, Some(0)), "no job would ever start");
+    }
+
+    /// A full job disks' volume holds new jobs and stops one as a full state folder does: the budget reads the less
+    /// free of the two. Without the setting, only the state folder's volume is read, as before. `/dev` stands for a
+    /// full volume: devfs has no free space.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_full_job_disks_volume_is_the_free_disk_the_budget_reads() {
+        let state = tempfile::tempdir().expect("state");
+        let free = |policy: &ServePolicy| {
+            This::host(state.path(), &also_written(policy))
+                .and_then(|mut host| host.read())
+                .expect("a reading")
+                .disk_free_bytes
+        };
+        let off = ServePolicy::default();
+        assert!(
+            also_written(&off).is_empty(),
+            "nothing more is watched without the setting"
+        );
+        assert!(free(&off) > 0, "the state folder's volume has room");
+        let on = ServePolicy {
+            job_disks: Some(cf_vmhost::JobDisks::new("/dev")),
+            ..ServePolicy::default()
+        };
+        assert_eq!(free(&on), 0, "the job disks' volume is full");
+        // A volume not there counts for nothing: the state folder's is read.
+        let gone = ServePolicy {
+            job_disks: Some(cf_vmhost::JobDisks::new("/Volumes/cf-test-not-mounted/jobs")),
+            ..ServePolicy::default()
+        };
+        assert!(free(&gone) > 0, "an unmounted volume blocks nothing");
+    }
 }

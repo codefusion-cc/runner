@@ -137,12 +137,12 @@ fn console(config: &Config) -> Result<Option<(String, Secret<String>)>, String> 
 }
 
 /// The budget's numbers on this host under the configuration: the defaults with what the file sets on top, checked
-/// against the state folder's file system of `disk_bytes` (0 checks nothing against it), with what its disk settings
+/// against the file systems of `disks` ([`disks_of`]; 0 checks nothing against one), with what its disk settings
 /// leave short of.
 fn budget_of(
     facts: HostFacts,
     config: &Config,
-    disk_bytes: u64,
+    disks: (u64, Option<u64>),
 ) -> Result<(Settings, Option<DiskShort>), String> {
     cf_daemon::budget_settings::<This>(
         facts,
@@ -150,7 +150,16 @@ fn budget_of(
         config.class == Class::Trusted,
         config.sandbox,
         &config.limits(),
-        disk_bytes,
+        disks,
+    )
+}
+
+/// The sizes of the file systems jobs write to under the configuration: the state folder's, and the job disks' own
+/// folder's when the file names one (0 while its volume is not mounted).
+fn disks_of(config: &Config) -> (u64, Option<u64>) {
+    (
+        state_disk_bytes::<This>(&config.state_dir),
+        cf_daemon::job_disks_bytes::<This>(config.job_disks().as_ref()),
     )
 }
 
@@ -162,10 +171,10 @@ fn startable(path: &Path) -> Result<Config, String> {
     let config = Config::load(path)?;
     #[cfg(target_os = "macos")]
     crate::config::check_beside_old_manager(&config, &home()?, &hostname())?;
-    let facts = This::host(Path::new("/"), None)
+    let facts = This::host(Path::new("/"), &[])
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM))?;
-    budget_of(facts, &config, state_disk_bytes::<This>(&config.state_dir))?;
+    budget_of(facts, &config, disks_of(&config))?;
     installed_image(&config)?;
     app(&config)?;
     console(&config)?;
@@ -318,6 +327,7 @@ fn service(
             first_labels: config.first_labels.clone(),
             trusted: config.trusted_policy(),
             macos: config.macos.as_ref().map(crate::config::MacOsConfig::settings),
+            job_disks: config.job_disks(),
         },
         console: console(config)?,
         stand_in: None,
@@ -729,7 +739,7 @@ pub fn enroll(config: &Path) -> Result<(), String> {
     if let Some(said) = This::keep_state(&config.state_dir) {
         eprintln!("note: {said}");
     }
-    let facts = This::host(&config.state_dir, None)
+    let facts = This::host(&config.state_dir, &[])
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM))?;
     let enrolled = runtime(1)?
@@ -769,8 +779,8 @@ pub fn enroll(config: &Path) -> Result<(), String> {
 /// What this host gives jobs under the configuration, as lines of `check`: the sizes it runs, with their CPUs, and
 /// how many of the commonest fit side by side ([`room_line`]); then the disk limits they run under ([`disk_line`]).
 fn room(config: &Config) -> Vec<Result<String, String>> {
-    let disk = state_disk_bytes::<This>(&config.state_dir);
-    let read = This::host(Path::new("/"), None)
+    let disk = disks_of(config);
+    let read = This::host(Path::new("/"), &[])
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM));
     let (facts, (settings, short)) = match read.and_then(|facts| Ok((facts, budget_of(facts, config, disk)?)))
@@ -791,12 +801,27 @@ fn room(config: &Config) -> Vec<Result<String, String>> {
     ]
 }
 
-/// [`room`]'s line of the disk limits on a state folder's file system of `disk_bytes` (0: not known), with what they
-/// leave short of.
-fn disk_line(settings: &Settings, disk_bytes: u64, short: Option<DiskShort>) -> String {
-    let disk = match disk_bytes {
-        0 => "the size of its file system cannot be read".to_string(),
-        bytes => format!("its file system has {}", gib(bytes)),
+/// [`room`]'s line of the disk limits on a state folder's file system of `disk_bytes` (0: not known), and the job
+/// disks' own one when they have one ([`disks_of`]), with what they leave short of.
+fn disk_line(
+    settings: &Settings,
+    (disk_bytes, job_disks_bytes): (u64, Option<u64>),
+    short: Option<DiskShort>,
+) -> String {
+    let size = |bytes| match bytes {
+        0 => "cannot be read".to_string(),
+        bytes => format!("has {}", gib(bytes)),
+    };
+    let disk = match job_disks_bytes {
+        None => match disk_bytes {
+            0 => "the size of its file system cannot be read".to_string(),
+            bytes => format!("its file system has {}", gib(bytes)),
+        },
+        Some(jobs) => format!(
+            "both file systems: the state folder's {}, the job disks' {}",
+            size(disk_bytes),
+            size(jobs)
+        ),
     };
     let line = format!(
         "no job starts under {} free disk, a job is stopped under {}, each job's disk is {}; {disk}",
@@ -884,12 +909,12 @@ fn memory_now(settings: &Settings, reading: &HostReading) -> String {
 
 /// What the host reads at this moment, as a line of `check`. A look, not something an install needs.
 fn now_line(config: &Config) -> String {
-    let read = This::host(Path::new("/"), None).and_then(|mut host| {
+    let read = This::host(Path::new("/"), &[]).and_then(|mut host| {
         let facts = host.facts()?;
         Ok((facts, host.read()?))
     });
     match read {
-        Ok((facts, reading)) => match budget_of(facts, config, 0) {
+        Ok((facts, reading)) => match budget_of(facts, config, (0, None)) {
             Ok((settings, _)) => memory_now(&settings, &reading),
             Err(error) => error,
         },
@@ -947,6 +972,7 @@ fn common_needs(config: &Config, program: &Path) -> Vec<Result<String, String>> 
         This::fit(program).map(|()| format!("{} can start machines", program.display())),
     ];
     lines.extend(room(config));
+    lines.extend(config.job_disks().map(|disks| job_disks_line(&disks)));
     // Right after the image: the engine must hold it too.
     if let Some(socket) = &config.engine {
         lines.insert(1, cf_vmm_oci::probe(socket, &config.image));
@@ -965,6 +991,33 @@ fn common_needs(config: &Config, program: &Path) -> Vec<Result<String, String>> 
     }
     lines.extend(config.trusted_policy().map(|policy| trusted_rules(&policy)));
     lines
+}
+
+/// Where Linux jobs' disks go when the file names their own folder, with the free space of its volume, or why no
+/// Linux job would run here now. Nothing is made: a folder not there yet the Runner makes.
+fn job_disks_line(disks: &cf_vmhost::JobDisks) -> Result<String, String> {
+    disks
+        .would_be_ready()
+        .map_err(|why| format!("Linux jobs' disks: {why}; no Linux job runs here until it is"))?;
+    let free = disks.measured(|folder| {
+        This::host(folder, &[])
+            .and_then(|mut host| host.read())
+            .ok()
+            .map(|reading| reading.disk_free_bytes)
+    });
+    let size = disks.measured(This::disk_bytes);
+    Ok(match (free, size) {
+        (Some(free), Some(size)) => format!(
+            "Linux jobs' disks in {}: its volume has {} free of {}",
+            disks.dir.display(),
+            gib(free),
+            gib(size)
+        ),
+        _ => format!(
+            "Linux jobs' disks in {}: the free space of its volume cannot be read",
+            disks.dir.display()
+        ),
+    })
 }
 
 /// What a trusted host runs, or why its rules refuse every job: an install waits for rules that hold, and a running
@@ -1012,9 +1065,11 @@ pub fn check(config: &Path, github: bool) -> Result<(), String> {
         // that runs leaves in the real one (machines, records, job events), and a look must change none of that.
         let scratch = crate::vm::Scratch::new("check")?;
         let github = looking(app_and_key(&config)?);
+        // Nor may it sweep the job disks' folder, whose jobs the scratch state folder does not know.
         let probe = Config {
             state_dir: scratch.path().to_path_buf(),
             console: None,
+            job_disk_dir: None,
             ..config.clone()
         };
         let (served, problems) = runtime(1)?.block_on(async {
@@ -1202,6 +1257,62 @@ pub fn uninstall(config: &Path, leave: bool, purge: bool) -> Result<(), String> 
 mod tests {
     use super::*;
     use cf_budget::Limits;
+
+    /// `check` says where Linux jobs' disks go and how free their volume is, or why no Linux job would run, and makes
+    /// nothing; the disk limits' line names both file systems. Without the setting, there is no such line and the
+    /// disk line reads as before.
+    #[test]
+    fn check_says_where_job_disks_go_with_their_volumes_free_space_or_why_not_and_makes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("a folder");
+        let root = std::fs::canonicalize(root.path()).expect("the folder itself");
+        let disks = cf_vmhost::JobDisks {
+            dir: root.join("jobs"),
+            volumes: root.join("Volumes"),
+        };
+        let line = job_disks_line(&disks).expect("a folder the Runner makes");
+        let start = format!("Linux jobs' disks in {}: its volume has ", disks.dir.display());
+        assert!(
+            line.starts_with(&start) && line.contains(" GiB free of ") && line.ends_with(" GiB"),
+            "{line}"
+        );
+        assert!(!disks.dir.exists(), "check made the folder");
+        std::fs::create_dir(&disks.dir).expect("a folder");
+        std::fs::set_permissions(&disks.dir, std::fs::Permissions::from_mode(0o777)).expect("open to all");
+        let why = job_disks_line(&disks).expect_err("others can write it");
+        assert!(
+            why.starts_with("Linux jobs' disks: ") && why.ends_with("; no Linux job runs here until it is"),
+            "{why}"
+        );
+        let gone = cf_vmhost::JobDisks {
+            dir: root.join("Volumes/External/jobs"),
+            volumes: root.join("Volumes"),
+        };
+        std::fs::create_dir_all(root.join("Volumes/External")).expect("a plain folder");
+        let why = job_disks_line(&gone).expect_err("no volume");
+        assert!(why.contains("of the job disks is not mounted"), "{why}");
+        assert!(!gone.dir.exists(), "check made a folder in the volume's place");
+
+        let settings = This::settings(
+            This::host(Path::new("/"), &[])
+                .and_then(|host| host.facts())
+                .expect("facts"),
+            cf_budget::Mode::Dedicated,
+            false,
+            cf_budget::Sandbox::Vm,
+        );
+        let off = disk_line(&settings, (10 * cf_budget::GIB, None), None);
+        assert!(off.ends_with("; its file system has 10.00 GiB"), "{off}");
+        let both = disk_line(&settings, (10 * cf_budget::GIB, Some(200 * cf_budget::GIB)), None);
+        assert!(
+            both.ends_with(
+                "; both file systems: the state folder's has 10.00 GiB, the job disks' has 200.00 GiB"
+            ),
+            "{both}"
+        );
+        let unread = disk_line(&settings, (10 * cf_budget::GIB, Some(0)), None);
+        assert!(unread.ends_with("the job disks' cannot be read"), "{unread}");
+    }
 
     /// [`end_on_signal`] on a thread, with `stop` set: whether the service was asked to end, and whether the program
     /// was ended, once the thread is done.
@@ -1425,13 +1536,13 @@ mod tests {
         let gib = cf_budget::GIB;
         here.write(&here.text("2026.10.1", ""));
         let file = here.file();
-        let facts = This::host(Path::new("/"), None)
+        let facts = This::host(Path::new("/"), &[])
             .and_then(|host| host.facts())
             .expect("facts");
         let budget = |more: &str| {
             here.write(&here.text("2026.10.1", more));
             let config = Config::load(&here.path).expect("a file");
-            budget_of(facts, &config, state_disk_bytes::<This>(&config.state_dir)).map(|(settings, _)| {
+            budget_of(facts, &config, disks_of(&config)).map(|(settings, _)| {
                 (
                     settings.disk_hold_bytes,
                     settings.disk_evict_bytes,

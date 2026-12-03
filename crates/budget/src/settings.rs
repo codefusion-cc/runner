@@ -211,14 +211,12 @@ pub enum SettingsError {
     },
     /// A disk limit no file system of this size ever meets: no job would start.
     #[error(
-        "the free disk under which no job starts, {hold_bytes} bytes, is not under the size of the file system of \
-         the state folder, {disk_bytes}: no job would ever start"
+        "the free disk under which no job starts, {hold_bytes} bytes, is not under the size of a file system jobs \
+         write to, {disk_bytes}: no job would ever start"
     )]
     DiskHoldOverDisk { hold_bytes: u64, disk_bytes: u64 },
     /// A job's disk larger than the file system it is on.
-    #[error(
-        "a job's disk of {job_bytes} bytes is larger than the file system of the state folder, {disk_bytes}"
-    )]
+    #[error("a job's disk of {job_bytes} bytes is larger than the file system it is on, {disk_bytes}")]
     JobDiskOverDisk { job_bytes: u64, disk_bytes: u64 },
 }
 
@@ -746,7 +744,7 @@ impl Settings {
         Ok(())
     }
 
-    /// These settings against the file system of the state folder, of `disk_bytes` (0 when the system will not
+    /// These settings against the file system jobs write to, of `disk_bytes` (0 when the system will not
     /// say, and then nothing is checked). Only what the owner set (`limits`) is refused, so a host on the defaults
     /// starts as it always did:
     ///

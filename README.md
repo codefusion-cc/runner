@@ -111,6 +111,18 @@ A configuration file says what the Mac is:
   job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped; 5, and never
   above `disk_hold_gb`, which lowers it when set alone) and `job_disk_gb` (each job's disk, 4 to 512; 40). A hold the
   file system can never meet, or a job's disk larger than it, is refused. `check` prints the disk line.
+- Optional, on a Mac whose own disk is small: `job_disk_dir` (`"/Volumes/External/codefusion-runner/jobs"`), the folder
+  Linux jobs' disks and their templates go in instead of `state_dir`. It must be absolute, without `..`, reached through
+  no link, on APFS (a job's disk is a free clone of its template), and this user's alone (`chmod 700`), on a volume that
+  does not ignore ownership, as external disks often do (`sudo diskutil enableOwnership /Volumes/External` turns that
+  off); the Runner makes it when the volume is there. It may not hold or be inside `state_dir` or the macOS store.
+  `job_disk_gb` is checked against that volume when the Runner starts with it mounted, and `disk_hold_gb` and
+  `disk_stop_gb` hold for both volumes: the free disk is the less free of the two. `install` refuses while the volume is
+  not there, since none of these checks can run. While the folder is not ready (the volume is not mounted, say), the
+  Runner runs but offers no Linux job, and the console's page says why; it looks again every 30 seconds and offers them
+  once the folder is back, with no restart. A job whose disk goes away with its volume ends as failed, with the reason
+  in its record and log, and its machine is stopped. `check` prints where the disks go and the volume's free space, or
+  why no Linux job would run. On Linux, put `state_dir` where the disks should go instead: the setting is refused there.
 - The file names where the console's token goes, so one that others can write is refused
   (`chmod go-w` it). Keep it in a folder that stays and is not `state_dir` (which `--purge` deletes): the agent
   reads it at every start.
@@ -167,9 +179,9 @@ the console's Add a machine shows, made for exactly this `machine`. Do not put i
 …` stays in the shell's history); a script hands it over on standard input from where it keeps it.
 
 The state folder (images, scratch disks, machine files, the Runner's copy) is marked as skipped by Time Machine, the way
-`tmutil addexclusion <folder>` does it, by the daemon at every start and by `enroll`, `install` and `image install`. A
-Mac that cannot set the mark logs a line and goes on. A cache folder the Runner makes later goes through
-`cf_host_macos::exclude_from_backup` as it is made.
+`tmutil addexclusion <folder>` does it, by the daemon at every start and by `enroll`, `install` and `image install`;
+so is `job_disk_dir`, by the daemon each time it finds the folder ready. A Mac that cannot set the mark logs a line and
+goes on. A cache folder the Runner makes later goes through `cf_host_macos::exclude_from_backup` as it is made.
 
 One Runner works over a state folder at a time: a second `daemon` over the same one ends at once and says so.
 

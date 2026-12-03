@@ -7384,9 +7384,171 @@ async fn macos_runner(rig: &mut Rig, store: &std::path::Path, volumes: &std::pat
                 max_jobs: 1,
             });
             config.macos_host = (volumes, Some("26.1".into()));
-            config.macos_answer = Duration::from_secs(2);
+            config.look_answer = Duration::from_secs(2);
         },
     )
+}
+
+/// A Runner whose Linux jobs' disks go in `disks`, beside the rig's own, whose pump is stopped: the test drives it.
+async fn job_disks_runner(rig: &mut Rig, disks: Option<cf_vmhost::JobDisks>) -> TestService {
+    rig.stop_pump().await;
+    service_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            None,
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        move |config| {
+            config.policy.job_disks = disks;
+            config.look_answer = Duration::from_secs(2);
+        },
+    )
+}
+
+/// Looks whether the job disks' folder is ready, and waits for the look's answer; whether one was due.
+fn looked_at_job_disks(service: &TestService) -> bool {
+    service
+        .look_at_job_disks()
+        .map(|look| look.join().expect("the look"))
+        .is_some()
+}
+
+/// The job disks' folder is not ready (its volume is not mounted, or others can write it): no Linux label set is
+/// offered and the report says why, not the log alone. Once the folder is fixed, the next look offers them again,
+/// without a restart, and the report no longer says it. Nothing is looked at more often than every 30 seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linux_jobs_are_offered_only_while_the_job_disks_folder_is_ready_and_the_report_says_why_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let root = tempfile::tempdir().expect("a folder");
+    let volumes = root.path().join("Volumes");
+    std::fs::create_dir_all(volumes.join("External")).expect("a plain folder in place of the volume");
+    let on_volume = cf_vmhost::JobDisks {
+        dir: volumes.join("External/codefusion-runner/jobs"),
+        volumes: volumes.clone(),
+    };
+    let runner = job_disks_runner(&mut rig, Some(on_volume.clone())).await;
+    assert!(looked_at_job_disks(&runner), "a look at start");
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "{:?}", runner.sets());
+    let said = runner.discovery_error().expect("said");
+    assert!(
+        said.contains(&format!(
+            "Linux jobs do not run here now: the volume {} of the job disks is not mounted",
+            volumes.join("External").display()
+        )),
+        "{said}"
+    );
+    assert!(
+        !on_volume.dir.exists(),
+        "nothing is made on the Mac's own disk in the volume's place"
+    );
+
+    // A folder others can write, off the volumes: still not ready.
+    let canonical = std::fs::canonicalize(root.path()).expect("the folder itself");
+    let open = cf_vmhost::JobDisks {
+        dir: canonical.join("internal/jobs"),
+        volumes,
+    };
+    std::fs::create_dir_all(&open.dir).expect("a folder");
+    std::fs::set_permissions(&open.dir, std::fs::Permissions::from_mode(0o777)).expect("open to all");
+    let runner = job_disks_runner(&mut rig, Some(open.clone())).await;
+    assert!(looked_at_job_disks(&runner));
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "a folder others can write was offered");
+    let said = runner.discovery_error().expect("said");
+    assert!(said.contains("Linux jobs do not run here now: "), "{said}");
+
+    // Fixed: offered at the next look, not before it is due.
+    std::fs::set_permissions(&open.dir, std::fs::Permissions::from_mode(0o700)).expect("this user's alone");
+    rig.later(Duration::from_secs(10));
+    assert!(!looked_at_job_disks(&runner), "looked at again within 30 seconds");
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "offered before the look");
+    rig.later(Duration::from_secs(21));
+    assert!(looked_at_job_disks(&runner));
+    runner.discover().await;
+    assert!(
+        runner
+            .sets()
+            .iter()
+            .any(|set| set.labels.contains(&"cf-2g".to_string())),
+        "a ready folder's Linux set was not offered: {:?}",
+        runner.sets()
+    );
+    assert_eq!(runner.discovery_error(), None);
+    assert!(open.run().is_dir() && open.scratch().is_dir(), "made by the look");
+    // Skipped by Time Machine, as the state folder is: every job rewrites its disk.
+    #[cfg(target_os = "macos")]
+    {
+        let mark = std::process::Command::new("/usr/bin/xattr")
+            .args(["-px", cf_host_macos::ATTRIBUTE])
+            .arg(&open.dir)
+            .output()
+            .expect("xattr runs");
+        assert!(
+            mark.status.success(),
+            "the job disks' folder carries no Time Machine mark"
+        );
+    }
+
+    // It goes away again: withdrawn at the next look.
+    std::fs::set_permissions(&open.dir, std::fs::Permissions::from_mode(0o770)).expect("open to the group");
+    rig.later(Duration::from_secs(31));
+    assert!(looked_at_job_disks(&runner));
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "a folder no longer ready kept its sets");
+    assert!(runner.discovery_error().is_some());
+}
+
+/// A look that cannot read GitHub still says why no Linux job runs: the owner who fixes GitHub would see no reason
+/// otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_cannot_read_github_still_says_the_job_disks_folder_is_not_ready() {
+    let mut rig = Rig::new(3).await;
+    let root = tempfile::tempdir().expect("a folder");
+    let volumes = root.path().join("Volumes");
+    let disks = cf_vmhost::JobDisks {
+        dir: volumes.join("External/jobs"),
+        volumes: volumes.clone(),
+    };
+    let runner = job_disks_runner(&mut rig, Some(disks)).await;
+    assert!(looked_at_job_disks(&runner));
+    rig.console.fail_next(1000, 503);
+    runner.discover().await;
+    let said = runner.discovery_error().expect("said");
+    assert!(said.starts_with("GitHub: "), "{said}");
+    assert!(
+        said.contains("Linux jobs do not run here now: the volume")
+            && said.contains("of the job disks is not mounted"),
+        "{said}"
+    );
+}
+
+/// Without a job disks' folder nothing is looked at, and the Linux label sets are offered as always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_job_disks_folder_nothing_is_looked_at_and_linux_jobs_are_offered_as_before() {
+    let mut rig = Rig::new(3).await;
+    let runner = job_disks_runner(&mut rig, None).await;
+    assert!(!looked_at_job_disks(&runner), "a look without a folder");
+    runner.discover().await;
+    assert!(
+        runner
+            .sets()
+            .iter()
+            .any(|set| set.labels.contains(&"cf-2g".to_string())),
+        "{:?}",
+        runner.sets()
+    );
+    assert_eq!(runner.discovery_error(), None);
 }
 
 /// Looks whether the Runner runs macOS jobs, and waits for the look's answer.

@@ -122,12 +122,13 @@ pub struct ServiceConfig {
     /// Where other volumes are mounted, and this Mac's macOS version: what decides whether the macOS store is there
     /// and its image runs here ([`cf_vmhost::macos::check`]).
     pub macos_host: (PathBuf, Option<String>),
-    /// How often whether this host runs macOS jobs is looked at again.
-    pub macos_every: Duration,
-    /// How long a look at the macOS store, on a thread of its own, may go without ending: macOS may hold every
-    /// open on the store's volume (a privacy prompt nobody answers at the Mac's screen, a disk that hangs). Past it
-    /// the store does not answer until the look ends. Well over a disk waking up or a left machine ended.
-    pub macos_answer: Duration,
+    /// How often the macOS store and the job disks' own folder are looked at again: whether this host runs macOS
+    /// jobs, and Linux jobs.
+    pub look_every: Duration,
+    /// How long a look at the macOS store or the job disks' folder, on a thread of its own, may go without ending:
+    /// macOS may hold every open on a volume (a privacy prompt nobody answers at the Mac's screen, a disk that hangs).
+    /// Past it the folder does not answer until the look ends. Well over a disk waking up or a left machine ended.
+    pub look_answer: Duration,
 }
 
 impl ServiceConfig {
@@ -165,8 +166,8 @@ impl ServiceConfig {
                 PathBuf::from(cf_vmhost::macos::VOLUMES),
                 cf_vmhost::macos::host_version(),
             ),
-            macos_every: Duration::from_secs(30),
-            macos_answer: Duration::from_secs(30),
+            look_every: Duration::from_secs(30),
+            look_answer: Duration::from_secs(30),
         }
     }
 }
@@ -418,7 +419,9 @@ struct Shared<H, V> {
     /// Whether the last look at the Docker check found Docker refused: a change reads the label sets again.
     docker_refused: AtomicBool,
     /// Whether this host runs macOS jobs, as last looked at ([`Service::look_at_macos`]).
-    macos: Mutex<MacOsLook>,
+    macos: Mutex<VolumeLook>,
+    /// Whether the job disks' own folder takes Linux jobs' disks, as last looked at ([`Service::look_at_job_disks`]).
+    job_disks: Mutex<VolumeLook>,
     /// The key the host still holds, and why it keeps it (for the report): none once taken out.
     held_key: Option<HeldKey>,
     key_kept: Mutex<Option<String>>,
@@ -493,21 +496,54 @@ const MAX_LABELS: usize = 30;
 /// How many repositories' queues are read at once.
 const QUEUE_READS: usize = 4;
 
-/// Whether this host runs macOS jobs, as last looked at.
+/// Whether this host runs the jobs a folder on another volume is for (the macOS store, the job disks' own folder), as
+/// last looked at.
 #[derive(Debug, Default)]
-struct MacOsLook {
+struct VolumeLook {
     /// When it was looked at.
     at: Option<SystemTime>,
-    /// The image a job runs (`v1 (macOS 26.1)`), or why none can.
+    /// What the jobs run with (`v1 (macOS 26.1)`), or why none can.
     found: Option<Result<String, String>>,
     /// When the look under way began on its thread: no other starts until it ends.
     under_way: Option<Instant>,
-    /// Whether the look under way has its answer: its own, once it ended, or that the store does not answer.
+    /// Whether the look under way has its answer: its own, once it ended, or that the folder does not answer.
     answered: bool,
 }
 
+/// What a look is of, for its thread and the log.
+struct LookOf {
+    /// What is looked at, in a message (`the macOS store`).
+    what: &'static str,
+    /// The thread's name.
+    thread: &'static str,
+    /// The log's line when the jobs run.
+    runs: &'static str,
+    /// The log's line when they do not.
+    not: &'static str,
+}
+
+/// The look at the macOS store.
+const MACOS_LOOK: LookOf = LookOf {
+    what: "the macOS store",
+    thread: "macos-look",
+    runs: "macOS jobs run here: cf-macos-gpu is offered",
+    not: "macOS jobs do not run here: cf-macos-gpu is not offered",
+};
+
+/// The look at the job disks' own folder.
+const JOB_DISKS_LOOK: LookOf = LookOf {
+    what: "the job disks' folder",
+    thread: "job-disks-look",
+    runs: "Linux jobs run here: their disks' folder is ready",
+    not: "Linux jobs do not run here: their disks' folder is not ready",
+};
+
+/// Why a folder on another volume may not answer.
+const HELD_BY_MACOS: &str = "macOS may be asking at this Mac's screen to let codefusion-runner reach the volume \
+                             (Privacy & Security, Files and Folders)";
+
 /// Ends the look under way when dropped, on any way out of the look's thread.
-struct LookEnds<'a>(&'a Mutex<MacOsLook>);
+struct LookEnds<'a>(&'a Mutex<VolumeLook>);
 
 impl Drop for LookEnds<'_> {
     fn drop(&mut self) {
@@ -518,24 +554,36 @@ impl Drop for LookEnds<'_> {
     }
 }
 
-impl MacOsLook {
+impl VolumeLook {
     /// Takes an answer of the look under way: whether it changed what the host offers. The log says when it does.
-    fn take(&mut self, found: Result<String, String>) -> bool {
+    fn take(&mut self, found: Result<String, String>, of: &LookOf) -> bool {
         self.answered = true;
         if self.found.as_ref() == Some(&found) {
             return false;
         }
         match &found {
-            Ok(image) => tracing::info!(%image, "macOS jobs run here: cf-macos-gpu is offered"),
-            Err(why) => tracing::warn!(%why, "macOS jobs do not run here: cf-macos-gpu is not offered"),
+            Ok(what) => tracing::info!(%what, "{}", of.runs),
+            Err(why) => tracing::warn!(%why, "{}", of.not),
         }
         self.found = Some(found);
         true
+    }
+
+    /// Why the jobs do not run: not looked at yet, or what the last look found missing. None while they run.
+    fn refused(&self) -> Option<String> {
+        match &self.found {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(why.clone()),
+            None => Some("not looked at yet".into()),
+        }
     }
 }
 
 /// Why a `cf-macos-gpu` label set is not offered: the report's `macosGpu` says what is missing.
 pub const MACOS_NOT_READY: &str = "macOS jobs do not run here now (see the report's macosGpu)";
+/// Why a Linux label set is not offered while the job disks' own folder is not ready: the report's discovery error
+/// says what is missing.
+const JOB_DISKS_NOT_READY: &str = "Linux jobs do not run here now";
 /// The longest reason the report gives for macOS jobs not running.
 const MACOS_WHY_MAX: usize = 300;
 
@@ -794,7 +842,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 looked: AtomicBool::new(false),
                 test_run: Mutex::new(None),
                 docker_refused: AtomicBool::new(false),
-                macos: Mutex::new(MacOsLook::default()),
+                macos: Mutex::new(VolumeLook::default()),
+                job_disks: Mutex::new(VolumeLook::default()),
                 key_kept: Mutex::new(match &parts.held_key {
                     Some(_) => Some(KEY_NOT_ASKED.to_string()),
                     None => app_key_said.map(|said| cut(said, KEY_KEPT_MAX)),
@@ -1142,7 +1191,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             Err(error) => {
                 // Nothing is known: everything stays as it is.
                 tracing::warn!(%error, "the App's installations could not be read");
-                *shared.discovery_error.lock().expect("discovery") = Some(format!("GitHub: {error}"));
+                *shared.discovery_error.lock().expect("discovery") =
+                    self.with_job_disks_refused(&[format!("GitHub: {error}")]);
                 shared.looked.store(true, Ordering::SeqCst);
                 return vec!["GitHub could not be asked for this host's scale sets".into()];
             }
@@ -1267,13 +1317,23 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         kept
     }
 
+    /// What the console's page says a look found wrong: `problems`, and why Linux sets are not served while the job
+    /// disks' folder is not ready, which is no problem the caller waits on. None when nothing is wrong.
+    fn with_job_disks_refused(&self, problems: &[String]) -> Option<String> {
+        let refused = self
+            .job_disks_refused()
+            .map(|why| format!("{JOB_DISKS_NOT_READY}: {why}"));
+        let said: Vec<String> = problems.iter().cloned().chain(refused).collect();
+        (!said.is_empty()).then(|| said.join("; "))
+    }
+
     /// Keeps what a look found wrong for the console, and logs it: `always`, or when it is news.
     fn say(&self, problems: Vec<String>, served: usize, always: bool) -> Vec<String> {
         let shared = &self.shared;
         shared.looked.store(true, Ordering::SeqCst);
         *shared.not_serving.lock().expect("not serving") = (served == 0 && problems.is_empty())
             .then(|| "the App is installed on no repository this host serves".to_string());
-        let said = (!problems.is_empty()).then(|| problems.join("; "));
+        let said = self.with_job_disks_refused(&problems);
         let before = std::mem::replace(
             &mut *shared.discovery_error.lock().expect("discovery"),
             said.clone(),
@@ -1496,6 +1556,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             if self.macos_refused().is_some() {
                 return Err(Some(MACOS_NOT_READY));
             }
+        }
+        if !set.macos_gpu() && self.job_disks_refused().is_some() {
+            // Not offered to GitHub while the job disks' folder takes no disk: its volume gone, or a folder others
+            // could change. The report's discovery error says why.
+            return Err(Some(JOB_DISKS_NOT_READY));
         }
         if set.docker() && self.docker_refused().is_some() {
             // Not offered to GitHub while the host's own check says its machines start no Docker daemon.
@@ -1893,8 +1958,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if !idle.is_empty() {
             Hosts::retire(machines, &repo, held::OWN, usize::MAX, &idle);
         }
-        // One at a time: a machine, a registration under way or one to remove waits for its end.
-        if machines.unsettled() > 0 || machines.coming() > 0 || shared.roster.active(&repo, held::OWN) > 0 {
+        // One at a time: a machine, a registration under way or one to remove waits for its end. None while the job
+        // disks' folder takes no disk: its job would fail there.
+        if machines.unsettled() > 0
+            || machines.coming() > 0
+            || shared.roster.active(&repo, held::OWN) > 0
+            || self.job_disks_refused().is_some()
+        {
             return;
         }
         let settings = machines.settings();
@@ -2600,7 +2670,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             // The console hands the run on to another machine.
             return Some((false, format!("never: {why}")));
         }
-        let busy = if self.update_under_way() {
+        let busy = if let Some(why) = self.job_disks_refused() {
+            // A volume that comes back takes runs again.
+            Some(format!("{JOB_DISKS_NOT_READY}: {why}"))
+        } else if self.update_under_way() {
             Some("an update is under way".to_string())
         } else if shared.applying.lock().expect("applying").under_way {
             Some("the Runner waits to start again on new settings".to_string())
@@ -2660,11 +2733,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// missing. None while it runs them.
     fn macos_refused(&self) -> Option<String> {
         self.shared.config.policy.macos.as_ref()?;
-        match &self.shared.macos.lock().expect("macos").found {
-            Some(Ok(_)) => None,
-            Some(Err(why)) => Some(why.clone()),
-            None => Some("not looked at yet".into()),
-        }
+        self.shared.macos.lock().expect("macos").refused()
+    }
+
+    /// Why no Linux job comes to this host now: its job disks' own folder not looked at yet, or what the last look
+    /// found wrong with it. None while it is ready, and on a host whose job disks are in the state folder.
+    fn job_disks_refused(&self) -> Option<String> {
+        self.shared.config.policy.job_disks.as_ref()?;
+        self.shared.job_disks.lock().expect("job disks").refused()
     }
 
     /// What the report says of macOS jobs: none on a host without macOS settings.
@@ -2688,36 +2764,90 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// Looks whether this host runs macOS jobs ([`cf_vmhost::macos::check`]): the store's volume mounted, the store
     /// there, its image installed, verified and no newer than this Mac. Each look, whatever the image, what macOS jobs
     /// whose vm-host is gone left is ended and removed first, so a machine left running holds none of Apple's two
-    /// places and no registration outlives its job. At most every [`ServiceConfig::macos_every`]; when the answer
-    /// changes, the label sets are read again and the log says why.
-    ///
-    /// The look has a thread of its own, which this returns, and the caller does not wait for it: macOS may hold an
-    /// open on the store's volume for good, and the loop that calls this also reports, looks at GitHub and ends on a
-    /// signal. A look with no answer [`ServiceConfig::macos_answer`] after it began is a store that does not answer,
-    /// which a call meanwhile says, and no other look starts until it ends.
+    /// places and no registration outlives its job. See [`Service::look_on_thread`] for when and how.
     pub fn look_at_macos(&self) -> Option<std::thread::JoinHandle<()>> {
-        let shared = &self.shared;
-        let settings = shared.config.policy.macos.as_ref()?;
-        let now = shared.clock.now();
-        let mut look = shared.macos.lock().expect("macos");
-        if let Some(began) = look.under_way {
-            let answer = shared.config.macos_answer;
-            if !look.answered && began.elapsed() >= answer {
-                let why = format!(
-                    "the macOS store {} does not answer within {answer:?}: macOS may be asking at this Mac's screen \
-                     to let codefusion-runner reach the volume (Privacy & Security, Files and Folders)",
-                    settings.store.display(),
-                );
-                if look.take(Err(why)) {
-                    shared.rediscover.notify_one();
+        let macos = self.shared.config.policy.macos.as_ref()?;
+        let settings = macos.clone();
+        self.look_on_thread(
+            |shared| &shared.macos,
+            &MACOS_LOOK,
+            &macos.store,
+            move |shared| {
+                // First, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones
+                // and its registration, which may hold one of Apple's two places; no macOS set is offered before
+                // they are gone. The sweep leaves a store that is not there or not this user's alone.
+                for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
+                    tracing::warn!(%said, "what a macOS job left");
                 }
+                let (volumes, host) = &shared.config.macos_host;
+                cf_vmhost::macos::check(&settings, volumes, host.as_deref())
+                    .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version))
+            },
+        )
+    }
+
+    /// Looks whether the job disks' own folder takes Linux jobs' disks now ([`cf_vmhost::JobDisks::ready`]): its
+    /// volume mounted, the folder there, this user's alone, on APFS. While it does not, no Linux label set is offered
+    /// and the report's discovery error says why; once it does again, they are, without a restart. Each look that
+    /// finds it ready marks it as skipped by Time Machine and removes what jobs whose vm-host is gone left there. See
+    /// [`Service::look_on_thread`] for when and how.
+    pub fn look_at_job_disks(&self) -> Option<std::thread::JoinHandle<()>> {
+        let job_disks = self.shared.config.policy.job_disks.as_ref()?;
+        let disks = job_disks.clone();
+        self.look_on_thread(
+            |shared| &shared.job_disks,
+            &JOB_DISKS_LOOK,
+            &job_disks.dir,
+            move |shared| {
+                disks.ready()?;
+                // Skipped by Time Machine, as the state folder is: every job rewrites its disk.
+                #[cfg(target_os = "macos")]
+                if let Err(error) = cf_host_macos::exclude_from_backup(&disks.dir) {
+                    tracing::warn!(%error, folder = %disks.dir.display(), "the job disks' folder stays in Time Machine's backups");
+                }
+                for said in shared.machines.vms().sweep_job_disks() {
+                    tracing::warn!(%said, "what a Linux job left");
+                }
+                Ok(disks.dir.display().to_string())
+            },
+        )
+    }
+
+    /// A look of `which` with `work` on a thread of its own, which this returns, when one is due: at most every
+    /// [`ServiceConfig::look_every`]. When the answer changes, the label sets are read again and the log says why.
+    ///
+    /// The caller does not wait for the thread: macOS may hold an open on a volume for good, and the loop that calls
+    /// this also reports, looks at GitHub and ends on a signal. A look with no answer
+    /// [`ServiceConfig::look_answer`] after it began is a `folder` that does not answer, which a call
+    /// meanwhile says, and no other look starts until it ends.
+    fn look_on_thread(
+        &self,
+        which: fn(&Shared<H, V>) -> &Mutex<VolumeLook>,
+        of: &'static LookOf,
+        folder: &Path,
+        work: impl FnOnce(&Shared<H, V>) -> Result<String, String> + Send + 'static,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        let mut look = which(shared).lock().expect("look");
+        if let Some(began) = look.under_way {
+            let answer = shared.config.look_answer;
+            let silent = || {
+                format!(
+                    "{} {} does not answer within {answer:?}: {HELD_BY_MACOS}",
+                    of.what,
+                    folder.display()
+                )
+            };
+            if !look.answered && began.elapsed() >= answer && look.take(Err(silent()), of) {
+                shared.rediscover.notify_one();
             }
             return None;
         }
         if look
             .at
             .and_then(|at| now.duration_since(at).ok())
-            .is_some_and(|since| since < shared.config.macos_every)
+            .is_some_and(|since| since < shared.config.look_every)
         {
             return None;
         }
@@ -2726,39 +2856,25 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         look.answered = false;
         drop(look);
         let looking = Arc::clone(shared);
-        let settings = settings.clone();
-        let spawned = std::thread::Builder::new()
-            .name("macos-look".into())
-            .spawn(move || {
-                let shared = &*looking;
-                // However the thread ends, a panic included, the look is no longer under way: the next one starts.
-                let _ended = LookEnds(&shared.macos);
-                let (volumes, host) = &shared.config.macos_host;
-                let found = std::panic::catch_unwind(|| {
-                    // First, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones
-                    // and its registration, which may hold one of Apple's two places; no macOS set is offered before
-                    // they are gone. The sweep leaves a store that is not there or not this user's alone.
-                    for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
-                        tracing::warn!(%said, "what a macOS job left");
-                    }
-                    cf_vmhost::macos::check(&settings, volumes, host.as_deref())
-                        .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version))
-                })
-                .unwrap_or_else(|_| {
-                    Err("the look at the macOS store failed: see the Runner's log".to_string())
-                });
-                if shared.macos.lock().expect("macos").take(found) {
-                    shared.rediscover.notify_one();
-                }
-            });
+        let spawned = std::thread::Builder::new().name(of.thread.into()).spawn(move || {
+            let shared = &*looking;
+            // However the thread ends, a panic included, the look is no longer under way: the next one starts.
+            let _ended = LookEnds(which(shared));
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(shared)))
+                .unwrap_or_else(|_| Err(format!("the look at {} failed: see the Runner's log", of.what)));
+            if which(shared).lock().expect("look").take(found, of) {
+                shared.rediscover.notify_one();
+            }
+        });
         match spawned {
             Ok(thread) => Some(thread),
             Err(error) => {
-                let mut look = shared.macos.lock().expect("macos");
+                let mut look = which(shared).lock().expect("look");
                 look.under_way = None;
-                if look.take(Err(format!(
-                    "the macOS store is not looked at: no thread ({error})"
-                ))) {
+                if look.take(
+                    Err(format!("{} is not looked at: no thread ({error})", of.what)),
+                    of,
+                ) {
                     shared.rediscover.notify_one();
                 }
                 None
@@ -2784,7 +2900,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             shared.rediscover.notify_one();
         }
         // A trusted host gives no job Docker, so it has nothing to check.
+        // Nor while the job disks' folder takes no disk: the check's machine would fail for that, not for Docker.
         if shared.config.policy.trusted.is_some()
+            || self.job_disks_refused().is_some()
             || machines.probing()
             || self.restart_requested()
             || self.update_under_way()
@@ -3123,9 +3241,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             }
         });
         // The looks at GitHub go on beside the loop: one that waits on GitHub holds up no report and no stop.
-        // Before the first look at GitHub: no macOS set is offered before the store is known to be there, and what
-        // macOS jobs of a Runner before left is gone.
+        // Before the first look at GitHub: no macOS set is offered before the store is known to be there, nor a Linux
+        // one before the job disks' folder is, and what jobs of a Runner before left there is gone.
         self.look_at_macos();
+        self.look_at_job_disks();
         let (looks_stop, looking) = cf_scaleset::shutdown();
         let looks = tokio::spawn(self.handle().look_now_and_then(looking));
         let mut sweep = tokio::time::interval(config.sweep_every);
@@ -3153,6 +3272,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     let snapshot = self.look_at_holds();
                     self.look_at_docker();
                     self.look_at_macos();
+                    self.look_at_job_disks();
                     self.watch_stall(&self.sets(), &snapshot);
                     if self.has_news() {
                         let next = self.report().await;

@@ -1,11 +1,9 @@
 //! Whether this host can run a macOS job now, which decides whether it offers `cf-macos-gpu` at all.
 
 use super::store::{MacStore, Manifest, not_newer_than_host};
+use crate::volume::volume_mounted;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Component, Path, PathBuf};
-
-/// Where macOS mounts other volumes.
-pub const VOLUMES: &str = "/Volumes";
+use std::path::{Path, PathBuf};
 
 /// Apple lets a Mac run at most this many macOS machines at once.
 pub const APPLE_LIMIT: usize = 2;
@@ -22,37 +20,6 @@ pub struct MacOsSettings {
     pub image_sha256: String,
     /// How many macOS machines run at once: 1 or 2.
     pub max_jobs: usize,
-}
-
-/// The volume a path is on when it is under `volumes` (`/Volumes/<name>`), which must be mounted for the path to
-/// be what it says; `None` for a path on the Mac's own disk.
-fn volume_of(path: &Path, volumes: &Path) -> Option<PathBuf> {
-    let rest = path.strip_prefix(volumes).ok()?;
-    match rest.components().next()? {
-        Component::Normal(name) => Some(volumes.join(name)),
-        _ => None,
-    }
-}
-
-/// Whether the volume a path is on is mounted: a folder under `volumes` that is a file system of its own. A plain
-/// folder there is what is left when a volume is not mounted, and writing into it fills the Mac's own disk.
-pub fn volume_mounted(path: &Path, volumes: &Path) -> Result<(), String> {
-    let Some(volume) = volume_of(path, volumes) else {
-        return Ok(());
-    };
-    let not = || {
-        format!(
-            "the volume {} of the macOS store is not mounted",
-            volume.display()
-        )
-    };
-    let (Ok(found), Ok(parent)) = (std::fs::metadata(&volume), std::fs::metadata(volumes)) else {
-        return Err(not());
-    };
-    if !found.is_dir() || found.dev() == parent.dev() {
-        return Err(not());
-    }
-    Ok(())
 }
 
 /// Whether the store is there and a folder of this user's alone (0700): what is in it may be trusted, an image to
@@ -75,7 +42,7 @@ pub(crate) fn store_private(store: &Path) -> Result<(), String> {
 /// there and the Runner user's alone (0700), the image is installed and verified with the manifest the settings
 /// name, and its macOS is no newer than `host`'s. The error says what is missing, in words for the console.
 pub fn check(settings: &MacOsSettings, volumes: &Path, host: Option<&str>) -> Result<Manifest, String> {
-    volume_mounted(&settings.store, volumes)?;
+    volume_mounted(&settings.store, volumes, "the macOS store")?;
     let store = MacStore::new(&settings.store);
     store_private(&settings.store)?;
     let manifest = store.installed_as(&settings.image, &settings.image_sha256)?;

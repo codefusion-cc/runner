@@ -97,6 +97,9 @@ pub struct ServePolicy {
     pub trusted: Option<cf_trusted::Policy>,
     /// The macOS settings (`cf-macos-gpu`): none on a host that runs no macOS job.
     pub macos: Option<cf_vmhost::macos::MacOsSettings>,
+    /// Where Linux jobs' disks go when not in the state folder (`job_disk_dir`): while that folder is not ready, no
+    /// Linux job is served.
+    pub job_disks: Option<cf_vmhost::JobDisks>,
 }
 
 impl Default for ServePolicy {
@@ -111,6 +114,7 @@ impl Default for ServePolicy {
             first_labels: Vec::new(),
             trusted: None,
             macos: None,
+            job_disks: None,
         }
     }
 }

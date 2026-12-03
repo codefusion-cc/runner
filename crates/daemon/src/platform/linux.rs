@@ -37,8 +37,8 @@ impl Platform for Linux {
     const SYSTEM: &'static str = "Linux";
     const SERVICE_LOG: &'static str = "systemd.log";
 
-    /// `also` is for the macOS store, which a Linux host never has.
-    fn host(state_dir: &Path, _also: Option<&Path>) -> Result<LinuxHost, HostError> {
+    /// `also` is for the macOS store and the job disks' own folder, which a Linux host never has.
+    fn host(state_dir: &Path, _also: &[&Path]) -> Result<LinuxHost, HostError> {
         LinuxHost::new(state_dir)
     }
 

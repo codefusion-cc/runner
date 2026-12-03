@@ -107,9 +107,9 @@ pub struct Config {
     /// defaults (all but two on a host of its own). The sizes' vCPUs follow it unless `vcpus` names them.
     #[serde(default)]
     pub ci_cpus: Option<u32>,
-    /// The free disk under which no job starts, in GB of 2^30 bytes (`3`), at the file system of the state folder:
-    /// at least 1 and under the file system's size. Left out for 25. Set alone, it also lowers `disk_stop_gb` to
-    /// itself when that is higher.
+    /// The free disk under which no job starts, in GB of 2^30 bytes (`3`), at the file system of the state folder
+    /// and at that of `job_disk_dir` when it is set: at least 1 and under each file system's size. Left out for 25.
+    /// Set alone, it also lowers `disk_stop_gb` to itself when that is higher.
     #[serde(default)]
     pub disk_hold_gb: Option<serde_json::Number>,
     /// The free disk under which the job that wrote the most is stopped, in GB: at least 1 and no more than
@@ -117,10 +117,18 @@ pub struct Config {
     #[serde(default)]
     pub disk_stop_gb: Option<serde_json::Number>,
     /// The size of each job's disk, in GB: a machine's scratch disk, or the most a container writes into its layer
-    /// (the engine's `StorageOpt` size where it bounds one). 4 to 512 and no larger than the file system of the state
-    /// folder; left out for 40.
+    /// (the engine's `StorageOpt` size where it bounds one). 4 to 512 and no larger than the file system the disks
+    /// are on: the state folder's, or `job_disk_dir`'s; left out for 40.
     #[serde(default)]
     pub job_disk_gb: Option<serde_json::Number>,
+    /// The folder Linux jobs' disks and their templates go in, instead of the state folder: absolute, on an APFS
+    /// volume (`/Volumes/External/codefusion-runner/jobs`), through no link, and writable by this user alone. For a
+    /// Mac whose own disk is small. Only on a Mac whose jobs have machines; on Linux, put `state_dir` where the disks
+    /// should go. While the folder is not ready (its volume not mounted, say), no Linux job runs here and the
+    /// console says why; a job whose disk goes away with its volume ends as failed. Left out, the disks stay in the
+    /// state folder.
+    #[serde(default)]
+    pub job_disk_dir: Option<PathBuf>,
     /// vCPUs of a machine of each size named, by its label (`{"cf-4g": 3}`), 1 to 64 and no more than CI may use;
     /// the sizes left out keep the host's defaults.
     #[serde(default)]
@@ -207,12 +215,7 @@ impl MacOsConfig {
     }
 
     fn check(&self) -> Result<(), String> {
-        if !self.store.is_absolute()
-            || self
-                .store
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-        {
+        if !plain_absolute(&self.store) {
             return Err(format!(
                 "macos.store: `{}` is not an absolute path without `..`",
                 self.store.display()
@@ -474,7 +477,47 @@ impl Config {
         }
         self.check_sandbox()?;
         self.check_macos()?;
+        self.check_job_disk_dir()?;
         self.check_class()
+    }
+
+    /// Where Linux jobs' disks go when not in the state folder: a folder of their own on a Mac whose jobs have
+    /// machines, apart from the state folder and the macOS store. Whether it is ready is looked at as the Runner runs.
+    fn check_job_disk_dir(&self) -> Result<(), String> {
+        let Some(dir) = &self.job_disk_dir else {
+            return Ok(());
+        };
+        if !plain_absolute(dir) {
+            return Err(format!(
+                "job_disk_dir: `{}` is not an absolute path without `..`",
+                dir.display()
+            ));
+        }
+        if cfg!(not(target_os = "macos")) {
+            return Err(
+                "job_disk_dir: on Linux, put `state_dir` where the jobs' disks should go and leave this out"
+                    .into(),
+            );
+        }
+        if self.sandbox == Sandbox::Container {
+            return Err("job_disk_dir: a container host gives its jobs no disks".into());
+        }
+        let clash = |other: &Path| dir.starts_with(other) || other.starts_with(dir);
+        if clash(&self.state_dir) {
+            return Err(format!(
+                "job_disk_dir: `{}` and the state folder may not hold each other; leave it out to keep the disks there",
+                dir.display()
+            ));
+        }
+        if let Some(macos) = &self.macos
+            && clash(&macos.store)
+        {
+            return Err(format!(
+                "job_disk_dir: `{}` and the macOS store may not hold each other",
+                dir.display()
+            ));
+        }
+        Ok(())
     }
 
     /// What macOS jobs need: their settings, a Mac whose jobs have machines, and no trusted class.
@@ -628,6 +671,11 @@ impl Config {
         Duration::from_secs(self.deadline_minutes * 60)
     }
 
+    /// The job disks' own folder ([`Config::job_disk_dir`]), when the file names one.
+    pub fn job_disks(&self) -> Option<cf_vmhost::JobDisks> {
+        self.job_disk_dir.clone().map(cf_vmhost::JobDisks::new)
+    }
+
     /// Where the records of machines are kept.
     pub fn records(&self) -> PathBuf {
         cf_daemon::records_dir(&self.state_dir)
@@ -721,6 +769,14 @@ const CI_MEMORY_GB_MAX: f64 = 4096.0;
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
+/// An absolute path that goes through no `..`.
+fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+}
+
 fn gb_bytes(gb: Option<&serde_json::Number>) -> Option<u64> {
     // In range by the check: a finite number above 0 and at most DISK_GB_MAX, far inside a u64.
     gb.and_then(serde_json::Number::as_f64)
@@ -1017,6 +1073,85 @@ mod tests {
         // `dedicated` is read on both, and a word it does not know is refused on both.
         assert_eq!(with(|_| ()).map(|c| c.mode()), Ok(Mode::Dedicated));
         assert!(with(|v| v["use"] = "sometimes".into()).is_err());
+    }
+
+    /// Left out, the disks stay in the state folder and nothing names another folder. Set, it is a folder of its own
+    /// on a Mac whose jobs have machines, which an external volume may hold; never relative, through `..`, the state
+    /// folder or the macOS store, nor on Linux or a container host.
+    #[test]
+    fn a_job_disk_dir_is_optional_and_a_folder_of_its_own_on_a_mac_whose_jobs_have_machines() {
+        let off = with(|_| ()).expect("none");
+        assert_eq!((off.job_disk_dir.as_deref(), off.job_disks()), (None, None));
+        let jobs = "/Volumes/External/codefusion-runner/jobs";
+        let set = with(|v| v["job_disk_dir"] = jobs.into());
+        let refused = |change: &dyn Fn(&mut serde_json::Value), words: &str| {
+            let error = with(|v| change(v)).expect_err(words);
+            assert!(
+                error.starts_with("job_disk_dir:") && error.contains(words),
+                "{error} does not say {words}"
+            );
+        };
+        refused(
+            &|v| v["job_disk_dir"] = "jobs".into(),
+            "absolute path without `..`",
+        );
+        refused(&|v| v["job_disk_dir"] = "".into(), "absolute path without `..`");
+        refused(
+            &|v| v["job_disk_dir"] = "/Volumes/External/../Users/someone/jobs".into(),
+            "absolute path without `..`",
+        );
+        if cfg!(not(target_os = "macos")) {
+            assert!(
+                set.expect_err("Linux")
+                    .contains("on Linux, put `state_dir` where"),
+                "Linux moves the state folder instead"
+            );
+            return;
+        }
+        let set = set.expect("an external volume");
+        assert_eq!(set.job_disk_dir.as_deref(), Some(Path::new(jobs)));
+        assert_eq!(set.job_disks(), Some(cf_vmhost::JobDisks::new(jobs)));
+        let state = "/Users/someone/Library/Application Support/CodeFusion Runner";
+        refused(
+            &|v| v["job_disk_dir"] = state.into(),
+            "the state folder may not hold each other",
+        );
+        refused(
+            &|v| v["job_disk_dir"] = format!("{state}/jobs").into(),
+            "the state folder may not hold each other",
+        );
+        refused(
+            &|v| v["job_disk_dir"] = "/Users/someone/Library".into(),
+            "the state folder may not hold each other",
+        );
+        // A name that only starts like the state folder's is another folder.
+        with(|v| v["job_disk_dir"] = format!("{state} jobs").into()).expect("another folder");
+        refused(
+            &|v| {
+                macos(v);
+                v["job_disk_dir"] = "/Volumes/External/codefusion-runner/macos/jobs".into();
+            },
+            "the macOS store may not hold each other",
+        );
+        refused(
+            &|v| {
+                macos(v);
+                v["job_disk_dir"] = "/Volumes/External/codefusion-runner".into();
+            },
+            "the macOS store may not hold each other",
+        );
+        with(|v| {
+            macos(v);
+            v["job_disk_dir"] = jobs.into();
+        })
+        .expect("beside the store");
+        refused(
+            &|v| {
+                container(v);
+                v["job_disk_dir"] = jobs.into();
+            },
+            "a container host gives its jobs no disks",
+        );
     }
 
     #[test]

@@ -29,12 +29,10 @@ impl Platform for Mac {
     const SYSTEM: &'static str = "macOS";
     const SERVICE_LOG: &'static str = "launchd.log";
 
-    fn host(state_dir: &Path, also: Option<&Path>) -> Result<MacHost, HostError> {
-        let host = MacHost::new(state_dir)?;
-        Ok(match also {
-            Some(folder) => host.also_watching(folder),
-            None => host,
-        })
+    fn host(state_dir: &Path, also: &[&Path]) -> Result<MacHost, HostError> {
+        Ok(also.iter().fold(MacHost::new(state_dir)?, |host, folder| {
+            host.also_watching(folder)
+        }))
     }
 
     fn settings(facts: HostFacts, mode: Mode, trusted: bool, sandbox: Sandbox) -> Settings {

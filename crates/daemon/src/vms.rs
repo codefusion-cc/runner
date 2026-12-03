@@ -69,6 +69,13 @@ pub trait Vms: Send + Sync {
     /// Removes, now and then, what vm-hosts that are gone left outside the state folder: a container engine's
     /// containers and networks. Asked at every tick; it never waits on what it asks.
     fn tidy(&self) {}
+
+    /// Removes what jobs whose vm-host is gone left in the job disks' own folder ([`cf_vmhost::sweep_job_disks`]),
+    /// and says what, a line each. Nothing where job disks are in the state folder. It may wait on the folder's
+    /// volume, so it is asked on a thread of its own.
+    fn sweep_job_disks(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// How often the engine is swept for what dead vm-hosts left. Each sweep is a call to the engine, which a rootless
@@ -142,6 +149,14 @@ impl VmHosts {
         }
     }
 
+    /// The same vm-hosts, whose Linux jobs have their folder and disk in `job_disks` in place of the state folder.
+    pub fn with_job_disks(self, job_disks: Option<cf_vmhost::JobDisks>) -> VmHosts {
+        VmHosts {
+            layout: self.layout.with_job_disks(job_disks),
+            ..self
+        }
+    }
+
     /// The same vm-hosts, whose macOS jobs keep their machines' files in this store.
     pub fn with_macos_store(self, store: Option<PathBuf>) -> VmHosts {
         VmHosts {
@@ -200,6 +215,9 @@ impl VmHosts {
             }
         };
         command.arg("vm").arg("--state-dir").arg(&self.state_dir);
+        if let Some(disks) = self.layout.job_disks() {
+            command.arg("--job-disk-dir").arg(&disks.dir);
+        }
         if let Some((socket, machine)) = &self.engine {
             command.arg("--engine").arg(socket).arg("--machine").arg(machine);
         }
@@ -220,10 +238,6 @@ impl VmHosts {
             })
     }
 
-    fn spawned(&self, job: &str) -> PathBuf {
-        self.layout.run().join(format!("{job}.pid"))
-    }
-
     /// Writes down the process a job's vm-host was started as.
     fn note(&self, job: &str, pid: u32) -> std::io::Result<()> {
         cf_secret::private_dir(&self.layout.run())?;
@@ -233,7 +247,7 @@ impl VmHosts {
             mark: This::process(pid).and_then(|process| process.mark),
         };
         let spawned = serde_json::to_vec(&spawned).map_err(std::io::Error::other)?;
-        cf_secret::replace_private(&self.spawned(job), &spawned)
+        cf_secret::replace_private(&self.layout.spawned(job), &spawned)
     }
 
     /// The vm-host a Runner before started for the job and wrote down, when its process is still that one.
@@ -245,7 +259,7 @@ impl VmHosts {
 
     /// What was written down of the job's vm-host when it was started.
     fn note_of(&self, job: &str) -> Option<Spawned> {
-        serde_json::from_slice(&std::fs::read(self.spawned(job)).ok()?).ok()
+        serde_json::from_slice(&std::fs::read(self.layout.spawned(job)).ok()?).ok()
     }
 
     /// Whether the process `pid` that the job's state names is its vm-host: by the start written down for that
@@ -369,7 +383,7 @@ impl Vms for VmHosts {
         if let Err(error) = written {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(self.spawned(&request.job));
+            let _ = std::fs::remove_file(self.layout.spawned(&request.job));
             return Err(error);
         }
         // The vm-host is a session of its own and ends in its own time: only its exit is collected, on a thread
@@ -479,6 +493,10 @@ impl Vms for VmHosts {
         jobs
     }
 
+    fn sweep_job_disks(&self) -> Vec<String> {
+        cf_vmhost::sweep_job_disks(&self.layout)
+    }
+
     fn clean(&self, job: &str) {
         // A macOS job's machine runs apart from its vm-host, and its folder holds the job's registration.
         if let Some(store) = &self.macos_store {
@@ -487,9 +505,12 @@ impl Vms for VmHosts {
             }
         }
         let _ = std::fs::remove_file(self.layout.socket(job));
-        let _ = std::fs::remove_dir_all(self.layout.job_dir(job));
+        // A job's vm-host of before `job_disk_dir` was set made its folder, disk and all, in the state folder.
+        for dir in [self.layout.job_dir(job), self.layout.state_job_dir(job)] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         let _ = std::fs::remove_file(self.layout.state(job));
-        let _ = std::fs::remove_file(self.spawned(job));
+        let _ = std::fs::remove_file(self.layout.spawned(job));
         self.exited.lock().expect("exited").remove(job);
     }
 
@@ -742,7 +763,7 @@ mod tests {
         assert_eq!(vms.noted("j1"), Some(vm_host.id()));
         // A note that names another start of that number names no process to end.
         std::fs::write(
-            vms.spawned("j2"),
+            vms.layout.spawned("j2"),
             serde_json::to_vec(&Spawned {
                 pid: vm_host.id(),
                 at: now_s(),
@@ -1026,13 +1047,13 @@ mod tests {
         let vms = VmHosts::new(hanging(folder.path()), folder.path().join("state"));
         vms.start(&request("j1")).expect("started");
         let noted: Spawned =
-            serde_json::from_slice(&std::fs::read(vms.spawned("j1")).expect("a note")).expect("json");
+            serde_json::from_slice(&std::fs::read(vms.layout.spawned("j1")).expect("a note")).expect("json");
         assert_eq!(
             Some(&noted.pid),
             vms.children.lock().expect("children").get("j1"),
             "the note names the vm-host"
         );
-        let mode = std::fs::metadata(vms.spawned("j1"))
+        let mode = std::fs::metadata(vms.layout.spawned("j1"))
             .expect("the note")
             .permissions()
             .mode();
@@ -1052,9 +1073,68 @@ mod tests {
             Seen::Exited
         )));
         vms.clean("j1");
-        assert!(!vms.spawned("j1").exists());
+        assert!(!vms.layout.spawned("j1").exists());
         assert!(!left.exists(), "the machine's folder and its disk are gone");
         assert_eq!(vms.jobs(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn with_job_disks_each_vm_host_is_told_where_and_a_jobs_folder_there_goes_with_the_job() {
+        let folder = tempfile::tempdir().expect("folder");
+        let state = folder.path().join("state");
+        let args = |vms: &VmHosts| -> Vec<String> {
+            vms.command("j1")
+                .expect("a command")
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let off = VmHosts::new(SLEEP, &state);
+        let state_arg = state.display().to_string();
+        assert_eq!(args(&off), ["vm", "--state-dir", state_arg.as_str()]);
+        assert_eq!(
+            off.clone().with_job_disks(None).layout,
+            off.layout,
+            "off changes nothing"
+        );
+
+        let disks = cf_vmhost::JobDisks {
+            dir: folder.path().join("jobs"),
+            volumes: folder.path().join("Volumes"),
+        };
+        let on = VmHosts::new(SLEEP, &state).with_job_disks(Some(disks.clone()));
+        let jobs_arg = disks.dir.display().to_string();
+        assert_eq!(
+            args(&on),
+            [
+                "vm",
+                "--state-dir",
+                state_arg.as_str(),
+                "--job-disk-dir",
+                jobs_arg.as_str()
+            ]
+        );
+        let left = disks.run().join("j1");
+        std::fs::create_dir_all(&left).expect("the job's folder");
+        std::fs::write(left.join("scratch.img"), b"the job's disk").expect("a disk");
+        on.clean("j1");
+        assert!(
+            !left.exists(),
+            "the job's folder in the job disks went with the job"
+        );
+
+        // A job whose vm-host ran before the setting left its folder and disk in the state folder: the job is still
+        // found there, and its folder goes with it too.
+        let before = on.layout.run().join("j2");
+        std::fs::create_dir_all(&before).expect("the job's folder of before");
+        std::fs::write(before.join("scratch.img"), b"the job's disk").expect("a disk");
+        assert_eq!(on.jobs(), ["j2"]);
+        on.clean("j2");
+        assert!(
+            !before.exists(),
+            "the job's folder of before stayed in the state folder"
+        );
+        assert_eq!(on.jobs(), Vec::<String>::new());
     }
 
     #[test]
@@ -1087,7 +1167,7 @@ mod tests {
         let long_ago = now_s() - 3600;
         write_state(&vms, &state("j1", later.id(), long_ago));
         std::fs::write(
-            vms.spawned("j2"),
+            vms.layout.spawned("j2"),
             serde_json::to_vec(&Spawned {
                 pid: later.id(),
                 at: long_ago,
@@ -1125,7 +1205,7 @@ mod tests {
         vms.kill("j1");
         std::fs::remove_file(vms.layout.state("j1")).expect("the state");
         std::fs::write(
-            vms.spawned("j1"),
+            vms.layout.spawned("j1"),
             serde_json::to_vec(&Spawned {
                 pid: me,
                 at: now_s(),
