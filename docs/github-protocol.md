@@ -70,6 +70,16 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
 
 ## What follows for the Runner
 
+- A scale set has one message session at a time, and GitHub refuses another (409, `RunnerScaleSetSessionExistsException`,
+  the console's `session_exists`) until the open one is deleted or dropped, which GitHub does some 25 minutes after its
+  last poll (seen 2026-12-05 on a remade VM). The service names a session only by its id: there is no call that lists a
+  scale set's sessions or replaces one, and the `ownerName` an opening sends lets no owner take its own over (GitHub's
+  client, actions/scaleset `session_client.go`, has only `POST /sessions`, `PATCH` and `DELETE /sessions/{id}`). So the
+  Runner ends its sessions when it stops, all at once and within `SESSIONS_END_WITHIN`, records each open one in the
+  state folder (`crates/daemon/src/sessions.rs`), and at its start ends one a Runner before left recorded before it
+  opens its own. A machine whose state folder is new (a VM remade on a fresh disk) holds no record and waits as
+  before. Deleting the scale set would end its session too, but what that does to jobs GitHub assigned to it was never
+  probed, so the Runner does not.
 - No call to the scale set service makes GitHub hand over a job it holds. A Mac whose room comes back gets the job
   at GitHub's next look: the next job queued or ended in the repository, or GitHub's own, which can take many
   minutes (K2). So a job that waited two minutes while its scale set's polls showed room for as long, or found it offered by
