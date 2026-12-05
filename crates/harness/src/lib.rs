@@ -23,24 +23,43 @@ pub const MACHINE: &str = "mac-a";
 /// The real time plus whatever a test moved it by, as the wall clock ([`Clock`]) and as the monotonic one
 /// ([`Monotonic`]), so a token's lifetime and GitHub's expiry move together.
 #[derive(Debug, Default)]
-pub struct TestClock(Mutex<Duration>);
+pub struct TestClock {
+    moved: Mutex<Duration>,
+    held: Mutex<Option<(SystemTime, Instant)>>,
+}
 
 impl TestClock {
     /// Moves the clock forward.
     pub fn advance(&self, d: Duration) {
-        *self.0.lock().expect("clock") += d;
+        *self.moved.lock().expect("clock") += d;
+    }
+
+    /// Holds the real time where it is: from now the clock moves only as a test moves it. A test that counts the
+    /// Runner's seconds one by one would otherwise be a second off on a machine slow enough to spend one on the way.
+    pub fn hold(&self) {
+        self.held
+            .lock()
+            .expect("clock")
+            .get_or_insert_with(|| (SystemTime::now(), Instant::now()));
+    }
+
+    fn real(&self) -> (SystemTime, Instant) {
+        self.held
+            .lock()
+            .expect("clock")
+            .unwrap_or_else(|| (SystemTime::now(), Instant::now()))
     }
 }
 
 impl Clock for TestClock {
     fn now(&self) -> SystemTime {
-        SystemTime::now() + *self.0.lock().expect("clock")
+        self.real().0 + *self.moved.lock().expect("clock")
     }
 }
 
 impl Monotonic for TestClock {
     fn now(&self) -> Instant {
-        Instant::now() + *self.0.lock().expect("clock")
+        self.real().1 + *self.moved.lock().expect("clock")
     }
 }
 

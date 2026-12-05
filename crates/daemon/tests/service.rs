@@ -8464,9 +8464,12 @@ async fn look_each_second(rig: &Rig, seconds: u64) -> Vec<u64> {
     reads
 }
 
-/// A host serving [`REPO`] whose scale set has its session and offers room, read once by its discovery.
+/// A host serving [`REPO`] whose scale set has its session and offers room, read once by its discovery. Its clock
+/// stands still but for what the test moves it by ([`TestClock::hold`]): the reads are counted in the Runner's
+/// seconds, and the discovery's read is second 0 however long the host took to open.
 async fn open_host(machines: u32) -> Rig {
     let rig = Rig::new(machines).await;
+    rig.clock.hold();
     rig.service.discover().await;
     rig.settles("the scale set offers room", || rig.github.offers_room(REPO))
         .await;
