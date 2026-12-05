@@ -603,3 +603,110 @@ fn a_kept_machine_and_a_job_that_waits_for_cpus_never_take_each_others_room() {
     assert_eq!(budget.level(secs(60)), Level::Open, "it still lacks only CPUs");
     assert_eq!(budget.withdraw(cf8g), Ok(G8));
 }
+
+/// [`full_cpus`] at 70% busy whose host has room for a cf-2g and not for a cf-4g, and a job of `size` and `turn`
+/// assigned to it, which lacks memory: our cf-2g hold it.
+fn waits_for_memory(size: Size, turn: cf_budget::Turn) -> (Budget, SlotId, u64) {
+    let settings = gcp(200);
+    let available = settings.away.floor_bytes + settings.host_bytes(G2) + GIB;
+    let (mut budget, running) = full_cpus(settings, 70);
+    read_busy(&mut budget, 61, 61, available, Some(70));
+    let Assigned::Waits { slot, why } = budget.assign_in_turn(secs(61), size, turn) else {
+        panic!("the {size:?} should wait");
+    };
+    assert!(
+        matches!(why, Refusal::Memory { .. } | Refusal::Full { .. }),
+        "{why:?}"
+    );
+    assert_eq!(
+        budget.fits(secs(61), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    assert_eq!(running.len(), 4);
+    (budget, slot, available)
+}
+
+#[test]
+fn on_an_overcommitting_host_a_deploy_that_lacks_memory_holds_it_until_it_fits() {
+    let (mut budget, deploy, available) = waits_for_memory(Size::Deploy4, cf_budget::Turn::default());
+    let total = budget.settings().total_bytes;
+    let end = 61 + 10 * (budget.settings().hold_wait.0 / 1000);
+    let started = read_busy_started(&mut budget, 62, end, available, Some(70));
+    assert_eq!(
+        started,
+        [],
+        "no test job starts in the memory the deploy waits for"
+    );
+    assert_eq!(
+        budget.claim(secs(end), G2).map(|_| ()),
+        Err(Refusal::AssignedFirst { waiting: 1 }),
+        "ten holds on"
+    );
+    waits(budget.assign(secs(end), G2));
+    // Our machines give their memory back: the deploy starts the moment it fits, before the cf-2g behind it.
+    let started = read_busy_started(&mut budget, end + 1, end + 1, total, Some(70));
+    assert_eq!(started.first(), Some(&deploy));
+    assert!(!budget.line(secs(end + 1)).contains(&deploy));
+}
+
+#[test]
+fn on_an_overcommitting_host_a_job_put_first_that_lacks_memory_holds_it_for_the_hold_only() {
+    let turn = cf_budget::Turn {
+        first: true,
+        ..cf_budget::Turn::default()
+    };
+    let (mut budget, first, available) = waits_for_memory(G4, turn);
+    let hold = budget.settings().hold_wait.0 / 1000;
+    read_busy(&mut budget, 62, 61 + hold - 1, available, Some(70));
+    assert_eq!(
+        budget.claim(secs(61 + hold - 1), G2).map(|_| ()),
+        Err(Refusal::AssignedFirst { waiting: 1 }),
+        "a second before the hold ends"
+    );
+    read_busy(&mut budget, 61 + hold, 61 + hold, available, Some(70));
+    assert!(budget.claim(secs(61 + hold), G2).is_ok(), "the hold is over");
+    let status = budget.status(secs(61 + hold));
+    assert_eq!((status.waiting[0].slot, status.waiting[0].holds), (first, false));
+}
+
+#[test]
+fn on_an_overcommitting_host_a_deploy_that_lacks_only_cpus_closes_it_to_nobody() {
+    // Eight vCPUs on the eight CPUs at 95% busy: a cf-deploy-4g has its memory, not the cores.
+    let (mut budget, _) = full_cpus(gcp(200), 95);
+    let total = budget.settings().total_bytes;
+    let (deploy, why) = waits(budget.assign(secs(60), Size::Deploy4));
+    assert_eq!(
+        why,
+        Refusal::CpusBusy {
+            busy_percent: Some(95)
+        }
+    );
+    let end = 60 + 10 * (budget.settings().hold_wait.0 / 1000);
+    for at in 60..=end {
+        read_busy(&mut budget, at, at, total, Some(95));
+        if ![60, 60 + HOLD_WAIT.0 / 1000, end].contains(&at) {
+            continue;
+        }
+        let status = budget.status(secs(at));
+        assert_eq!(status.closed_by, None, "at {at}");
+        assert_eq!(
+            (status.waiting[0].slot, status.waiting[0].holds),
+            (deploy, false),
+            "at {at}"
+        );
+        // A cf-2g leaves it its memory: what keeps it out is the cores, as the deploy.
+        assert_eq!(
+            budget.fits(secs(at), G2),
+            Err(Refusal::CpusBusy {
+                busy_percent: Some(95)
+            }),
+            "at {at}"
+        );
+    }
+    let started = read_busy_started(&mut budget, end + 1, end + SHOWN, total, Some(20));
+    assert_eq!(
+        started.first(),
+        Some(&deploy),
+        "the cores calm down: it goes first"
+    );
+}
