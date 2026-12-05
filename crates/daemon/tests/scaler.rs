@@ -1549,3 +1549,57 @@ async fn a_poll_says_whether_it_offered_room_a_machine_fits_in() {
     assert_eq!(h.scaler.scale(None).await.unwrap(), 1, "the running job only");
     assert_eq!(*room.lock().unwrap(), Room::None, "a full Mac offers no room");
 }
+
+/// A headless host that overcommits: 2 CPUs for CI, 4 vCPUs booked, a cf-2g of 2 vCPUs, whose cores do not say how
+/// busy they are, so a second cf-2g lacks only CPUs.
+async fn overcommitting_host_with_one_running() -> (Harness, String) {
+    let settings = cf_budget::Settings::for_headless(cf_daemon::testing::TEST_MAC, 0)
+        .limited(&cf_budget::Limits {
+            ci_cpus: Some(2),
+            cpu_overcommit_percent: Some(200),
+            ..cf_budget::Limits::default()
+        })
+        .unwrap();
+    let mut h = harness_on(settings, Options::default()).await;
+    let first = pull_job(REPO, 1);
+    h.scaler
+        .scale(Some(&assigned(vec![first.clone()], 1)))
+        .await
+        .unwrap();
+    let runner = newest(&h);
+    h.hosts.boot_all();
+    h.scaler.scale(Some(&started(&runner, first))).await.unwrap();
+    (h, runner)
+}
+
+// added: on a host that overcommits its CPUs, a job that waited two minutes no longer holds the host, but it keeps its
+// place in line: its scale set still counts it and offers room as before, and it starts here once CPUs free.
+#[tokio::test]
+async fn on_a_host_that_overcommits_a_job_in_line_past_two_minutes_keeps_its_place() {
+    let (mut h, running) = overcommitting_host_with_one_running().await;
+    let waits = pull_job(REPO, 2);
+    let capacity = h
+        .scaler
+        .scale(Some(&assigned(vec![waits.clone()], 2)))
+        .await
+        .unwrap();
+    assert_eq!(h.machines.snapshot().waiting, 1, "the second waits for cores");
+    assert_eq!(capacity, 2, "the running job and the one in line");
+    // Two minutes pass for GitHub's side and for the host's budget alike.
+    h.clock
+        .advance(Duration::from_millis(cf_budget::OVERCOMMIT_WAIT.0));
+    pass(&h.machines, cf_budget::OVERCOMMIT_WAIT.0 / 1000);
+    assert_eq!(h.machines.snapshot().waiting, 1, "2 min: it still waits here");
+    assert_eq!(
+        h.scaler.scale(None).await.unwrap(),
+        2,
+        "2 min: the place still counts, and the offer stands"
+    );
+    h.clock.advance(Duration::from_secs(30));
+    pass(&h.machines, 30);
+    assert_eq!(h.scaler.scale(None).await.unwrap(), 2, "2 min 30 s");
+    finish(&h.hosts, &mut h.scaler, &running, pull_job(REPO, 1), 1).await;
+    h.scaler.scale(None).await.unwrap();
+    assert_eq!(h.machines.snapshot().waiting, 0, "the CPUs freed: it starts here");
+    assert_eq!(h.hosts.started().len(), 2);
+}

@@ -47,7 +47,9 @@ pub use host::{
     Battery, CPU_WINDOW, Host, HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal,
 };
 pub use level::{Hold, Level, Trouble};
-pub use settings::{DEFER_LIMIT, DiskShort, Limits, Mode, Profile, Sandbox, Settings, SettingsError};
+pub use settings::{
+    DEFER_LIMIT, DiskShort, Limits, Mode, OVERCOMMIT_WAIT, Profile, Sandbox, Settings, SettingsError,
+};
 pub use size::Size;
 
 /// One mebibyte. The plan's "MB" and "GB" are these: a 16 GB Mac reports 16 × 2^30 bytes.

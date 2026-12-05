@@ -4,8 +4,8 @@ use thiserror::Error;
 
 use crate::level::{Watch, person_there, profile_for};
 use crate::{
-    CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, Profile, Settings, SettingsError, Size,
-    Trouble,
+    CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, OVERCOMMIT_WAIT, Profile, Settings,
+    SettingsError, Size, Trouble,
 };
 
 /// What decides an assigned job's place in line besides when it came ([`Budget::assign_in_turn`]).
@@ -429,10 +429,12 @@ fn admit_with(
         });
     }
     // Past the CPUs, only onto cores the host has to spare: what its cores were busy with, and every vCPU of the
-    // machines the reading cannot show yet and of this one counted as busy, stay within the share of the CPUs the
-    // owner allows. A machine that has run a whole window counts as what it was measured at.
+    // machines the reading cannot show yet and of this one counted as half a busy core, stay within the share of the
+    // CPUs the owner allows. A machine that has run a whole window counts as what it was measured at. Only a host
+    // that overcommits gets here: at 100% the booked CPUs are the CPUs.
     if after_cpus > room.cpus {
-        let starting = u64::from(room.unshown.saturating_add(cpus)) * 100;
+        let starting =
+            u64::from(room.unshown.saturating_add(cpus)) * u64::from(Settings::OVERCOMMIT_YOUNG_VCPU);
         let spare = room.busy_percent.is_some_and(|busy| {
             u64::from(settings.cores) * u64::from(busy) + starting
                 <= u64::from(room.cpus) * u64::from(settings.overcommit_busy_percent)
@@ -681,7 +683,8 @@ impl Budget {
     /// ([`Refusal::AssignedFirst`], and [`Budget::free`] is zero, so the Runner offers GitHub nothing), but one of
     /// the size room is made for ([`Budget::make_room`]), which goes before the jobs of other sizes. One the host
     /// itself keeps out, which would not fit even with none of ours running ([`Budget::holds_up`]), keeps its place
-    /// and holds nobody up.
+    /// and holds nobody up. On a host that overcommits its CPUs, neither does one that lacks only CPUs, nor one that
+    /// waited [`OVERCOMMIT_WAIT`].
     pub fn assign(&mut self, now: Now, size: Size) -> Assigned {
         self.assign_in_turn(now, size, Turn::default())
     }
@@ -1197,6 +1200,14 @@ impl Budget {
         self.assigned_first(now, Some(size)).map_or(Ok(()), Err)
     }
 
+    /// How long the assigned job that waits under `slot` has waited, or `None` when none waits under it.
+    pub fn waited(&self, now: Now, slot: SlotId) -> Option<Millis> {
+        self.waiting
+            .iter()
+            .find(|waiter| waiter.slot == slot)
+            .map(|waiter| now.elapsed.since(waiter.since))
+    }
+
     /// Whether a slot of `size` may be granted while room is made ([`Budget::make_room`]).
     fn made_for(&self, size: Size) -> Result<(), Refusal> {
         match self.making_room {
@@ -1234,6 +1245,11 @@ impl Budget {
     /// back would leave the host idle for as long as that lasts (the Mac mini, five hours on 2026-11-21). It
     /// keeps its place and starts as soon as it fits; once the host gives back enough that only our jobs are in
     /// its way, it holds everyone up again until they end.
+    ///
+    /// On a host that overcommits its CPUs ([`Settings::overcommits`]) a job that does not fit now holds up nobody
+    /// once it waited [`OVERCOMMIT_WAIT`], nor while all it lacks is CPUs: the memory it needs is there now, and the
+    /// cores it waits for come and go with what the jobs do, not with ours ending. It keeps its place, goes first
+    /// whenever it is tried, and holds everyone up again the moment it fits, until it starts.
     fn holds_up(&self, now: Now, waiter: &Waiter) -> bool {
         let Ok(reading) = self.health(now) else {
             return true;
@@ -1243,6 +1259,13 @@ impl Budget {
         } else {
             self.assigned_limits(reading)
         };
+        if self.settings.overcommits()
+            && let Err(why) = self.waiter_fits(now, waiter.size, &waiter.turn)
+            && (now.elapsed.since(waiter.since) >= OVERCOMMIT_WAIT
+                || self.lacks_only_cpus(reading, &limits, waiter, why))
+        {
+            return false;
+        }
         // What our machines hold of the host's memory comes back when they end. One nobody measured yet counts with
         // all it may hold: it may already hold it (one adopted after a restart, one that just started), and
         // counting it as nothing would take the room its end gives back for the host's and let others in first.
@@ -1258,6 +1281,42 @@ impl Budget {
             self.settings.vcpus_as(waiter.size, waiter.turn.macos),
             // Alone, it never goes past the CPUs, so how busy they are does not matter.
             CpuRoom::of(&self.settings, &limits, reading.cpu_busy_percent, 0),
+        )
+        .is_ok()
+    }
+
+    /// Whether a waiting job kept out for `why` lacks CPUs alone: the memory, the cap and the machines it needs are
+    /// there now, beside every machine of ours, and only the vCPUs or the busy cores say no.
+    fn lacks_only_cpus(
+        &self,
+        reading: &HostReading,
+        limits: &Profile,
+        waiter: &Waiter,
+        why: Refusal,
+    ) -> bool {
+        if !matches!(why, Refusal::Cpus { .. } | Refusal::CpusBusy { .. }) {
+            return false;
+        }
+        let any_cpus = CpuRoom {
+            cpus: u32::MAX,
+            booked: u32::MAX,
+            busy_percent: None,
+            unshown: 0,
+        };
+        // One put first is fitted with one machine more than the counts allow ([`Budget::admits_first`]): so here.
+        let (settings, limits) = if waiter.turn.first {
+            self.raised(limits, waiter.size)
+        } else {
+            (self.settings.clone(), *limits)
+        };
+        admit_with(
+            &settings,
+            &limits,
+            reading.available_bytes,
+            &self.charges(),
+            waiter.size,
+            self.settings.vcpus_as(waiter.size, waiter.turn.macos),
+            any_cpus,
         )
         .is_ok()
     }

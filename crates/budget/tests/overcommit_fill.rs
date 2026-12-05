@@ -1,0 +1,365 @@
+//! A host that overcommits its CPUs fills up: a machine past the CPUs starts while the busy cores, with half a core
+//! for each vCPU the reading cannot show yet, stay within 90% of the CPUs; a job that waits only for CPUs does not
+//! close the host; and no job that waits holds it for more than `OVERCOMMIT_WAIT`. A host at 100 is as before.
+
+mod common;
+
+use Size::{G2, G4, G6};
+use cf_budget::{
+    Assigned, Budget, CPU_WINDOW, GIB, HostFacts, Limits, OVERCOMMIT_WAIT, Refusal, Settings, Size, SlotId,
+    Usage,
+};
+use common::*;
+
+/// The Google CI machines: 8 CPUs, 31 GB, `ci_cpus: 8`, `ci_memory_gb: 30`, a cf-4g of 2 vCPUs, at `percent`.
+fn gcp(percent: u32) -> Settings {
+    let mut vcpus = [None; 4];
+    vcpus[G4.index()] = Some(2);
+    Settings::for_headless(
+        HostFacts {
+            total_bytes: 31 * GIB,
+            cores: 8,
+        },
+        0,
+    )
+    .limited(&Limits {
+        ci_bytes: Some(30 * GIB),
+        ci_cpus: Some(8),
+        vcpus,
+        cpu_overcommit_percent: Some(percent),
+        ..Limits::default()
+    })
+    .expect("the settings the Google machines run with")
+}
+
+/// The seconds after a grant when the host's busy share shows the machine whole.
+const SHOWN: u64 = CPU_WINDOW.0 / 1000;
+
+/// A budget of `settings` that runs four cf-2g the readings show (8 vCPUs, the CPUs full), each holding all it may,
+/// open at second 60 with `busy` percent of its cores busy.
+fn full_cpus(settings: Settings, busy: u32) -> (Budget, Vec<SlotId>) {
+    let total = settings.total_bytes;
+    let mut budget = Budget::new(settings).unwrap();
+    let running: Vec<SlotId> = (0..4).map(|_| budget.adopt(G2).slot).collect();
+    for &slot in &running {
+        let resident_bytes = budget.host_bytes(slot).unwrap();
+        let usage = Usage {
+            resident_bytes,
+            scratch_bytes: 0,
+        };
+        budget.usage(secs(0), slot, usage).unwrap();
+    }
+    read_busy(&mut budget, 0, 60, total, Some(busy));
+    (budget, running)
+}
+
+#[test]
+fn past_the_cpus_a_machine_starts_up_to_90_percent_with_half_a_core_for_each_young_vcpu() {
+    let settings = gcp(200);
+    assert_eq!(
+        (
+            settings.vcpus_of(G4),
+            settings.vcpus_of(G6),
+            settings.booked_cpus(8)
+        ),
+        (2, 4, 16)
+    );
+    // The busiest share each machine still starts at: by vCPUs of the new one, then by young machines of 2 vCPUs.
+    let most = |new: u32, young: usize| match (new, young) {
+        (2, 0) => 77,
+        (2, 1) => 65,
+        (2, 2) => 52,
+        (4, 0) => 65,
+        (4, 1) => 52,
+        (4, 2) => 40,
+        _ => unreachable!(),
+    };
+    for (size, new) in [(G4, 2), (G6, 4)] {
+        for young in 0..=2 {
+            for busy in [0, 25, 50, 64, 65, 66, 77, 78, 90, 100] {
+                let (mut budget, _) = full_cpus(settings.clone(), 0);
+                // Young machines start on idle cores at second 60; the reading a second later is `busy`.
+                for _ in 0..young {
+                    let grant = budget.claim(secs(60), G2).unwrap();
+                    budget.confirm(grant.slot).unwrap();
+                }
+                read_busy(&mut budget, 61, 61, settings.total_bytes, Some(busy));
+                let expected = if busy <= most(new, young) {
+                    Ok(())
+                } else {
+                    Err(Refusal::CpusBusy {
+                        busy_percent: Some(busy),
+                    })
+                };
+                assert_eq!(
+                    budget.fits(secs(61), size),
+                    expected,
+                    "{new} vCPUs beside {young} young machines at {busy}% busy"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn past_the_cpus_nothing_starts_without_a_reading_of_the_cores_nor_past_the_booked_vcpus() {
+    let settings = gcp(200);
+    let total = settings.total_bytes;
+    let (mut budget, _) = full_cpus(settings.clone(), 0);
+    watch(&mut budget, 61, 61, |reading| reading.available_bytes = total);
+    assert_eq!(
+        budget.fits(secs(61), G2),
+        Err(Refusal::CpusBusy { busy_percent: None })
+    );
+    // On idle cores, the vCPUs reach the 16 booked and not one more, a window apart so none counts young.
+    let (mut budget, _) = full_cpus(settings, 0);
+    let mut at = 60;
+    for _ in 0..4 {
+        let grant = budget.claim(secs(at), G2).unwrap();
+        budget.confirm(grant.slot).unwrap();
+        read_busy(&mut budget, at + 1, at + SHOWN, total, Some(0));
+        at += SHOWN;
+    }
+    assert_eq!(budget.cpus_committed(), 16);
+    assert_eq!(
+        budget.fits(secs(at), G2),
+        Err(Refusal::Cpus {
+            cap: 16,
+            committed: 16
+        })
+    );
+}
+
+/// A cf-6g of 4 vCPUs assigned to [`full_cpus`] at 70% busy: refused for the cores alone, with its memory there.
+fn cpu_waiter(percent: u32) -> (Budget, SlotId) {
+    let (mut budget, _) = full_cpus(gcp(percent), 70);
+    let Assigned::Waits { slot, why } = budget.assign(secs(60), G6) else {
+        panic!("the cf-6g should wait");
+    };
+    let expected = if percent > 100 {
+        Refusal::CpusBusy {
+            busy_percent: Some(70),
+        }
+    } else {
+        Refusal::Cpus { cap: 8, committed: 8 }
+    };
+    assert_eq!(why, expected);
+    (budget, slot)
+}
+
+#[test]
+fn a_job_that_waits_only_for_cpus_lets_other_sizes_start_beside_it() {
+    let (mut budget, waiter) = cpu_waiter(200);
+    let total = budget.settings().total_bytes;
+    // 70% of 8 is 560: a cf-2g's half a core a vCPU, 100, stays under 720; the cf-6g's 200 does not.
+    let small = budget
+        .claim(secs(60), G2)
+        .expect("a cf-2g beside the job that waits for cores");
+    budget.confirm(small.slot).unwrap();
+    assert_eq!(budget.waiting(), 1);
+    // A window on, the cf-2g shows in the busy share (still 70% here), and a cf-4g starts as well.
+    read_busy(&mut budget, 61, 60 + SHOWN, total, Some(70));
+    let at = 60 + SHOWN;
+    let status = budget.status(secs(at));
+    assert_eq!(status.closed_by, None, "the host is not closed for it");
+    assert_eq!(
+        status.waiting[0].why,
+        Some(Refusal::CpusBusy {
+            busy_percent: Some(70)
+        })
+    );
+    let medium = budget.claim(secs(at), G4).expect("a cf-4g beside it");
+    budget.confirm(medium.slot).unwrap();
+    // The cores calm down: the next reading starts it before anything else.
+    let started = read_busy_started(&mut budget, at + 1, at + SHOWN, total, Some(20));
+    assert_eq!(started, [waiter]);
+    assert_eq!(budget.waiting(), 0);
+}
+
+#[test]
+fn a_job_that_waits_for_cpus_goes_first_the_moment_it_fits() {
+    let settings = gcp(200);
+    let total = settings.total_bytes;
+    let (mut budget, running) = full_cpus(settings, 0);
+    // Four more cf-2g past the CPUs, a window apart, book all 16 vCPUs.
+    let mut at = 60;
+    for _ in 0..4 {
+        let grant = budget.claim(secs(at), G2).unwrap();
+        budget.confirm(grant.slot).unwrap();
+        read_busy(&mut budget, at + 1, at + SHOWN, total, Some(0));
+        at += SHOWN;
+    }
+    let Assigned::Waits { slot, why } = budget.assign(secs(at), G6) else {
+        panic!("the cf-6g should wait");
+    };
+    assert_eq!(
+        why,
+        Refusal::Cpus {
+            cap: 16,
+            committed: 16
+        }
+    );
+    // Two machines end: 12 booked, and the cf-6g's 4 fit now. Nothing newer takes them before it starts.
+    budget.release(running[0]).unwrap();
+    budget.release(running[1]).unwrap();
+    assert_eq!(
+        budget.claim(secs(at), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    assert_eq!(budget.free(secs(at)).of(G2), 0);
+    let Assigned::Waits { slot: newer, .. } = budget.assign(secs(at), G2) else {
+        panic!("an assigned cf-2g goes after the cf-6g that fits");
+    };
+    let started = read_busy_started(&mut budget, at + 1, at + 1, total, Some(0));
+    assert_eq!(started, [slot], "the cf-6g first, and the cf-2g has no room left");
+    assert_eq!(budget.withdraw(newer), Ok(G2));
+}
+
+/// [`full_cpus`] at 70% busy whose host has room for a cf-2g and not for a cf-6g, and a cf-6g assigned to it.
+fn memory_waiter() -> (Budget, SlotId, u64) {
+    let settings = gcp(200);
+    let available = settings.away.floor_bytes + settings.host_bytes(G2) + GIB;
+    let (mut budget, _) = full_cpus(settings, 70);
+    read_busy(&mut budget, 61, 61, available, Some(70));
+    let Assigned::Waits { slot, .. } = budget.assign(secs(61), G6) else {
+        panic!("the cf-6g should wait");
+    };
+    assert_eq!(
+        budget.fits(secs(61), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    (budget, slot, available)
+}
+
+#[test]
+fn a_job_that_lacks_memory_as_well_closes_the_host_as_before() {
+    let (budget, _, _) = memory_waiter();
+    assert_eq!(budget.free(secs(61)), Default::default());
+    assert_eq!(
+        budget.status(secs(61)).closed_by,
+        Some(Refusal::AssignedFirst { waiting: 1 })
+    );
+}
+
+#[test]
+fn a_job_that_waits_holds_an_overcommitting_host_for_two_minutes_at_most() {
+    let (mut budget, slot, available) = memory_waiter();
+    let limit = OVERCOMMIT_WAIT.0 / 1000;
+    assert_eq!(limit, 120);
+    read_busy(&mut budget, 62, 61 + limit - 1, available, Some(70));
+    assert_eq!(
+        budget.claim(secs(61 + limit - 1), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 }),
+        "1 min 59 s"
+    );
+    read_busy(&mut budget, 61 + limit, 61 + limit, available, Some(70));
+    let status = budget.status(secs(61 + limit));
+    assert_eq!(status.closed_by, None);
+    assert_eq!(status.waiting.len(), 1, "it keeps its place");
+    assert!(budget.claim(secs(61 + limit), G2).is_ok(), "2 min");
+    assert_eq!(budget.withdraw(slot), Ok(G6));
+}
+
+#[test]
+fn at_100_percent_a_job_that_waits_for_cpus_closes_the_host_for_as_long_as_it_waits() {
+    let (mut budget, slot) = cpu_waiter(100);
+    let total = budget.settings().total_bytes;
+    // One of the four ends: a cf-2g would fit on the CPUs (8 of 8), and the cf-6g's 4 vCPUs (10) would not.
+    let running: Vec<SlotId> = budget
+        .status(secs(60))
+        .slots
+        .iter()
+        .map(|held| held.slot)
+        .collect();
+    budget.release(running[0]).unwrap();
+    for (from, at) in [(61, 61), (62, 61 + 3600)] {
+        read_busy(&mut budget, from, at, total, Some(70));
+        assert_eq!(
+            budget.claim(secs(at), G2),
+            Err(Refusal::AssignedFirst { waiting: 1 }),
+            "{at}"
+        );
+        assert_eq!(budget.free(secs(at)), Default::default());
+    }
+    // The same at 200 lets the cf-2g start.
+    let (mut over, _) = cpu_waiter(200);
+    assert!(over.claim(secs(60), G2).is_ok());
+    assert_eq!(budget.withdraw(slot), Ok(G6));
+}
+
+/// [`read_busy`], with the jobs that waited and started, by name.
+fn read_busy_started(
+    budget: &mut Budget,
+    from: u64,
+    to: u64,
+    available: u64,
+    busy: Option<u32>,
+) -> Vec<SlotId> {
+    watch(budget, from, to, |reading| {
+        reading.available_bytes = available;
+        reading.cpu_busy_percent = busy;
+    })
+    .into_iter()
+    .map(|(_, grant)| grant.slot)
+    .collect()
+}
+
+#[test]
+fn only_a_host_that_books_a_vcpu_past_its_cpus_counts_as_overcommitting() {
+    // 2 CPUs at 120% book 2.4, rounded down to 2: no vCPU past them, so a job that waits holds the host as at 100.
+    let at = |cpus: u32, percent: u32| {
+        Settings::for_headless(
+            HostFacts {
+                total_bytes: 16 * GIB,
+                cores: 8,
+            },
+            0,
+        )
+        .limited(&Limits {
+            ci_cpus: Some(cpus),
+            cpu_overcommit_percent: Some(percent),
+            ..Limits::default()
+        })
+        .unwrap()
+        .overcommits()
+    };
+    assert!(!at(2, 100));
+    assert!(!at(2, 120));
+    assert!(!at(2, 149));
+    assert!(at(2, 150));
+    assert!(at(8, 113));
+    assert!(!at(8, 112));
+}
+
+#[test]
+fn a_job_put_first_that_lacks_only_cpus_is_fitted_with_its_extra_machine() {
+    // Six machines at once at most, six running with 12 vCPUs, two of them just started: a job put first may take
+    // a seventh, with its 4 vCPUs on top of the CPUs it is given. On cores 100% busy, with the 8 young vCPUs at half
+    // a core, that is 1200 of 1080: only the cores keep it out.
+    let mut settings = gcp(200);
+    settings.max_machines = Some(6);
+    let total = settings.total_bytes;
+    let (mut budget, _) = full_cpus(settings, 0);
+    for _ in 0..2 {
+        let grant = budget.claim(secs(60), G2).unwrap();
+        budget.confirm(grant.slot).unwrap();
+    }
+    let at = 61;
+    read_busy(&mut budget, at, at, total, Some(100));
+    let first = cf_budget::Turn {
+        first: true,
+        ..cf_budget::Turn::default()
+    };
+    let Assigned::Waits { slot, why } = budget.assign_in_turn(secs(at), G6, first) else {
+        panic!("the cf-6g put first should wait for the cores");
+    };
+    assert_eq!(
+        why,
+        Refusal::CpusBusy {
+            busy_percent: Some(100)
+        }
+    );
+    // It holds nobody up: a claim meets the count of machines, not the job in line.
+    assert_eq!(budget.claim(secs(at), G2), Err(Refusal::Machines { cap: 6 }));
+    assert_eq!(budget.withdraw(slot), Ok(G6));
+}
