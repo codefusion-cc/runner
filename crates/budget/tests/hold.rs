@@ -191,3 +191,16 @@ fn the_hold_is_five_minutes_at_most_githubs_take_back() {
     settings.hold_wait = Millis(300_001);
     assert!(Budget::new(settings).is_err());
 }
+
+#[test]
+fn a_hold_past_the_most_by_less_than_a_second_says_a_second_past_it() {
+    let mut settings = dedicated();
+    settings.hold_wait = Millis(300_001);
+    assert_eq!(
+        settings.check(),
+        Err(SettingsError::HoldWait {
+            seconds: 301,
+            most: 300
+        })
+    );
+}

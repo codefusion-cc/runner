@@ -782,7 +782,8 @@ impl Settings {
         }
         if self.hold_wait > Self::HOLD_WAIT_MOST {
             return Err(SettingsError::HoldWait {
-                seconds: self.hold_wait.0 / 1000,
+                // Up, so that 300.5 s does not read as 300 s past 300 s.
+                seconds: self.hold_wait.0.div_ceil(1000),
                 most: Self::HOLD_WAIT_MOST.0 / 1000,
             });
         }

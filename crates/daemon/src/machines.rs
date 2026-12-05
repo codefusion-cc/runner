@@ -1913,9 +1913,14 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                         .get(&waiting.slot)
                         .copied()
                         .unwrap_or_else(|| self.clock.now()),
-                    lacks: waiting
-                        .why
-                        .map(|why| Self::word(inner.budget.settings(), &budget, waiting.size, why)),
+                    // `never` as the sizes say it, for a size the settings no longer run.
+                    lacks: if waiting.never {
+                        Some("never")
+                    } else {
+                        waiting
+                            .why
+                            .map(|why| Self::word(inner.budget.settings(), &budget, waiting.size, why))
+                    },
                     holds: waiting.holds,
                 })
                 .collect(),

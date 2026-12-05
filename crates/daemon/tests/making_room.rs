@@ -616,3 +616,58 @@ async fn a_pool_host_that_overcommits_makes_room_for_the_next_job_at_once_after_
     w.m.withdraw(second);
     w.m.withdraw(first);
 }
+
+#[tokio::test]
+async fn room_made_for_a_later_job_of_the_size_is_not_ended_by_an_earlier_one_whose_hold_ran_out() {
+    let log = Log::start();
+    let (w, _) = mini_with_a_cf4g().await;
+    let (first, _) = waits(w.m.claim(Size::G6, None));
+    pass(&w.m, 1);
+    pass(&w.m, 125);
+    assert_ne!(
+        w.m.snapshot().room(Size::G2).why,
+        Some("making-room"),
+        "its room ended"
+    );
+    // A second cf-6g job comes while the first still waits: room is made for it, once, and kept.
+    let (second, _) = waits(w.m.claim(Size::G6, None));
+    for _ in 0..10 {
+        pass(&w.m, 1);
+        assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+    }
+    assert_eq!(
+        log.lines("smaller ones keep taking").len(),
+        2,
+        "once for each job"
+    );
+    assert_eq!(log.lines("no more room is made").len(), 1, "only the first's");
+    w.m.withdraw(first);
+    w.m.withdraw(second);
+}
+
+#[tokio::test]
+async fn a_job_in_line_of_a_size_the_settings_no_longer_run_lacks_what_the_sizes_say() {
+    let (w, _) = mini_with_a_cf4g().await;
+    let (cf6g, _) = waits(w.m.claim(Size::G6, None));
+    pass(&w.m, 1);
+    let small = mini()
+        .limited(&cf_budget::Limits {
+            ci_bytes: Some(5 * GIB),
+            ..cf_budget::Limits::default()
+        })
+        .expect("settings");
+    assert!(small.can_run(Size::G6).is_err());
+    w.m.set_settings(small).expect("settings");
+    pass(&w.m, 1);
+    let snapshot = w.m.snapshot();
+    assert_eq!(snapshot.room(Size::G6).why, Some("never"));
+    assert_eq!(
+        snapshot
+            .line
+            .iter()
+            .map(|job| (job.size, job.lacks, job.holds))
+            .collect::<Vec<_>>(),
+        [(Size::G6, Some("never"), false)]
+    );
+    w.m.withdraw(cf6g);
+}

@@ -99,7 +99,13 @@ impl Making {
                 let status = budget.status(now);
                 // What keeps its job waiting, or one more machine of the size from starting while GitHub has the
                 // job back.
-                let waiter = status.waiting.iter().find(|waiter| waiter.size == size);
+                // The one room is made for: the first of the size that still holds the host, else the first of the
+                // size. One cut before it (`overdue`) ends no room made for a later one.
+                let mut of_size = status.waiting.iter().filter(|waiter| waiter.size == size);
+                let waiter = of_size
+                    .clone()
+                    .find(|waiter| !overdue(budget, now, waiter.slot))
+                    .or_else(|| of_size.next());
                 let why = waiter.map_or_else(|| budget.fits(now, size).err(), |waiter| waiter.why);
                 let short = matches!(why, Some(Refusal::Memory { .. }));
                 room.alone = match waiter {
