@@ -1,6 +1,22 @@
 use thiserror::Error;
 
-use crate::{GIB, HostFacts, MIB, Millis, Refusal, Size, admit};
+use crate::{Charge, GIB, HostFacts, MIB, Millis, Refusal, Size, admit};
+
+/// What of the machines kept for deploys stays kept beside some deploys ([`Settings::kept_room`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptRoom {
+    /// The kept machines no deploy books, each in full.
+    pub machines: Vec<Charge>,
+    /// What smaller deploys leave of the larger kept machines they book, all together: no machine of its own.
+    pub rest: Option<Charge>,
+}
+
+impl KeptRoom {
+    /// How many kept machines stand in the way: those no deploy books, and the larger ones smaller deploys book.
+    pub fn count(&self) -> u32 {
+        self.machines.len() as u32 + u32::from(self.rest.is_some())
+    }
+}
 
 /// Whether a person works on this Mac.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -120,6 +136,10 @@ pub struct Settings {
     /// percent. A machine that ran a whole window counts as what the reading measured, so a burst of jobs on an idle
     /// host does not all start past the CPUs at once. A host that will not say how busy it is starts none.
     pub overcommit_busy_percent: u32,
+    /// How many machines of each deploy size, in the order of [`Size::DEPLOY`], the host keeps for deploy jobs:
+    /// their memory and vCPUs count as booked for every other job, and only a deploy job of that size or a smaller
+    /// one books them ([`Settings::kept_left`]). All 0, the default, keeps nothing.
+    pub deploy_reserve: [u32; 2],
 }
 
 /// What the host's owner set on top of the defaults ([`Settings::limited`]); `None` keeps the default.
@@ -149,6 +169,8 @@ pub struct Limits {
     /// How far all machines' vCPUs may add up past the CPUs CI may use, in percent:
     /// [`Settings::cpu_overcommit_percent`].
     pub cpu_overcommit_percent: Option<u32>,
+    /// The machines kept for deploy jobs, in the order of [`Size::DEPLOY`]: [`Settings::deploy_reserve`].
+    pub deploy_reserve: [u32; 2],
 }
 
 /// A setting the budget refuses, with what is wrong. Settings come from a file, the tray and the console, so a bad
@@ -252,6 +274,19 @@ pub enum SettingsError {
     /// A job's disk larger than the file system it is on.
     #[error("a job's disk of {job_bytes} bytes is larger than the file system it is on, {disk_bytes}")]
     JobDiskOverDisk { job_bytes: u64, disk_bytes: u64 },
+    /// Machines kept for deploys that the host could never hold together, even with nothing else running.
+    #[error(
+        "deploy_reserve keeps {machines} machines with {kept_bytes} bytes and {kept_cpus} vCPUs, which this host \
+         never holds at once ({why}): CI may use {cap_bytes} bytes and {cpus} CPUs here"
+    )]
+    DeployReserve {
+        machines: u32,
+        kept_bytes: u64,
+        kept_cpus: u32,
+        why: &'static str,
+        cap_bytes: u64,
+        cpus: u32,
+    },
 }
 
 /// What a container host's disk settings leave short of, though the Runner starts on them: the file system of the
@@ -423,6 +458,7 @@ impl Settings {
             cpu_overcommit_percent: 100,
             can_overcommit: false,
             overcommit_busy_percent: Self::OVERCOMMIT_BUSY,
+            deploy_reserve: [0; 2],
         }
     }
 
@@ -674,6 +710,7 @@ impl Settings {
             self.vcpus[size.index()] = vcpus;
         }
         self.macos_vcpus = limits.macos_vcpus.or(self.macos_vcpus);
+        self.deploy_reserve = limits.deploy_reserve;
         // A headless host's cap keeps the overhead of as many machines as its CPUs run: more CPUs for CI or fewer vCPUs
         // run more. Memory for CI counts each machine's overhead as it starts already.
         let more = self.most_side_by_side().saturating_sub(side_by_side);
@@ -797,6 +834,7 @@ impl Settings {
                 });
             }
         }
+        self.check_reserve()?;
         // Said of the hold first: one set alone takes the stop down with it, and the owner set the hold.
         if self.disk_hold_bytes < Self::LEAST_DISK_EVICT {
             return Err(SettingsError::DiskHoldTooLow {
@@ -871,7 +909,129 @@ impl Settings {
     /// Whether this Mac could run a VM of this size at all: alone, with all its memory available and its person
     /// away. Sizes that fail are not worth offering to GitHub from this Mac.
     pub fn can_run(&self, size: Size) -> Result<(), Refusal> {
-        admit(self, &self.away, self.total_bytes, &[], size)
+        admit(self, &self.away, self.total_bytes, &[], size)?;
+        // Beside the machines kept for deploys, on cores that are idle: a size only the reserve keeps out never runs.
+        crate::budget::admit_idle(
+            self,
+            &self.away,
+            self.total_bytes,
+            &[],
+            &self.kept_room(size, []),
+            size,
+        )
+    }
+
+    /// The machines kept for deploys ([`Settings::deploy_reserve`]), each with the deploy size of `using` that books
+    /// it: each deploy size in `using`, the largest first, books the smallest kept machine with at least its memory
+    /// and vCPUs. A smaller deploy may so take a larger kept machine; a larger one never counts on a smaller. Other
+    /// sizes book none.
+    fn kept_booked(&self, using: impl IntoIterator<Item = Size>) -> Vec<(Size, Option<Size>)> {
+        let mut kept: Vec<(Size, Option<Size>)> = Size::DEPLOY
+            .into_iter()
+            .zip(self.deploy_reserve)
+            .flat_map(|(size, count)| std::iter::repeat_n((size, None), count as usize))
+            .collect();
+        if kept.is_empty() {
+            return kept;
+        }
+        let mut using: Vec<Size> = using.into_iter().filter(|size| size.is_deploy()).collect();
+        using.sort_by_key(|size| std::cmp::Reverse((size.vm_bytes(), self.vcpus_of(*size))));
+        for size in using {
+            let fits = |(kept, by): &(Size, Option<Size>)| by.is_none() && self.holds(*kept, size);
+            if let Some(at) = kept.iter().position(fits) {
+                kept[at].1 = Some(size);
+            }
+        }
+        kept
+    }
+
+    /// The machines kept for deploys that no deploy of `using` books ([`Settings::kept_booked`]).
+    pub fn kept_left(&self, using: impl IntoIterator<Item = Size>) -> Vec<Size> {
+        self.kept_booked(using)
+            .into_iter()
+            .filter_map(|(kept, by)| by.is_none().then_some(kept))
+            .collect()
+    }
+
+    /// What of the machines kept for deploys stands in the way of one more machine of `size` beside `using`, as
+    /// admission counts it. For another size: each kept machine no deploy books, and what smaller deploys leave of the
+    /// larger ones they book. For a deploy, which books one of them itself, only the kept machines too small for it:
+    /// the others are kept for deploys such as it, and counting them would keep a deploy out of a host kept for it
+    /// whenever its limits shrink, while its person works, say.
+    pub(crate) fn kept_room(&self, size: Size, using: impl IntoIterator<Item = Size>) -> KeptRoom {
+        let mut room = KeptRoom::default();
+        let using = using.into_iter().chain([size]);
+        for (kept, by) in self.kept_booked(using) {
+            let Some(by) = by else {
+                if !(size.is_deploy() && self.holds(kept, size)) {
+                    room.machines.push(self.unstarted(kept));
+                }
+                continue;
+            };
+            if size.is_deploy() {
+                continue;
+            }
+            let (whole, used) = (self.unstarted(kept), self.unstarted(by));
+            let left = Charge {
+                vm_bytes: whole.vm_bytes.saturating_sub(used.vm_bytes),
+                host_bytes: whole.host_bytes.saturating_sub(used.host_bytes),
+                resident_bytes: 0,
+                cpus: whole.cpus.saturating_sub(used.cpus),
+            };
+            if left.vm_bytes > 0 || left.cpus > 0 {
+                room.rest = Some(room.rest.map_or(left, |rest| rest.plus(left)));
+            }
+        }
+        room
+    }
+
+    /// Whether a kept machine of size `kept` has the memory and vCPUs of a deploy of `size`.
+    fn holds(&self, kept: Size, size: Size) -> bool {
+        kept.vm_bytes() >= size.vm_bytes() && self.vcpus_of(kept) >= self.vcpus_of(size)
+    }
+
+    /// How many machines the owner keeps for deploys.
+    pub fn kept_machines(&self) -> u32 {
+        self.deploy_reserve.iter().sum()
+    }
+
+    /// A machine of `size` as admission counts one that has not started: all of it still to come.
+    pub(crate) fn unstarted(&self, size: Size) -> Charge {
+        Charge {
+            vm_bytes: size.vm_bytes(),
+            host_bytes: self.host_bytes(size),
+            resident_bytes: 0,
+            cpus: self.vcpus_of(size),
+        }
+    }
+
+    /// Whether the machines kept for deploys fit the host together, with nothing else running.
+    fn check_reserve(&self) -> Result<(), SettingsError> {
+        let kept = self.kept_left([]);
+        let mut charges = Vec::with_capacity(kept.len());
+        for size in kept.iter().copied() {
+            if let Err(why) = crate::budget::admit_idle(
+                self,
+                &self.away,
+                self.total_bytes,
+                &charges,
+                &KeptRoom::default(),
+                size,
+            ) {
+                return Err(SettingsError::DeployReserve {
+                    machines: kept.len() as u32,
+                    kept_bytes: kept.iter().map(|size| self.host_bytes(*size)).sum(),
+                    kept_cpus: kept.iter().map(|size| self.vcpus_of(*size)).sum(),
+                    why: why.name(),
+                    cap_bytes: self
+                        .ci_bytes
+                        .map_or(self.away.cap_bytes, |ci| ci.min(self.away.cap_bytes)),
+                    cpus: self.away.cpus,
+                });
+            }
+            charges.push(self.unstarted(size));
+        }
+        Ok(())
     }
 
     /// Whether this host books more vCPUs than its CPUs: [`Settings::cpu_overcommit_percent`] above 100 by at least
@@ -917,7 +1077,7 @@ impl Settings {
 
     /// vCPUs of a VM of this size.
     pub fn vcpus_of(&self, size: Size) -> u32 {
-        self.vcpus[size.index()]
+        self.vcpus[size.machine().index()]
     }
 
     /// vCPUs of a VM of this size, or of a macOS machine's ([`Settings::macos_vcpus`]) when it is one and they are

@@ -3,6 +3,10 @@ use crate::labels::LabelSet;
 /// The VM sizes a job can ask for with a `cf-<n>g` label, in GB.
 pub const SIZES_GB: [u32; 4] = [2, 4, 6, 8];
 
+/// The deploy labels with the size in GB of the machine each is the twin of: a deploy's scale set of its own, in a
+/// machine of that size.
+pub const DEPLOY_SIZES: [(&str, u32); 2] = [("cf-deploy", 2), ("cf-deploy-4g", 4)];
+
 /// What `self-hosted` without a size label means, in GB.
 pub const DEFAULT_SIZE_GB: u32 = 4;
 
@@ -19,19 +23,34 @@ pub enum SizeError {
 
 /// Whether a (lowercase) label has the shape of a size label, `cf-<digits>g`, valid or not.
 fn has_size_shape(label: &str) -> bool {
-    label
-        .strip_prefix("cf-")
-        .and_then(|rest| rest.strip_suffix('g'))
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    is_deploy_label(label)
+        || label
+            .strip_prefix("cf-")
+            .and_then(|rest| rest.strip_suffix('g'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The size in GB a (lowercase) label names, when it is one of the size labels spelled the one way they are:
 /// `cf-2g`, `cf-4g`, `cf-6g`, `cf-8g`. `cf-04g` is not one: two spellings of a size would be two scale sets.
 fn size_of(label: &str) -> Option<u32> {
-    SIZES_GB.into_iter().find(|n| label == format!("cf-{n}g"))
+    SIZES_GB
+        .into_iter()
+        .find(|n| label == format!("cf-{n}g"))
+        .or_else(|| {
+            DEPLOY_SIZES
+                .iter()
+                .find(|(deploy, _)| *deploy == label)
+                .map(|(_, n)| *n)
+        })
 }
 
-/// Whether a (lowercase) label is one of the valid size labels: `cf-2g`, `cf-4g`, `cf-6g`, `cf-8g`.
+/// Whether a (lowercase) label is one of [`DEPLOY_SIZES`]' deploy labels.
+pub fn is_deploy_label(label: &str) -> bool {
+    DEPLOY_SIZES.iter().any(|(deploy, _)| *deploy == label)
+}
+
+/// Whether a (lowercase) label is one of the valid size labels: `cf-2g`, `cf-4g`, `cf-6g`, `cf-8g`, or a deploy
+/// label ([`DEPLOY_SIZES`]).
 pub fn is_size_label(label: &str) -> bool {
     size_of(label).is_some()
 }

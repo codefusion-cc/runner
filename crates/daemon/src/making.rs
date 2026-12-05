@@ -50,7 +50,7 @@ pub struct Making {
     /// Until when no room is made after room that could not be made was given up.
     resting: Option<Millis>,
     /// Since when each size's polls have found no room.
-    starved: [Option<Millis>; 4],
+    starved: [Option<Millis>; 6],
     /// The size the console named this host to make room for: on a headless host, the only one it makes room for.
     named: Option<Size>,
 }
@@ -202,7 +202,7 @@ impl Making {
     /// What a poll of `size` offers GitHub: as many machines as fit, or a place in line.
     pub fn offer(&mut self, budget: &Budget, now: Now, size: Size) -> Offered {
         let at = size.index();
-        let free = budget.free(now).of(size);
+        let free = budget.free_of(now, size);
         if free > 0 {
             self.starved[at] = None;
             return Offered::Free(free);
@@ -281,7 +281,10 @@ fn held_back(settings: &Settings, why: Option<Refusal>) -> bool {
 /// that ends leaves its room to a job of the size by itself, and the Mac would run one without them.
 fn worth(settings: &Settings, status: &Status, size: Size) -> bool {
     !status.slots.is_empty()
-        && status.slots.iter().all(|held| held.size < size)
+        && status
+            .slots
+            .iter()
+            .all(|held| held.size.vm_bytes() < size.vm_bytes())
         && theirs(settings, status, size)
 }
 
@@ -292,5 +295,6 @@ pub fn theirs(settings: &Settings, status: &Status, size: Size) -> bool {
         .reading
         .map(|reading| reading.available_bytes.saturating_add(status.resident_bytes));
     without_machines
-        .is_some_and(|available| cf_budget::admit(settings, &status.limits, available, &[], size).is_ok())
+        // The machines kept for deploys stay kept when ours end: room made for a size only they keep out never comes.
+        .is_some_and(|available| cf_budget::admit_alone(settings, &status.limits, available, size).is_ok())
 }

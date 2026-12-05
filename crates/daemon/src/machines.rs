@@ -232,14 +232,23 @@ pub struct Snapshot {
     pub stuck: Vec<String>,
     /// Jobs that wait in line for memory.
     pub waiting: usize,
-    /// What one more machine of each size meets, in the order of [`Size::ALL`].
+    /// What one more machine of each machine size meets, in the order of [`Size::ALL`].
     pub rooms: [SizeRoom; 4],
+    /// The same of each deploy size, in the order of [`Size::DEPLOY`].
+    pub deploy_rooms: [SizeRoom; 2],
 }
 
 impl Snapshot {
     /// What one more machine of this size meets.
     pub fn room(&self, size: Size) -> &SizeRoom {
-        &self.rooms[size.index()]
+        self.every_room()
+            .find(|room| room.size == size)
+            .expect("every size has a room")
+    }
+
+    /// What one more machine of every size meets, in the order of [`Size::EVERY`].
+    pub fn every_room(&self) -> impl Iterator<Item = &SizeRoom> {
+        self.rooms.iter().chain(&self.deploy_rooms)
     }
 
     /// What keeps one more machine of this size from starting although the Mac takes jobs and has slots left, in
@@ -299,17 +308,17 @@ const PLACE: &str = "place in line";
 #[derive(Default)]
 struct Offer {
     /// The sizes of which a listener heard that a machine fits, since every bell last rang.
-    room: [bool; 4],
+    room: [bool; 6],
     /// The sizes of which a listener heard that none fits, since every bell last rang.
-    none: [bool; 4],
+    none: [bool; 6],
     /// When a look last told the listeners.
     told: Option<Millis>,
     /// What the log last said keeps a machine of each size from starting on the open Mac, or [`PLACE`]; nothing
     /// while one fits.
-    short: [Option<&'static str>; 4],
+    short: [Option<&'static str>; 6],
     /// When the log last said so, which stays when a machine fits again: it is what [`SAY_AGAIN_AFTER`] counts
     /// from.
-    said: [Option<Millis>; 4],
+    said: [Option<Millis>; 6],
 }
 
 /// Room for one job of `size` a scale set's poll offered GitHub at `at`, the last of `polls` in a row that did (none
@@ -413,6 +422,8 @@ struct Inner<H> {
     demand: BTreeMap<SetKey, bool>,
     /// The scale sets whose jobs go first ([`crate::first::First`]) that asked for room.
     first_sets: BTreeSet<SetKey>,
+    /// The scale sets of a deploy size that offered room: one whose deploys were just queued asks again at once.
+    deploy_sets: BTreeSet<SetKey>,
     /// For which size room is made.
     making: Making,
     /// The slots of the jobs of a capped kind (Docker, macOS); one given back leaves at the next count.
@@ -532,6 +543,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 passed_over: BTreeMap::new(),
                 demand: BTreeMap::new(),
                 first_sets: BTreeSet::new(),
+                deploy_sets: BTreeSet::new(),
                 making: Making::default(),
                 capped: BTreeMap::new(),
                 // A failure the Runner before found holds until a check passes: nothing Docker comes meanwhile. A
@@ -731,8 +743,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             .any(|(id, &wants)| wants && inner.demand.get(id) != Some(&true));
         let others_offer = inner.standing.keys().any(|id| demand.get(id) == Some(&false));
         // A scale set whose jobs go first offers its own room only while it has jobs queued: its poll asks again.
+        // So does a deploy set, which goes before the others only while it has jobs queued.
         let first_queued = demand.iter().any(|(id, &wants)| {
-            wants && inner.demand.get(id) != Some(&true) && inner.first_sets.contains(id)
+            wants
+                && inner.demand.get(id) != Some(&true)
+                && (inner.first_sets.contains(id) || inner.deploy_sets.contains(id))
         });
         inner.demand = demand;
         drop(inner);
@@ -914,7 +929,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     /// slot can change), none of a size of which one fits or that has one. Whoever hears yes rings the bells
     /// ([`Machines::ring`]).
     fn owed(inner: &Inner<H>, now: Now, gone: bool) -> bool {
-        Size::ALL.into_iter().any(|size| {
+        Size::EVERY.into_iter().any(|size| {
             let at = size.index();
             let fits = match inner.budget.fits(now, size) {
                 Ok(()) => true,
@@ -930,27 +945,32 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     fn ring(&self) {
         {
             let mut inner = self.lock();
-            inner.offer.room = [false; 4];
-            inner.offer.none = [false; 4];
+            inner.offer.room = [false; 6];
+            inner.offer.none = [false; 6];
         }
         (self.nudge)();
     }
 
     /// What one more machine of this size meets now: how many more fit, and when none does, why in the budget's
-    /// word. A size these settings never run is `never`; memory the Mac's own machines hold, or have still to take,
+    /// word. A size these settings never run is `never`, or `kept-for-deploys` when only the machines kept for deploys
+    /// keep it out; memory the Mac's own machines hold, or have still to take,
     /// is `full`, not `memory`: they are there to see.
     fn room(inner: &Inner<H>, now: Now, status: &Status, size: Size) -> SizeRoom {
         let settings = inner.budget.settings();
         let mut room = SizeRoom {
             size,
-            free: Some(status.free.of(size)),
+            free: Some(status.free_of(size)),
             why: None,
             need_bytes: None,
             short_bytes: None,
         };
-        if settings.can_run(size).is_err() {
+        if let Err(never) = settings.can_run(size) {
             room.free = None;
-            room.why = Some("never");
+            // A size only the machines kept for deploys keep out says so: the owner can give them up.
+            room.why = Some(match never {
+                cf_budget::Refusal::KeptForDeploys { .. } => never.name(),
+                _ => "never",
+            });
             return room;
         }
         match inner.budget.fits(now, size) {
@@ -1839,6 +1859,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         self.holds(&mut inner, now);
         let budget = inner.budget.status(now);
         let rooms = Size::ALL.map(|size| Self::room(&inner, now, &budget, size));
+        let deploy_rooms = Size::DEPLOY.map(|size| Self::room(&inner, now, &budget, size));
         let open = budget.level == Level::Open;
         let reason = budget.closed_by.map_or("", |r| r.name()).to_string();
         Snapshot {
@@ -1887,6 +1908,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             stuck: inner.stuck.iter().cloned().collect(),
             waiting: inner.waiting.len(),
             rooms,
+            deploy_rooms,
             budget,
         }
     }
@@ -2325,6 +2347,9 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
     fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>) -> usize {
         let open = self.open_slots(size);
         let mut inner = self.lock();
+        if size.is_deploy() && !inner.deploy_sets.contains(set) {
+            inner.deploy_sets.insert(set.clone());
+        }
         let now = inner.host.now();
         let wall = self.clock.now();
         // The poll this one replaces offers nothing any more, nor does one that has surely ended, nor waits a scale
@@ -2342,10 +2367,21 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         // when it was offered.
         let mine = wants(set);
         let counts = |id: &SetKey| id != set && (!mine || wants(id));
+        // A deploy set's poll with a deploy queued goes before every other: it takes no notice of the room offered to
+        // sets of other sizes, which wait behind it in line if GitHub hands them a job too. One whose queue is unread
+        // takes its turn as any set does, or an idle one would keep a full host from every other size.
+        let deploy = size.is_deploy() && inner.demand.get(set) == Some(&true);
+        let ahead = |other: Size| !deploy || other.is_deploy();
         let mut others: Vec<Size> = inner
             .standing
             .iter()
-            .filter(|&(id, _)| counts(id))
+            .filter(|&(id, standing)| counts(id) && ahead(standing.size))
+            .map(|(_, standing)| standing.size)
+            .collect();
+        let behind: Vec<Size> = inner
+            .standing
+            .iter()
+            .filter(|&(id, standing)| counts(id) && !ahead(standing.size))
             .map(|(_, standing)| standing.size)
             .collect();
         // Those passed over before go first, but not before a poll offered room twice: GitHub counts the smaller of
@@ -2357,7 +2393,9 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
                 inner
                     .passed_over
                     .iter()
-                    .filter(|&(id, passed)| counts(id) && since.is_none_or(|since| passed.since < since))
+                    .filter(|&(id, passed)| {
+                        counts(id) && ahead(passed.size) && since.is_none_or(|since| passed.since < since)
+                    })
                     .map(|(_, passed)| passed.size),
             );
         }
@@ -2387,6 +2425,12 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
             return 0;
         }
         inner.passed_over.remove(set);
+        // Room a deploy takes from polls of other sizes in flight: they end, and ask again beside it.
+        let crowded = before.is_none() && !behind.is_empty() && {
+            let mut all = others.clone();
+            all.extend(&behind);
+            !inner.budget.fits_beside(now, &all, size, &turn)
+        };
         inner.standing.insert(
             set.clone(),
             Standing {
@@ -2395,6 +2439,10 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
                 polls: before.map_or(1, |standing| standing.polls.saturating_add(1)),
             },
         );
+        if crowded {
+            drop(inner);
+            self.ring();
+        }
         1
     }
 
