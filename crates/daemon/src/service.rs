@@ -669,15 +669,9 @@ fn kept_pause(path: Option<&std::path::Path>) -> bool {
 fn held_back(what: &str, limit: &Limit) -> String {
     format!(
         "{what}: not read until {}, after GitHub's rate limit resets ({})",
-        iso(epoch_secs(limit.until)),
+        iso(secs(limit.until)),
         limit.error
     )
-}
-
-/// Whole seconds since 1970.
-fn epoch_secs(at: SystemTime) -> i64 {
-    at.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// A moment as the console reads it.
@@ -1094,10 +1088,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let now = shared.clock.now();
         let unit = (shared.config.jitter)();
         let mut limits = shared.limits.lock().expect("limits");
+        let before = limits.holding(of, now).map(|limit| limit.until);
+        // Said once for each limit, not for every read that met it, and again when it moved later.
         if limits.note(of, error, now, shared.config.discover_every, unit)
             && let Some(limit) = limits.holding(of, now)
+            && before != Some(limit.until)
         {
-            tracing::warn!(installation = ?of, until = %iso(epoch_secs(limit.until)), %error, "GitHub's rate limit: no call until it resets");
+            tracing::warn!(installation = ?of, until = %iso(secs(limit.until)), %error, "GitHub's rate limit: no call until it resets");
         }
     }
 
@@ -1274,11 +1271,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         kept
     }
 
-    /// What a host stands on for the repositories this look could not read and it serves nothing of yet, a Runner
-    /// that started again or a host made again under its name while GitHub's rate limit is used up: its scale sets
-    /// GitHub still has, with the names this host gives and sizes it runs now. They are served until a look reads the
-    /// repository, which closes and deletes those its workflows no longer ask for. A repository it serves something
-    /// of keeps what it serves, and costs no call here.
+    /// What a host stands on for the repositories a rate limit kept this look from reading, which no look of this
+    /// run has read and it serves nothing of, a Runner that started again or a host made again under its name while
+    /// GitHub's rate limit is used up: its scale sets GitHub still has, with the names this host gives and sizes it
+    /// runs now. They are served until a look reads the repository, which closes and deletes those its workflows no
+    /// longer ask for. A repository a look of this run read keeps what that look decided, and costs no call here.
+    /// It needs the list of the installation's repositories: one refused at the start of a run has none to stand on.
     async fn standing(&self, read: &Read) -> BTreeMap<String, Wanted> {
         let shared = &self.shared;
         let machine = &shared.config.machine;
@@ -1286,6 +1284,19 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if read.unread.is_empty() || shared.config.policy.trusted.is_some() {
             return standing;
         }
+        let read_before: BTreeSet<String> = shared
+            .main
+            .lock()
+            .expect("main")
+            .as_ref()
+            .map(|last| {
+                last.repos
+                    .iter()
+                    .map(|(repo, _)| repo.full_name.clone())
+                    .filter(|name| !last.unread.contains(name))
+                    .collect()
+            })
+            .unwrap_or_default();
         let serves: BTreeSet<String> = shared
             .serving
             .lock()
@@ -1294,9 +1305,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .map(|s| s.state.lock().expect("set").repo.clone())
             .collect();
         let settings = shared.machines.settings();
-        for (repo, _) in &read.repos {
+        for (repo, installation) in &read.repos {
             let name = &repo.full_name;
-            if !read.unread.contains(name) || serves.contains(name) {
+            if !read.unread.contains(name)
+                || serves.contains(name)
+                || read_before.contains(name)
+                || self.limit_of(Some(*installation)).is_none()
+            {
                 continue;
             }
             let Some(client) = shared.clients.lock().expect("clients").get(name).cloned() else {
@@ -1543,6 +1558,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             repos.iter().map(|_| None).collect();
         let mut next = order.iter().copied();
         let mut reads = tokio::task::JoinSet::new();
+        let mut held: BTreeMap<usize, Limit> = BTreeMap::new();
         loop {
             while reads.len() < QUEUE_READS
                 && let Some(i) = next.next()
@@ -1551,7 +1567,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     (shared.app.clone(), repos[i].1, repos[i].0.full_name.clone());
                 if let Some(limit) = self.limit_of(Some(installation)) {
                     // Not asked until GitHub's rate limit resets.
-                    answers[i] = Some(Err(limit.error));
+                    held.insert(i, limit);
                     continue;
                 }
                 reads.spawn(async move { (i, app.waiting_jobs(installation, &name).await) });
@@ -1570,17 +1586,27 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         // Out of time: the reads still going end here.
         drop(reads);
-        // What the queue of a repository no longer served last read as is not needed again.
+        // What a repository no longer served last read as is not needed again.
         shared
             .app
-            .forget_queues(|name| read.repos.iter().any(|(repo, _)| repo.full_name == name));
-        if let Some(&i) = order.iter().find(|&&i| answers[i].is_none()) {
+            .forget_repos(|name| read.repos.iter().any(|(repo, _)| repo.full_name == name));
+        if let Some(&i) = order
+            .iter()
+            .find(|&&i| answers[i].is_none() && !held.contains_key(&i))
+        {
             shared.queue_cursor.store(i, Ordering::Relaxed);
         }
         let mut queue = QueueRead::default();
         let mut late: Vec<String> = Vec::new();
-        for ((repo, _), answer) in repos.into_iter().zip(answers) {
+        for (i, ((repo, _), answer)) in repos.into_iter().zip(answers).enumerate() {
             let name = &repo.full_name;
+            if let Some(limit) = held.get(&i) {
+                queue
+                    .problems
+                    .push(held_back(&format!("{name}: its queued jobs"), limit));
+                queue.unread.insert(name.clone());
+                continue;
+            }
             let waiting = match answer {
                 Some(Ok(waiting)) => waiting,
                 // Refused, not limited: a rate limit is no missing permission.

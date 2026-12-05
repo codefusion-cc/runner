@@ -1209,6 +1209,21 @@ async fn a_runner_started_again_while_the_limit_is_used_up_serves_the_scale_sets
     );
 }
 
+/// A Runner started again while GitHub fails otherwise stands on nothing: only a rate limit says what it served
+/// may still be asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_while_github_fails_otherwise_serves_nothing_it_did_not_read() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set", || rig.github.scale_sets().len() == 1).await;
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", Reply::text(500, "boom"));
+    rig.service.discover().await;
+    assert!(rig.service.sets().is_empty(), "{:?}", rig.service.sets());
+    assert_eq!(rig.service.next_retry(), None);
+}
+
 /// The list of repositories refused for the limit on a host that serves them: it keeps them, and asks again only
 /// after the reset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6621,6 +6636,12 @@ async fn a_queue_refused_for_the_rate_limit_is_not_asked_again_before_the_reset(
     assert!((60..=91).contains(&retry), "{retry}");
     rig.later(Duration::from_secs(u64::try_from(retry - 2).expect("ahead")));
     rig.service.look_at_queue().await;
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains(&format!("{REPO}: its queued jobs: not read until "))
+            && error.contains("after GitHub's rate limit resets"),
+        "{error}"
+    );
     rig.service.discover().await;
     assert_eq!(
         rig.github.count("/actions/runs") - before,

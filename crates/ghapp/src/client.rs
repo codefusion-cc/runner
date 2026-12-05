@@ -281,13 +281,16 @@ struct RunJobs {
     read: Arc<RunRead>,
 }
 
+/// An answer kept with its ETag.
+type Tagged<T> = (String, Arc<T>);
+
 struct Inner {
     rest: Rest,
     source: Arc<dyn TokenSource>,
     /// What each repository's workflows last read as.
     workflows: Mutex<HashMap<String, Workflows>>,
-    /// Each listing of variables by path, as last read with its ETag, when it was one page.
-    variables: Mutex<HashMap<String, (String, Arc<VariablesPage>)>>,
+    /// Each listing of variables by repository and path, as last read with its ETag, when it was one page.
+    variables: Mutex<HashMap<(String, String), Tagged<VariablesPage>>>,
     /// What each repository's queue last read as.
     queue: Mutex<HashMap<String, QueueCache>>,
 }
@@ -380,18 +383,20 @@ impl GitHubApp {
             .await
     }
 
-    /// Every page of an installation's listing from `first` on. A listing of more than [`MAX_PAGES`] pages is
-    /// [`Error::Refused`]: one that names a next page for ever is not read for ever.
+    /// Every page of an installation's listing `first` from page `from` on, `read` of its pages read already. A
+    /// listing of more than [`MAX_PAGES`] pages is [`Error::Refused`]: one that names a next page for ever is not
+    /// read for ever.
     async fn pages(
         &self,
         installation: i64,
         repo: Option<&str>,
         first: &str,
+        (from, read): (&str, usize),
     ) -> Result<Vec<Response>, Error> {
         let mut pages = vec![];
-        let mut next = Some(first.to_string());
+        let mut next = Some(from.to_string());
         while let Some(page) = next {
-            if pages.len() == MAX_PAGES {
+            if read + pages.len() >= MAX_PAGES {
                 return Err(Rest::too_many_pages(first));
             }
             let response = self
@@ -459,10 +464,8 @@ impl GitHubApp {
             repositories: Vec<Repo>,
         }
         let mut all = vec![];
-        for page in self
-            .pages(installation, None, "/installation/repositories?per_page=100")
-            .await?
-        {
+        let first = "/installation/repositories?per_page=100";
+        for page in self.pages(installation, None, first, (first, 0)).await? {
             all.extend(decode::<Page>("repositories", &page)?.repositories);
         }
         Ok(all)
@@ -609,7 +612,8 @@ impl GitHubApp {
                 .map(|v| (v.name, v.value))
                 .collect())
         };
-        let known = self.inner.variables.lock().expect("variables").get(path).cloned();
+        let key = (repo.to_string(), path.to_string());
+        let known = self.inner.variables.lock().expect("variables").get(&key).cloned();
         let (tag, first) = self
             .read_if(installation, repo, path, known.as_ref(), |response| {
                 Ok(VariablesPage {
@@ -622,14 +626,14 @@ impl GitHubApp {
         let cache = |kept: Option<(String, Arc<VariablesPage>)>| {
             let mut variables = self.inner.variables.lock().expect("variables");
             match kept {
-                Some(kept) => variables.insert(path.to_string(), kept),
-                None => variables.remove(path),
+                Some(kept) => variables.insert(key.clone(), kept),
+                None => variables.remove(&key),
             };
         };
         match first.next.clone() {
             Some(next) => {
                 cache(None);
-                for page in self.pages(installation, Some(repo), &next).await? {
+                for page in self.pages(installation, Some(repo), path, (&next, 1)).await? {
                     all.extend(read(&page)?);
                 }
             }
@@ -730,13 +734,20 @@ impl GitHubApp {
         Ok(waiting)
     }
 
-    /// Forgets what the queues of the repositories `keep` turns down last read as.
-    pub fn forget_queues(&self, keep: impl Fn(&str) -> bool) {
-        self.inner
-            .queue
+    /// Forgets what the queues, workflows and variables of the repositories `keep` turns down last read as.
+    pub fn forget_repos(&self, keep: impl Fn(&str) -> bool) {
+        let inner = &self.inner;
+        inner.queue.lock().expect("queue").retain(|repo, _| keep(repo));
+        inner
+            .workflows
             .lock()
-            .expect("queue")
+            .expect("workflows")
             .retain(|repo, _| keep(repo));
+        inner
+            .variables
+            .lock()
+            .expect("variables")
+            .retain(|(repo, _), _| keep(repo));
     }
 
     /// A page of a listing of runs and its ETag: GitHub's, or the last one when GitHub says it is unchanged.

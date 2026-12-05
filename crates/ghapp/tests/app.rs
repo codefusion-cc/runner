@@ -148,6 +148,26 @@ async fn a_listing_that_names_a_next_page_for_ever_is_refused() {
     assert_eq!(h.fake.count("GET /installation/repositories"), 100);
 }
 
+// added: the variables, read through their ETag's first page, are held to the same hundred pages.
+#[tokio::test]
+async fn variables_that_name_a_next_page_for_ever_are_refused() {
+    let h = harness().await;
+    let route = "GET /repos/org/app/actions/variables";
+    let link = format!(
+        "<{}/repos/org/app/actions/variables?page=2>; rel=\"next\"",
+        h.fake.url()
+    );
+    let page = Reply::json(&serde_json::json!({
+        "total_count": 1,
+        "variables": [{"name": "CI_RUNNER", "value": "cf-4g"}]
+    }))
+    .with_header("link", &link);
+    h.fake.fail(route, page, 150);
+    let error = h.app.variables(1, "org/app").await.unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error:?}");
+    assert_eq!(h.fake.count(route), 100);
+}
+
 // Go: TestWorkflowFiles
 #[tokio::test]
 async fn workflow_files_are_fetched_only_when_their_content_changed() {
@@ -482,6 +502,26 @@ async fn the_workflow_listing_is_asked_for_with_its_etag_and_a_failure_keeps_it(
         changed
     );
     assert_eq!(h.fake.not_modified(), 4);
+}
+
+// added: what a repository no longer served last read as is forgotten: its next read asks without an ETag.
+#[tokio::test]
+async fn a_forgotten_repository_is_read_again_without_its_etags() {
+    let h = harness().await;
+    h.fake.set_workflow("org/app", "ci.yml", "jobs: {}\n");
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    for _ in 0..2 {
+        h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+        h.app.variables(1, "org/app").await.unwrap();
+    }
+    h.app.forget_repos(|repo| repo != "org/app");
+    h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    h.app.variables(1, "org/app").await.unwrap();
+    for needle in ["contents/.github/workflows", "actions/variables"] {
+        let tags = tags_sent(&h, needle);
+        assert!(tags[1].is_some(), "{needle}: {tags:?}");
+        assert_eq!(tags.last().cloned().flatten(), None, "{needle}: {tags:?}");
+    }
 }
 
 // added: each listing of variables is asked for with its ETag, as the workflows' listing is.
@@ -935,7 +975,7 @@ async fn an_unchanged_queue_is_answered_304_and_the_last_result_stands() {
     let h = harness().await;
     h.fake.queue_job("org/app", &["self-hosted", "cf-2g"], "build");
     h.app.waiting_jobs(1, "org/app").await.unwrap();
-    h.app.forget_queues(|repo| repo != "org/app");
+    h.app.forget_repos(|repo| repo != "org/app");
     h.app.waiting_jobs(1, "org/app").await.unwrap();
     assert_eq!(h.fake.not_modified(), 0);
     h.app.waiting_jobs(1, "org/app").await.unwrap();
