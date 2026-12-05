@@ -1715,10 +1715,107 @@ mod tests {
             self.start().expect("a Runner starts on it").settings
         }
 
-        /// A Runner started on what the files hold now, as `daemon` starts one.
+        /// A Runner started on what the files hold now, as `daemon` starts one, once the state folder's lock is free.
         fn start(&self) -> Result<Starting, String> {
-            start_on(FIXED, &self.path)
+            once_free(|| start_on(FIXED, &self.path))
         }
+    }
+
+    /// What `take` gives once the state folder's lock is free. A process another test starts the moment a Runner
+    /// ends holds a copy of the lock from its fork until it has become its program, so the Runner seems to run on for
+    /// that moment. A lock still held after 5 seconds, and any other refusal, is said as it is.
+    fn once_free<T>(mut take: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let began = std::time::Instant::now();
+        loop {
+            match take() {
+                Err(why)
+                    if why.starts_with("another Runner runs over")
+                        && began.elapsed() < Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                taken => return taken,
+            }
+        }
+    }
+
+    /// A process forked the moment a Runner ends holds the lock until it becomes its program: a Runner started then
+    /// is refused, and one started once the copy is gone runs. Forked by hand and held on purpose, on Linux and macOS
+    /// alike.
+    #[test]
+    fn a_runner_starts_once_a_process_forked_meanwhile_lets_go_of_the_lock() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", ""));
+        let started = here.start().expect("a Runner starts");
+        let (mut forked, says) = std::io::pipe().expect("a pipe");
+        let said = says.as_raw_fd();
+        let child = std::thread::spawn(move || {
+            let mut command = std::process::Command::new("/usr/bin/true");
+            // SAFETY: write(2) and nanosleep(2) only, both async-signal-safe, between the fork and the program.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::write(said, b"f".as_ptr().cast(), 1);
+                    let hold = libc::timespec {
+                        tv_sec: 2,
+                        tv_nsec: 0,
+                    };
+                    libc::nanosleep(&hold, std::ptr::null_mut());
+                    Ok(())
+                });
+            }
+            let status = command.status();
+            drop(says);
+            status
+        });
+        forked.read_exact(&mut [0u8]).expect("forked");
+        drop(started);
+        let refused = start_on(FIXED, &here.path)
+            .err()
+            .expect("the fork's copy holds the lock");
+        assert!(refused.starts_with("another Runner runs over"), "{refused}");
+        let again = here.start().expect("a Runner starts once the copy is gone");
+        assert!(child.join().expect("the fork").expect("ran").success());
+        drop(again);
+    }
+
+    /// The console's settings are checked by a Runner that holds its state folder's lock: no check takes or lets go of
+    /// it, however many run in a row or at once, so none is refused as if another Runner ran, and the Runner keeps
+    /// the folder.
+    #[test]
+    fn checks_in_a_row_and_at_once_never_touch_the_state_folders_lock() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
+        let started = here.start().expect("a Runner starts");
+        let file = &started.settings;
+        for round in 0..200u32 {
+            let jobs = 1 + round % 2;
+            assert!(
+                file.change(&change(&[("max_jobs", jobs.into())])).is_ok(),
+                "round {round}"
+            );
+        }
+        std::thread::scope(|threads| {
+            for thread in 0..4u32 {
+                threads.spawn(move || {
+                    for round in 0..50u32 {
+                        let jobs = 1 + (thread + round) % 3;
+                        let changed = file.change(&change(&[("max_jobs", jobs.into())]));
+                        assert!(changed.is_ok(), "thread {thread}, round {round}: {changed:?}");
+                        assert!(
+                            !matches!(file.look(), SettingsLook::Unusable { .. }),
+                            "thread {thread}, round {round}"
+                        );
+                    }
+                });
+            }
+        });
+        let refused = start_on(FIXED, &here.path)
+            .err()
+            .expect("the Runner still holds the folder");
+        assert!(refused.starts_with("another Runner runs over"), "{refused}");
     }
 
     #[test]
@@ -2885,7 +2982,7 @@ mod tests {
         assert!(refused.starts_with("another Runner runs over"), "{refused}");
         assert_eq!(std::fs::read_to_string(&here.path).expect("read"), before);
         drop(runs);
-        let started = start_on(FIXED, &here.path).unwrap_or_else(|why| panic!("starts: {why}"));
+        let started = here.start().unwrap_or_else(|why| panic!("starts: {why}"));
         assert_eq!(started.config.app_dir, None);
         assert_eq!(started.settings.read, std::fs::read(&here.path).expect("read"));
     }
@@ -2978,12 +3075,7 @@ mod tests {
             "{refused}"
         );
         drop(first);
-        // A process another test starts at this moment holds a copy of the lock until it has become its program.
-        let began = std::time::Instant::now();
-        while only_runner(&config).is_err() && began.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        only_runner(&config).expect("the folder is free once its Runner is gone");
+        once_free(|| only_runner(&config)).expect("the folder is free once its Runner is gone");
     }
 
     #[cfg(target_os = "macos")]
