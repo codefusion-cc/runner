@@ -37,9 +37,10 @@ pub use adapters::SetRegistry;
 pub use ends::{EndKind, machine_end};
 pub use log::{Lines, ROLL_AT};
 pub use machines::{
-    Answer, DOCKER_FULL, JobReport, MachineConfig, MachineFacts, MachineParts, MachineStatus, Machines,
-    OFFER_STANDS, RESULT_WAIT, Registration, Reports, SizeRoom, Snapshot,
+    Answer, DOCKER_FULL, InLine, JobReport, MachineConfig, MachineFacts, MachineParts, MachineStatus,
+    Machines, OFFER_STANDS, RESULT_WAIT, Registration, Reports, SizeRoom, Snapshot,
 };
+pub use making::PASSED_LIMIT;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use platform::{
     HostMachines, HostService, HostSetup, Platform, This, budget_settings, host_service, job_disks_bytes,

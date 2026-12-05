@@ -118,6 +118,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
         }
     }
 
+    fn makes_room_again(&self, size: Size) -> bool {
+        self.machines.makes_room_again(size)
+    }
+
     fn withdraw_offer(&self, set: &SetKey) {
         self.machines.withdraw_offer(set);
     }

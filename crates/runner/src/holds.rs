@@ -260,6 +260,17 @@ fn busy(status: &LocalStatus) -> String {
     parts.join("; ")
 }
 
+/// One job in line, in a line: `cf-6g in line since <when>: memory, holds the host`.
+fn in_line(job: &holds::StatusWaiting) -> String {
+    let lacks = job.lacks.as_deref().unwrap_or("starts now");
+    let holds = if job.holds {
+        "holds the host"
+    } else {
+        "others may start"
+    };
+    format!("{} in line since {}: {lacks}, {holds}", job.size, job.since)
+}
+
 /// Whether a Runner holds the state folder's lock. Asked only while no status names the hold: taking the lock for
 /// that moment could keep a Runner that starts in the very same instant from starting, which its service manager
 /// then starts again.
@@ -348,6 +359,9 @@ fn status(state: &Path, json: bool) -> Result<(), String> {
                 println!("no job runs");
             } else {
                 println!("{}", busy(status));
+            }
+            for job in &status.line {
+                println!("{}", in_line(job));
             }
         }
     }
@@ -476,7 +490,35 @@ mod tests {
                 .collect(),
             coming,
             sizes: vec![],
+            line: vec![],
         }
+    }
+
+    #[test]
+    fn a_job_in_line_says_its_size_since_when_what_it_lacks_and_whether_it_holds_the_host() {
+        let job = |lacks: Option<&str>, holds| holds::StatusWaiting {
+            size: "cf-6g".into(),
+            since: "2026-12-05T10:00:00.000Z".into(),
+            lacks: lacks.map(str::to_string),
+            holds,
+        };
+        assert_eq!(
+            in_line(&job(Some("memory"), true)),
+            "cf-6g in line since 2026-12-05T10:00:00.000Z: memory, holds the host"
+        );
+        assert_eq!(
+            in_line(&job(Some("full"), false)),
+            "cf-6g in line since 2026-12-05T10:00:00.000Z: full, others may start"
+        );
+        assert_eq!(
+            in_line(&job(None, true)),
+            "cf-6g in line since 2026-12-05T10:00:00.000Z: starts now, holds the host"
+        );
+        // A status written by a Runner from before the line reads as none waiting.
+        let mut written = serde_json::to_value(status_with(vec![], 0, 0)).expect("json");
+        written.as_object_mut().expect("object").remove("line");
+        let read: LocalStatus = serde_json::from_value(written).expect("read");
+        assert!(read.line.is_empty());
     }
 
     fn folder_with(

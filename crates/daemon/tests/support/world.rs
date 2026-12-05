@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
 use cf_budget::Size;
 use cf_daemon::names::job_name;
@@ -91,6 +92,17 @@ impl World {
         World {
             parts,
             clock,
+            m,
+            registered: BTreeSet::new(),
+            next: 0,
+        }
+    }
+
+    /// The machines of a test that drives them otherwise too, a scaler's, with the same parts.
+    pub fn beside(parts: TestParts, clock: Arc<TestClock>, m: Arc<TestMachines>) -> World {
+        World {
+            clock,
+            parts,
             m,
             registered: BTreeSet::new(),
             next: 0,
@@ -260,4 +272,117 @@ impl World {
 
 pub fn ids(reports: &[JobReport]) -> Vec<String> {
     reports.iter().map(|r| r.id.clone()).collect()
+}
+
+/// A steady load: jobs of `size`, each running `job_s` and followed at once by the next, the first ones started
+/// `phases` seconds in.
+pub struct Load {
+    pub size: Size,
+    pub job_s: u64,
+    pub phases: Vec<u64>,
+}
+
+impl Load {
+    /// Three, a third of a job apart.
+    pub fn thirds(size: Size, job_s: u64) -> Load {
+        Load {
+            size,
+            job_s,
+            phases: vec![0, job_s / 3, 2 * job_s / 3],
+        }
+    }
+}
+
+/// The longest a job passed by a load of jobs `job_s` long waits on the mini, as long as GitHub leaves it here: the
+/// hold, [`cf_daemon::PASSED_LIMIT`], and a job of the load that started just before room was made again.
+pub fn passed_bound(job_s: u64) -> u64 {
+    cf_budget::HOLD_WAIT.0 / 1000 + cf_daemon::PASSED_LIMIT.0 / 1000 + job_s
+}
+
+/// A [`Load`] on a world's machines, second by second.
+pub struct Steady {
+    size: Size,
+    job_s: u64,
+    /// Whether the wall clock goes on with the Mac's, for a scaler that reads it.
+    wall: bool,
+    /// (Actions runner, when its job ends, whether the next job of the load follows it)
+    running: Vec<(String, u64, bool)>,
+    waiting: Vec<Ticket>,
+    /// The seconds since the load began.
+    pub now: u64,
+}
+
+impl Steady {
+    /// Starts the load's first jobs at their phases, and runs it until it is steady: one job's length in.
+    pub async fn start(w: &mut World, load: &Load, wall: bool) -> Steady {
+        let mut steady = Steady {
+            size: load.size,
+            job_s: load.job_s,
+            wall,
+            running: Vec::new(),
+            waiting: Vec::new(),
+            now: 0,
+        };
+        for &phase in &load.phases {
+            steady.pass(w, phase - steady.now);
+            let runner = w.running_sized(load.size).await;
+            steady.running.push((runner, phase + load.job_s, true));
+        }
+        steady.pass(w, load.job_s - steady.now);
+        steady
+    }
+
+    /// Time passes on the Mac, and on the wall clock when it goes on with it.
+    pub fn pass(&mut self, w: &World, seconds: u64) {
+        if self.wall {
+            w.clock.advance(Duration::from_secs(seconds));
+        }
+        pass(&w.m, seconds);
+        self.now += seconds;
+    }
+
+    /// A machine of another size, started now: its job runs as long as one of the load, and none follows it.
+    pub async fn begin(&mut self, w: &mut World, ticket: Ticket, size: Size) {
+        let runner = begin(w, ticket, size).await;
+        self.running.push((runner, self.now + self.job_s, false));
+    }
+
+    /// The jobs whose time is up end, the next of the load is assigned for each, and those in line that may start do.
+    pub async fn settle(&mut self, w: &mut World) {
+        let (over, on): (Vec<_>, Vec<_>) = std::mem::take(&mut self.running)
+            .into_iter()
+            .partition(|(_, end, _)| *end <= self.now);
+        self.running = on;
+        for (runner, _, next) in over {
+            w.parts.vms.end(job_name(&runner), cf_vmhost::End::Ok);
+            w.github(EventKind::Completed, &runner, "succeeded");
+            self.pass(w, 2);
+            if !next {
+                continue;
+            }
+            match w.m.claim(self.size, None) {
+                Claim::Start(ticket) => {
+                    let runner = begin(w, ticket, self.size).await;
+                    self.running.push((runner, self.now + self.job_s, true));
+                }
+                Claim::Waits { ticket, .. } => self.waiting.push(ticket),
+                other => panic!("{other:?}"),
+            }
+        }
+        for ticket in std::mem::take(&mut self.waiting) {
+            if w.m.ready(ticket) {
+                let runner = begin(w, ticket, self.size).await;
+                self.running.push((runner, self.now + self.job_s, true));
+            } else {
+                self.waiting.push(ticket);
+            }
+        }
+    }
+}
+
+/// Starts the machine of a slot that is ready, and its job: says its Actions runner.
+pub async fn begin(w: &mut World, ticket: Ticket, size: Size) -> String {
+    let runner = w.start_as(ticket, size).await.expect("starts");
+    w.github(EventKind::Started, &runner, "");
+    runner
 }

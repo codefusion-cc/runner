@@ -1,12 +1,12 @@
 //! A host that overcommits its CPUs fills up: a machine past the CPUs starts while the busy cores, with half a core
 //! for each vCPU the reading cannot show yet, stay within 90% of the CPUs; a job that waits only for CPUs does not
-//! close the host; and no job that waits holds it for more than `OVERCOMMIT_WAIT`. A host at 100 is as before.
+//! close the host; and no job that waits holds it for more than `HOLD_WAIT`, as on a host at 100.
 
 mod common;
 
 use Size::{G2, G4, G6, G8};
 use cf_budget::{
-    Assigned, Budget, CPU_WINDOW, GIB, HostFacts, Level, Limits, OVERCOMMIT_WAIT, Refusal, Settings, Size,
+    Assigned, Budget, CPU_WINDOW, GIB, HOLD_WAIT, HostFacts, Level, Limits, Millis, Refusal, Settings, Size,
     SlotId, Usage,
 };
 use common::*;
@@ -244,7 +244,7 @@ fn a_job_that_lacks_memory_as_well_closes_the_host_as_before() {
 #[test]
 fn a_job_that_waits_holds_an_overcommitting_host_for_two_minutes_at_most() {
     let (mut budget, slot, available) = memory_waiter();
-    let limit = OVERCOMMIT_WAIT.0 / 1000;
+    let limit = HOLD_WAIT.0 / 1000;
     assert_eq!(limit, 120);
     read_busy(&mut budget, 62, 61 + limit - 1, available, Some(70));
     assert_eq!(
@@ -261,7 +261,7 @@ fn a_job_that_waits_holds_an_overcommitting_host_for_two_minutes_at_most() {
 }
 
 #[test]
-fn at_100_percent_a_job_that_waits_for_cpus_closes_the_host_for_as_long_as_it_waits() {
+fn at_100_percent_a_job_that_waits_for_cpus_closes_the_host_for_the_hold_time() {
     let (mut budget, slot) = cpu_waiter(100);
     let total = budget.settings().total_bytes;
     // One of the four ends: a cf-2g would fit on the CPUs (8 of 8), and the cf-6g's 4 vCPUs (10) would not.
@@ -272,7 +272,8 @@ fn at_100_percent_a_job_that_waits_for_cpus_closes_the_host_for_as_long_as_it_wa
         .map(|held| held.slot)
         .collect();
     budget.release(running[0]).unwrap();
-    for (from, at) in [(61, 61), (62, 61 + 3600)] {
+    // It began to wait at second 60: it holds the host until 2 minutes later, as on any host.
+    for (from, at) in [(61, 61), (62, 60 + 119)] {
         read_busy(&mut budget, from, at, total, Some(70));
         assert_eq!(
             budget.claim(secs(at), G2),
@@ -281,6 +282,8 @@ fn at_100_percent_a_job_that_waits_for_cpus_closes_the_host_for_as_long_as_it_wa
         );
         assert_eq!(budget.free(secs(at)), Default::default());
     }
+    read_busy(&mut budget, 180, 180, total, Some(70));
+    assert!(budget.claim(secs(180), G2).is_ok(), "2 min");
     // The same at 200 lets the cf-2g start.
     let (mut over, _) = cpu_waiter(200);
     assert!(over.claim(secs(60), G2).is_ok());
@@ -425,6 +428,43 @@ fn a_job_that_waits_for_cpus_is_passed_only_by_one_that_leaves_it_its_memory() {
     // A cf-2g leaves it room, and passes; the host stays open.
     assert!(budget.claim(secs(60), G2).is_ok());
     assert_eq!(budget.level(secs(60)), Level::Open);
+}
+
+#[test]
+fn a_job_that_waits_for_cpus_keeps_its_memory_for_the_hold_and_two_minutes_at_least() {
+    for (hold, kept) in [(0, 120), (120, 120), (300, 300)] {
+        let limits = Limits {
+            hold_wait: Some(Millis::secs(hold)),
+            ..Limits::default()
+        };
+        let (mut budget, _) = cpu_waiter_with(limits, (2, 2, 4));
+        let total = budget.settings().total_bytes;
+        let at = 60 + kept - 1;
+        read_busy(&mut budget, 61, at, total, None);
+        assert_eq!(
+            budget.claim(secs(at), G4).map(|_| ()),
+            Err(Refusal::AssignedFirst { waiting: 1 }),
+            "a cf-4g would leave the cf-8g short of memory, {}s into a hold of {hold}s",
+            kept - 1
+        );
+        read_busy(&mut budget, at + 1, at + 1, total, None);
+        assert!(
+            budget.claim(secs(at + 1), G4).is_ok(),
+            "{kept}s into a hold of {hold}s it keeps no memory"
+        );
+    }
+}
+
+#[test]
+fn a_place_whose_job_was_taken_back_keeps_no_memory_from_a_job_that_runs() {
+    // GitHub took its job back and no new counts withdrew the place: four hours on, it lacks only CPUs still.
+    let (mut budget, cf8g) = cpu_waiter_on_a_small_host();
+    let total = budget.settings().total_bytes;
+    read_busy(&mut budget, 61, 60 + 4 * 3600, total, None);
+    let at = secs(60 + 4 * 3600);
+    assert!(budget.claim(at, G4).is_ok(), "a cf-4g starts beside it");
+    let status = budget.status(at);
+    assert_eq!((status.waiting[0].slot, status.waiting[0].holds), (cf8g, false));
 }
 
 #[test]

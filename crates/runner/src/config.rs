@@ -112,6 +112,11 @@ pub struct Config {
     /// nobody works at only, and never a trusted one. Experimental: README's "Experimental settings".
     #[serde(default)]
     pub cpu_overcommit_percent: Option<u32>,
+    /// How long a job GitHub assigned that waits for room holds the host at most, in seconds: until then nothing else
+    /// starts, after it others start beside or ahead of it while it keeps its place. 0 to 300, the five minutes after
+    /// which GitHub takes back a job no Actions runner took; left out for 120.
+    #[serde(default)]
+    pub hold_seconds: Option<u32>,
     /// The free disk under which no job starts, in GB of 2^30 bytes (`3`), at the file system of the state folder
     /// and at that of `job_disk_dir` when it is set: at least 1 and under each file system's size. Left out for 25.
     /// Set alone, it also lowers `disk_stop_gb` to itself when that is higher.
@@ -439,6 +444,15 @@ impl Config {
                 Settings::CPU_OVERCOMMIT.end()
             ));
         }
+        let hold_most = Settings::HOLD_WAIT_MOST.0 / 1000;
+        if let Some(seconds) = self
+            .hold_seconds
+            .filter(|&seconds| u64::from(seconds) > hold_most)
+        {
+            return Err(format!(
+                "hold_seconds: {seconds} is over {hold_most}, after which GitHub takes back a job no Actions runner took"
+            ));
+        }
         for (key, gb, most) in [
             ("ci_memory_gb", &self.ci_memory_gb, CI_MEMORY_GB_MAX),
             ("disk_hold_gb", &self.disk_hold_gb, DISK_GB_MAX),
@@ -680,6 +694,7 @@ impl Config {
             ci_bytes: gb_bytes(self.ci_memory_gb.as_ref()),
             ci_cpus: self.ci_cpus,
             cpu_overcommit_percent: self.cpu_overcommit_percent,
+            hold_wait: self.hold_seconds.map(|seconds| Millis::secs(seconds.into())),
             disk_hold_bytes: gb_bytes(self.disk_hold_gb.as_ref()),
             disk_evict_bytes: gb_bytes(self.disk_stop_gb.as_ref()),
             job_disk_bytes: gb_bytes(self.job_disk_gb.as_ref()),
@@ -1796,6 +1811,53 @@ mod tests {
         );
         // A trusted host saying 100 says nothing.
         assert!(trusted_with(|v| v["cpu_overcommit_percent"] = 100.into()).is_ok());
+    }
+
+    #[test]
+    fn the_hold_is_whole_seconds_from_0_to_300() {
+        assert_eq!(
+            Config::parse(WHOLE).expect("config").limits().hold_wait,
+            None,
+            "the budget's two minutes unless set"
+        );
+        for seconds in [0u32, 1, 120, 300] {
+            assert_eq!(
+                with(|v| v["hold_seconds"] = seconds.into()).map(|c| c.limits().hold_wait),
+                Ok(Some(Millis::secs(seconds.into()))),
+            );
+        }
+        for seconds in [301u64, 3600, u64::from(u32::MAX)] {
+            assert_eq!(
+                with(|v| v["hold_seconds"] = seconds.into()).map(|c| c.limits().hold_wait),
+                Err(format!(
+                    "hold_seconds: {seconds} is over 300, after which GitHub takes back a job no Actions runner took"
+                )),
+            );
+        }
+        for seconds in [
+            serde_json::json!(-1),
+            serde_json::json!(120.5),
+            serde_json::json!("120"),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert!(
+                with(|v| v["hold_seconds"] = seconds.clone()).is_err(),
+                "{seconds}"
+            );
+        }
+        // What the file says is what the budget runs with.
+        let settings = Settings::for_host(
+            cf_budget::HostFacts {
+                total_bytes: 16 * cf_budget::GIB,
+                cores: 8,
+            },
+            Mode::Dedicated,
+        );
+        let limits = with(|v| v["hold_seconds"] = 300.into()).expect("config").limits();
+        assert_eq!(
+            settings.limited(&limits).map(|s| s.hold_wait),
+            Ok(Millis::secs(300))
+        );
     }
 
     #[test]

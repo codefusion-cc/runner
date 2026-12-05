@@ -48,7 +48,7 @@ pub use host::{
 };
 pub use level::{Hold, Level, Trouble};
 pub use settings::{
-    DEFER_LIMIT, DiskShort, Limits, Mode, OVERCOMMIT_WAIT, Profile, Sandbox, Settings, SettingsError,
+    DEFER_LIMIT, DiskShort, HOLD_WAIT, Limits, Mode, Profile, Sandbox, Settings, SettingsError,
 };
 pub use size::Size;
 
