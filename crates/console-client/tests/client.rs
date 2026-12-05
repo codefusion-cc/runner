@@ -889,3 +889,27 @@ async fn events_with_empty_very_long_and_unicode_names_reach_the_console_as_the_
     assert_eq!(seen[5]["job"].as_str().map(|s| s.chars().count()), Some(300));
     assert_eq!(seen[5]["workflow"].as_str().map(|s| s.chars().count()), Some(400));
 }
+
+#[tokio::test]
+async fn the_peak_without_cache_goes_as_memory_peak_no_cache_bytes_and_is_left_out_when_unknown() {
+    let w = world().await;
+    let mut report = support::report("mac-a");
+    let mut known = support::event(1);
+    if let Some(machine) = &mut known.machine {
+        machine.memory_peak_bytes = Some(3450 << 20);
+        machine.memory_peak_no_cache_bytes = Some(800 << 20);
+    }
+    report.jobs = vec![known, support::event(3)];
+    w.client
+        .report(&report)
+        .await
+        .expect("the console takes the field, or drops it when it does not know it");
+    let events = w.fake.job_events();
+    assert_eq!(
+        events[0]["machine"]["memoryPeakNoCacheBytes"],
+        json!(800u64 << 20)
+    );
+    assert_eq!(events[0]["machine"]["memoryPeakBytes"], json!(3450u64 << 20));
+    let unknown = events[1]["machine"].as_object().expect("a machine");
+    assert!(!unknown.contains_key("memoryPeakNoCacheBytes"), "{unknown:?}");
+}

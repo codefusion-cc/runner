@@ -755,6 +755,16 @@ echo ci=$CI; sleep 5"#;
         finished.state["end"]["summary"]["exit_code"] == 0,
         "the exit code is not 0",
     )?;
+    // A 5 s job sees two heartbeats or more: a guest that stops reporting its peak without page cache is red here.
+    let usage = &finished.state["end"]["summary"]["usage"];
+    let no_cache = usage["memory_peak_no_cache_bytes"].as_u64().unwrap_or(0);
+    expect(
+        no_cache > 0
+            && usage["memory_peak_bytes"]
+                .as_u64()
+                .is_some_and(|peak| no_cache <= peak),
+        format!("the job's peak without page cache is missing or past its peak: {usage}"),
+    )?;
     shows(
         &finished.console,
         &[

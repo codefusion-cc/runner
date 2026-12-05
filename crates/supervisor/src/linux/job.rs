@@ -12,6 +12,7 @@ use cf_guest_proto::{
 use cf_supervisor::disks::overlay_options;
 use cf_supervisor::environment::{find_user, groups_of, workload_environment};
 use cf_supervisor::gate::{self, GateConfig};
+use cf_supervisor::memory;
 use cf_supervisor::oom::{self, Kill};
 use cf_supervisor::outcome::{REPORT_BYTES, workload_end};
 use cf_supervisor::processes::{Process, Table, Tree, parse_stat};
@@ -121,11 +122,14 @@ fn usage() -> Usage {
     usage_of(CGROUP, Some(SCRATCH))
 }
 
-/// What the job in this control group uses, its disk the file system at `disk` where it has one of its own.
+/// What the job in this control group uses, its disk the file system at `disk` where it has one of its own. Its
+/// `memory_peak_no_cache_bytes` is this one reading's; a [`Watch`] keeps the peak over the job's.
 pub(super) fn usage_of(cgroup: &str, disk: Option<&str>) -> Usage {
     let cpu = fs::read_to_string(format!("{cgroup}/cpu.stat")).unwrap_or_default();
+    let current = sys::read_number(format!("{cgroup}/memory.current"));
+    let stat = fs::read_to_string(format!("{cgroup}/memory.stat")).ok();
     Usage {
-        memory_bytes: sys::number(format!("{cgroup}/memory.current")),
+        memory_bytes: current.unwrap_or(0),
         memory_peak_bytes: sys::number(format!("{cgroup}/memory.peak")),
         cpu_usec: cpu
             .lines()
@@ -134,14 +138,14 @@ pub(super) fn usage_of(cgroup: &str, disk: Option<&str>) -> Usage {
             .unwrap_or(0),
         disk_bytes: disk.map_or(0, sys::disk_used),
         pids: sys::number(format!("{cgroup}/pids.current")) as u32,
-        memory_file_bytes: fs::read_to_string(format!("{cgroup}/memory.stat"))
-            .ok()
-            .and_then(|stat| {
-                stat.lines()
-                    .find_map(|line| line.strip_prefix("file ")?.trim().parse().ok())
-            })
+        memory_file_bytes: stat
+            .as_deref()
+            .and_then(|stat| memory::stat_value(stat, "file"))
             .unwrap_or(0),
         pressure: pressure(cgroup),
+        memory_peak_no_cache_bytes: current
+            .zip(stat)
+            .and_then(|(current, stat)| memory::without_cache(current, &stat)),
     }
 }
 
@@ -490,7 +494,7 @@ pub fn run(
     if let Some(path) = &verdict {
         say(&format!("trusted gate: {}", read_verdict(path)));
     }
-    let summary_usage = usage();
+    let summary_usage = watch.at_the_end(usage());
     kill_job();
 
     let mut report = String::new();
@@ -605,6 +609,8 @@ pub(super) struct Watch<'a> {
     pub stop: Option<(StopReason, Instant)>,
     killed: bool,
     pub disk_peak: u64,
+    /// The most the job held without its droppable page cache, over the readings so far.
+    no_cache_peak: memory::Peak,
     heartbeat: Instant,
 }
 
@@ -628,6 +634,7 @@ impl<'a> Watch<'a> {
             stop: None,
             killed: false,
             disk_peak: 0,
+            no_cache_peak: memory::Peak::default(),
             heartbeat: Instant::now(),
         }
     }
@@ -676,6 +683,15 @@ impl<'a> Watch<'a> {
         }
     }
 
+    /// The usage a summary reports, read after the workload ended, when its own memory is already free: its peak
+    /// without page cache is the heartbeats' readings', never this late one.
+    pub fn at_the_end(&self, usage: Usage) -> Usage {
+        Usage {
+            memory_peak_no_cache_bytes: self.no_cache_peak.get(),
+            ..usage
+        }
+    }
+
     /// The look the job's end cuts short: what the kernel stopped since the last one, believing its counter at
     /// once, since there is no later look to confirm it.
     pub fn last_look(&mut self) {
@@ -708,8 +724,9 @@ impl<'a> Watch<'a> {
         }
         if self.heartbeat.elapsed() >= HEARTBEAT {
             self.heartbeat = Instant::now();
-            let usage = usage_of(self.sandbox.cgroup, self.sandbox.disk);
+            let mut usage = usage_of(self.sandbox.cgroup, self.sandbox.disk);
             self.disk_peak = self.disk_peak.max(usage.disk_bytes);
+            usage.memory_peak_no_cache_bytes = self.no_cache_peak.see(usage.memory_peak_no_cache_bytes);
             self.host.send(&GuestMessage::Heartbeat(usage));
         }
         self.previous = table;

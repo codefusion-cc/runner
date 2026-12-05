@@ -75,10 +75,12 @@ pub fn set(path: impl AsRef<Path>, value: &str) -> Result<(), String> {
 
 /// A number from a file of the kernel's; 0 when it is not one (`max`) or not there.
 pub fn number(path: impl AsRef<Path>) -> u64 {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0)
+    read_number(path).unwrap_or(0)
+}
+
+/// A file that holds one number; `None` when it is missing or holds no number.
+pub fn read_number(path: impl AsRef<Path>) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// A pipe, both ends closed on exec.

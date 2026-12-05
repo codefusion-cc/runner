@@ -163,7 +163,17 @@ impl FakeVms {
                 pids: 3,
                 memory_file_bytes: 0,
                 pressure: None,
+                memory_peak_no_cache_bytes: vm.state.usage.and_then(|u| u.memory_peak_no_cache_bytes),
             });
+        });
+    }
+
+    /// The guest says the job held at most this much without its droppable page cache.
+    pub fn no_cache_peak(&self, job: &str, bytes: Option<u64>) {
+        self.with(job, |vm| {
+            if let Some(usage) = &mut vm.state.usage {
+                usage.memory_peak_no_cache_bytes = bytes;
+            }
         });
     }
 
@@ -324,6 +334,7 @@ fn finish(vm: &mut FakeVm, end: End) {
         pids: 0,
         memory_file_bytes: 0,
         pressure: None,
+        memory_peak_no_cache_bytes: None,
     });
     let heard = !matches!(end, End::GuestLost | End::BootFailed);
     vm.state.end = Some(Ended {

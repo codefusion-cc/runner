@@ -428,6 +428,9 @@ fn job_event(v: &Value, path: &str) -> Check {
     field(o, path, "startedAt", Nullish, optional_time)?;
     field(o, path, "at", Required, time)?;
     field(o, path, "result", Nullish, text(30))
+    // `outOfMemory` and `machine` end in `.catch()`: a malformed one is read as not said, so neither refuses an
+    // event. `machine` reads `limitBytes`, `memoryPeakBytes`, `stallsPeak` and `hostCpuPeak` and drops every other
+    // field, `memoryPeakNoCacheBytes` among them until the console reads it.
 }
 
 fn command_result(v: &Value, path: &str) -> Check {
