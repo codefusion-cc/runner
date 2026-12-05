@@ -911,8 +911,14 @@ impl Budget {
 
     /// [`Budget::adopt`] for a VM whose kind is known: a macOS machine ([`Turn::macos`]) counts with the macOS vCPUs.
     pub fn adopt_in_turn(&mut self, size: Size, turn: &Turn) -> Grant {
-        let slot = self.next_id();
         let cpus = self.settings.vcpus_as(size, turn.macos);
+        self.adopt_booked(size, cpus)
+    }
+
+    /// [`Budget::adopt`] for a VM that was started with `cpus` vCPUs: it counts with those, whatever its size's vCPUs
+    /// are now.
+    pub fn adopt_booked(&mut self, size: Size, cpus: u32) -> Grant {
+        let slot = self.next_id();
         self.insert(slot, size, cpus, None, Origin::Adopted, None)
     }
 
