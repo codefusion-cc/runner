@@ -164,6 +164,62 @@ impl OwnRunners {
     }
 }
 
+/// When the service reads GitHub's queue. It reads it to find held jobs and the label sets of queued jobs that no
+/// workflow on a default branch names, and acts on neither unless the host takes jobs and has room: reading it then is
+/// spent on nothing, and a few hundred calls an hour of an installation's limit, which every host of the installation
+/// shares. So the queue is read every `every` while the host could act on it, and not at all while it could not; the
+/// first read after it could not comes at once, unless one came less than `every` before (a host that goes from full
+/// to free and back reads no more often than one with room all along). While it is not read, a look still comes every
+/// `every`, to retire Actions runners of their own that wait for nothing, and at once when the host stops having
+/// room, so the jobs held back the last read found are named no longer.
+#[derive(Debug)]
+pub struct QueueLooks {
+    /// When the queue was last read.
+    read: Option<SystemTime>,
+    /// When it was last read or a read was left out.
+    looked: Option<SystemTime>,
+    /// Whether the last look read it.
+    reading: bool,
+}
+
+impl Default for QueueLooks {
+    fn default() -> Self {
+        QueueLooks {
+            read: None,
+            looked: None,
+            reading: true,
+        }
+    }
+}
+
+impl QueueLooks {
+    /// Whether a look at the queue is due at `now`: `could_act` says whether the host takes jobs and has room. A
+    /// clock set back makes it due at once, never a wait as long as the step.
+    pub fn due(&self, now: SystemTime, could_act: bool, every: Duration) -> bool {
+        let since = |last: Option<SystemTime>| {
+            last.is_none_or(|at| now.duration_since(at).map_or(true, |since| since >= every))
+        };
+        if could_act {
+            since(self.read)
+        } else {
+            self.reading || since(self.looked)
+        }
+    }
+
+    /// The queue was read at `now`. Says whether the look before it left the read out.
+    pub fn read(&mut self, now: SystemTime) -> bool {
+        self.read = Some(now);
+        self.looked = Some(now);
+        !std::mem::replace(&mut self.reading, true)
+    }
+
+    /// A look at `now` left the read out. Says whether the look before it read the queue, or none came yet.
+    pub fn left_out(&mut self, now: SystemTime) -> bool {
+        self.looked = Some(now);
+        std::mem::replace(&mut self.reading, false)
+    }
+}
+
 /// Whether an Actions runner of its own that waits for a job asks for its registration's removal: it waited
 /// [`OWN_WAIT`], or the latest read of its scale set's queue found no job it could take. A job it took reads as
 /// running, not queued, and GitHub refuses that removal (`docs/job-state.md`).
@@ -174,6 +230,36 @@ pub fn own_done(waited: Duration, unassigned: Option<usize>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_queue_is_read_every_minute_while_the_host_could_act_and_at_once_when_it_can_again() {
+        const EVERY: Duration = Duration::from_secs(60);
+        let t = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(NOW + s);
+        let mut looks = QueueLooks::default();
+        assert!(looks.due(t(0), true, EVERY), "the first read");
+        assert!(looks.due(t(0), false, EVERY), "the first look");
+        assert!(!looks.read(t(0)), "nothing left out before");
+        assert!(!looks.due(t(59), true, EVERY));
+        assert!(looks.due(t(60), true, EVERY));
+        // Full from 30 s on: a look at once leaves the read out, the next one 60 s later.
+        assert!(looks.due(t(30), false, EVERY), "at once");
+        assert!(looks.left_out(t(30)), "it read before");
+        assert!(!looks.due(t(89), false, EVERY));
+        assert!(looks.due(t(90), false, EVERY));
+        assert!(!looks.left_out(t(90)), "said once");
+        // Room again at 150 s: read at once, 150 s after the last read.
+        assert!(looks.due(t(150), true, EVERY));
+        assert!(looks.read(t(150)), "left out before");
+        // Full at 160 s (a look at once, which reads nothing), free at 170 s: not read before 210 s.
+        assert!(looks.due(t(160), false, EVERY));
+        looks.left_out(t(160));
+        assert!(!looks.due(t(165), false, EVERY));
+        assert!(!looks.due(t(170), true, EVERY));
+        assert!(!looks.due(t(209), true, EVERY));
+        assert!(looks.due(t(210), true, EVERY));
+        // A clock set back an hour reads at once, not an hour later.
+        assert!(looks.due(t(150) - Duration::from_secs(3600), true, EVERY));
+    }
 
     const NOW: u64 = 1_800_000_000;
 

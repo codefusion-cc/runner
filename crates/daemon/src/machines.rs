@@ -268,6 +268,14 @@ pub struct SizeRoom {
     pub short_bytes: Option<u64>,
 }
 
+impl SizeRoom {
+    /// Whether one more machine of this size fits now: the budget names no reason it does not (a size the settings
+    /// never run has one, `never`).
+    pub fn fits(&self) -> bool {
+        self.why.is_none()
+    }
+}
+
 /// How soon after a look told the listeners that the Mac's room changed a look tells them again. Room that comes
 /// and goes with the Mac's memory ends every poll in flight each time; this is how often at most.
 const TELL_AGAIN_AFTER: Millis = Millis::secs(5);
@@ -1881,6 +1889,21 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             rooms,
             budget,
         }
+    }
+
+    /// Whether the host takes new jobs now (no hold closes it: a pause, the battery, heat, the disk, a person at
+    /// it, a drain, an update, the calm minute) and, while it does, whether one more machine of some size fits: the
+    /// [`Snapshot`]'s `open` and `rooms`, without its machines. None while it is closed.
+    pub fn room_now(&self) -> Option<bool> {
+        let mut inner = self.lock();
+        let now = inner.host.now();
+        self.holds(&mut inner, now);
+        let budget = inner.budget.status(now);
+        (budget.level == Level::Open).then(|| {
+            Size::ALL
+                .into_iter()
+                .any(|size| Self::room(&inner, now, &budget, size).fits())
+        })
     }
 
     /// The longest a job may run.

@@ -261,6 +261,9 @@ struct State {
     not_modified: usize,
     /// The runs of a pull request from a fork.
     forks: BTreeSet<i64>,
+    /// What every REST answer of an installation's says of its rate limit (`x-ratelimit-remaining`, `-limit` and
+    /// `-reset`, as written), when set ([`FakeGithub::set_rate_headers`]).
+    rate_headers: Option<[String; 3]>,
 }
 
 struct Inner {
@@ -567,6 +570,7 @@ impl FakeGithub {
                 assignments: 0,
                 not_modified: 0,
                 forks: BTreeSet::new(),
+                rate_headers: None,
             }),
             notify: Notify::new(),
         });
@@ -1123,6 +1127,13 @@ impl FakeGithub {
         }
     }
 
+    /// From now on every answer to a REST call of a repository or an installation (`/repos/...`, `/installation/...`)
+    /// says this of the installation's rate limit, as GitHub's do: `x-ratelimit-remaining`, `x-ratelimit-limit` and
+    /// `x-ratelimit-reset`, written as given (a test may send what is no number). `None` sends none, as before.
+    pub fn set_rate_headers(&self, headers: Option<[&str; 3]>) {
+        self.lock().rate_headers = headers.map(|h| h.map(str::to_string));
+    }
+
     /// How many conditional requests were answered 304 Not Modified so far.
     pub fn not_modified(&self) -> usize {
         self.lock().not_modified
@@ -1196,6 +1207,7 @@ impl FakeGithub {
                 return st.faults[i].reply.clone();
             }
         }
+        let rest = req.path.starts_with("/repos/") || req.path.starts_with("/installation/");
         let reply = self.route(req).await;
         {
             let mut st = self.lock();
@@ -1204,8 +1216,20 @@ impl FakeGithub {
                 return Reply::Drop;
             }
         }
-        let date = http_date(self.lock().now());
-        reply.with_header("date", &date)
+        let (date, rate) = {
+            let st = self.lock();
+            (http_date(st.now()), st.rate_headers.clone())
+        };
+        let mut reply = reply.with_header("date", &date);
+        if let Some([remaining, limit, reset]) = rate
+            && rest
+        {
+            reply = reply
+                .with_header("x-ratelimit-remaining", &remaining)
+                .with_header("x-ratelimit-limit", &limit)
+                .with_header("x-ratelimit-reset", &reset);
+        }
+        reply
     }
 
     async fn route(&self, req: Request) -> Reply {
