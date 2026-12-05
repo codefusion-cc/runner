@@ -112,14 +112,15 @@ A configuration file says what the Mac is:
   place in line and starts first once room comes. 0 holds nothing; above 300, GitHub takes the job back anyway. A
   job put first (`first_labels`) holds a host that does not overcommit its CPUs until it fits. Once jobs of one size
   have been passed for 10 minutes, room is made for that size again until one starts, for 30 minutes at most, then
-  none for 30 minutes. A job GitHub takes back and hands here again within 10 minutes loses neither. So a job that
+  none for 30 minutes. A job GitHub takes back and hands here again within 10 minutes loses neither; the cost is
+  that room made for a job that never comes back holds the other sizes back for those 10 minutes. So a job that
   smaller ones keep passing starts within the hold, 10 minutes and one smaller job's length, about 22 minutes with
   10-minute jobs, plus however long GitHub takes to hand it back. Main-branch and deploy jobs too: they wait up to
   the hold, 10 minutes and one job's length, where they used to hold the host until they fit. A restart forgets
   the 10 minutes and may add one more such wait. A
   Runner older than this one refuses a configuration file that names `hold_seconds`: set it only once the host runs
-  this version, and take it out before going back. `codefusion-runner status` and the console's report (`waitingJobs`) name each job in line: its size, since when it
-  waits, what it lacks, and whether it holds the host.
+  this version, and take it out before going back. `codefusion-runner status` and the console's report
+  (`waitingJobs`) name each job in line: its size, since when it waits, what it lacks, and whether it holds the host.
 - Optional, for a host with a small disk, in GB of 2^30 bytes at the file system of `state_dir`: `disk_hold_gb` (no
   job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped, and no job
   starts even when what the system would free meets the hold; 5, and never above `disk_hold_gb`, which lowers it when
@@ -445,8 +446,8 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   the CPUs CI may use: on 8 CPUs a 2-vCPU machine starts up to 77% busy and a 4-vCPU one up to 65%. Otherwise it
   waits, and the console's sizes say `cpus-busy`. On such a host a job GitHub assigned that waits only for CPUs, its
   memory there, does not stop other sizes from starting, as long as they leave it that memory for the hold, and for
-  2 minutes at least; it starts the moment the cores let it, before anything newer. A job that waits for memory holds the host as on any other, for
-  `hold_seconds` at most. No running job is ever stopped for CPU. The cost: jobs
+  2 minutes at least; it starts the moment the cores let it, before anything newer. A job that waits for memory
+  holds the host as on any other, for `hold_seconds` at most. No running job is ever stopped for CPU. The cost: jobs
   on a fuller host run slower, and timing-sensitive tests may fail; setting 100 brings back the behavior before the
   overcommit. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
   and a trusted host refuse it. The report carries the value in force as `cpuOvercommitPercent` (100 where it is off).
