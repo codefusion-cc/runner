@@ -631,22 +631,20 @@ fn on_an_overcommitting_host_a_deploy_that_lacks_memory_holds_it_until_it_fits()
     let (mut budget, deploy, available) = waits_for_memory(Size::Deploy4, cf_budget::Turn::default());
     let total = budget.settings().total_bytes;
     let end = 61 + 10 * (budget.settings().hold_wait.0 / 1000);
+    // A cf-2g behind it fits in the memory there is: it starts the second the deploy stops holding the host.
+    let (test, why) = waits(budget.assign(secs(61), G2));
+    assert_eq!(why, Refusal::AssignedFirst { waiting: 1 });
     let started = read_busy_started(&mut budget, 62, end, available, Some(70));
     assert_eq!(
         started,
         [],
         "no test job starts in the memory the deploy waits for"
     );
-    assert_eq!(
-        budget.claim(secs(end), G2).map(|_| ()),
-        Err(Refusal::AssignedFirst { waiting: 1 }),
-        "ten holds on"
-    );
-    waits(budget.assign(secs(end), G2));
     // Our machines give their memory back: the deploy starts the moment it fits, before the cf-2g behind it.
     let started = read_busy_started(&mut budget, end + 1, end + 1, total, Some(70));
-    assert_eq!(started.first(), Some(&deploy));
-    assert!(!budget.line(secs(end + 1)).contains(&deploy));
+    // The deploy's 2 vCPUs, young, leave a cf-2g room up to 65% busy: at 70 it waits for the cores, not the deploy.
+    assert_eq!(started, [deploy]);
+    assert_eq!(budget.line(secs(end + 1)), [test]);
 }
 
 #[test]

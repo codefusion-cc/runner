@@ -140,8 +140,9 @@ fn a_waiting_deploy_holds_the_host_until_it_fits_and_starts_as_soon_as_it_does()
         Some(&deploy),
         "the deploy starts the moment it fits"
     );
-    assert!(!budget.line(secs(end + 1)).contains(&deploy));
-    assert!(started.contains(&test) || budget.line(secs(end + 1)) == [test]);
+    // The cf-4g's 4 GB come back: the deploy takes them and the cf-2g fits beside it, in the same reading.
+    assert_eq!(started, [deploy, test]);
+    assert_eq!(budget.line(secs(end + 1)), []);
 }
 
 #[test]
