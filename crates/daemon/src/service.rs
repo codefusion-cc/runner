@@ -2641,6 +2641,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         reset_at: iso(budget.reset),
                     })
                     .collect(),
+                cpu_overcommit_percent: Some(settings.cpu_overcommit_percent),
                 github_calls: {
                     let calls = shared.app.http().calls();
                     GithubCallTotals::of(iso(calls.since()), &calls.counts())

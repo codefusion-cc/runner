@@ -8715,6 +8715,49 @@ async fn the_report_names_the_installations_rate_limit_as_github_last_said_it() 
     assert_eq!(rig.report()["status"].get("githubRateLimits"), None);
 }
 
+/// A headless host of [`cf_daemon::testing::TEST_MAC`]'s size whose file says `cpu_overcommit_percent: 150`.
+fn overcommitting() -> Settings {
+    Settings::for_headless(cf_daemon::testing::TEST_MAC, 16)
+        .limited(&cf_budget::Limits {
+            cpu_overcommit_percent: Some(150),
+            ..cf_budget::Limits::default()
+        })
+        .expect("a headless host may overcommit")
+}
+
+// added: the report says the CPU overcommit the host runs with: what its file says where it may overcommit, 100 where
+// the file says nothing, on a Mac, and on a trusted host, which runs one machine on its CPUs. It is not a limit of the
+// `settings` command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_says_the_cpu_overcommit_in_force() {
+    for (what, settings, percent) in [
+        ("a headless host at 150", overcommitting(), 150),
+        (
+            "a headless host whose file says nothing",
+            Settings::for_headless(cf_daemon::testing::TEST_MAC, 16),
+            100,
+        ),
+        ("a Mac", settings_for(2), 100),
+        ("a trusted host", overcommitting().one_at_a_time(16), 100),
+    ] {
+        let rig = Rig::with_settings(settings).await;
+        let report = rig.report();
+        assert_eq!(report["status"]["cpuOvercommitPercent"], json!(percent), "{what}");
+        let limits = report["limits"].as_object().expect("the report's limits");
+        assert!(
+            !limits.contains_key("cpuOvercommitPercent"),
+            "{what}: not a limit"
+        );
+        rig.settles("the console took it", || {
+            rig.console
+                .reports()
+                .last()
+                .is_some_and(|r| r["status"]["cpuOvercommitPercent"] == json!(percent))
+        })
+        .await;
+    }
+}
+
 // added: the report counts the Runner's REST calls of GitHub per credential and group since it started: totals that
 // only grow from report to report while `since` stays, and the console takes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

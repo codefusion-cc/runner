@@ -375,6 +375,12 @@ pub struct Status {
     /// out of the cap already.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_for_jobs_bytes: Option<u64>,
+    /// What the vCPUs of all machines may add up to, in percent of the CPUs CI may use, as the host runs with it:
+    /// 100 (no overcommit) to 200. 100 on a host that may not overcommit, a trusted one or a Mac, whatever
+    /// its file says. Read from the host's settings file at start; the console's `settings` command does not change
+    /// it. Left out by a Runner from before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_overcommit_percent: Option<u32>,
     /// Whether the console's pause is in effect on the host.
     pub paused: bool,
     /// The host's readings.

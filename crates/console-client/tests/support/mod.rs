@@ -120,6 +120,7 @@ pub fn status(machine: &str) -> Status {
         held_jobs: vec![],
         github_rate_limits: vec![],
         github_calls: None,
+        cpu_overcommit_percent: None,
         docker: None,
         macos_gpu: None,
         holds: vec![],

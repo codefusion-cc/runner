@@ -1002,3 +1002,21 @@ fn github_calls_keep_the_first_lines_in_order_and_leave_out_zeros() {
     assert!(totals.counts.iter().all(|c| c.group == "workflows"));
     assert_eq!(totals.since, since());
 }
+
+// added: the CPU overcommit in force travels as a whole number at the top of the status, and a report without it, a
+// Runner's from before, reads as none.
+#[tokio::test]
+async fn the_cpu_overcommit_travels_at_the_top_of_the_status() {
+    let w = world().await;
+    let mut report = report("mac-a");
+    report.status.cpu_overcommit_percent = Some(150);
+    w.client.report(&report).await.expect("the console took it");
+    let sent = &w.fake.reports()[0]["status"];
+    assert_eq!(sent["cpuOvercommitPercent"], json!(150));
+    report.status.cpu_overcommit_percent = None;
+    w.client.report(&report).await.expect("the console took it");
+    let old = w.fake.reports()[1].clone();
+    assert!(old["status"].get("cpuOvercommitPercent").is_none(), "{old}");
+    let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
+    assert_eq!(read.status.cpu_overcommit_percent, None);
+}
