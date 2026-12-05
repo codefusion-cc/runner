@@ -431,22 +431,40 @@ fn a_job_that_waits_for_cpus_is_passed_only_by_one_that_leaves_it_its_memory() {
 }
 
 #[test]
-fn with_no_hold_and_long_past_the_default_a_job_that_waits_for_cpus_still_keeps_its_memory() {
-    let no_hold = Limits {
-        hold_wait: Some(Millis::ZERO),
-        ..Limits::default()
-    };
-    for (limits, at) in [(no_hold, 60), (Limits::default(), 60 + 600)] {
+fn a_job_that_waits_for_cpus_keeps_its_memory_for_the_hold_and_two_minutes_at_least() {
+    for (hold, kept) in [(0, 120), (120, 120), (300, 300)] {
+        let limits = Limits {
+            hold_wait: Some(Millis::secs(hold)),
+            ..Limits::default()
+        };
         let (mut budget, _) = cpu_waiter_with(limits, (2, 2, 4));
         let total = budget.settings().total_bytes;
+        let at = 60 + kept - 1;
         read_busy(&mut budget, 61, at, total, None);
         assert_eq!(
             budget.claim(secs(at), G4).map(|_| ()),
             Err(Refusal::AssignedFirst { waiting: 1 }),
-            "a cf-4g would leave the cf-8g short of memory, at second {at}"
+            "a cf-4g would leave the cf-8g short of memory, {}s into a hold of {hold}s",
+            kept - 1
         );
-        assert!(budget.claim(secs(at), G2).is_ok(), "a cf-2g leaves it room");
+        read_busy(&mut budget, at + 1, at + 1, total, None);
+        assert!(
+            budget.claim(secs(at + 1), G4).is_ok(),
+            "{kept}s into a hold of {hold}s it keeps no memory"
+        );
     }
+}
+
+#[test]
+fn a_place_whose_job_was_taken_back_keeps_no_memory_from_a_job_that_runs() {
+    // GitHub took its job back and no new counts withdrew the place: four hours on, it lacks only CPUs still.
+    let (mut budget, cf8g) = cpu_waiter_on_a_small_host();
+    let total = budget.settings().total_bytes;
+    read_busy(&mut budget, 61, 60 + 4 * 3600, total, None);
+    let at = secs(60 + 4 * 3600);
+    assert!(budget.claim(at, G4).is_ok(), "a cf-4g starts beside it");
+    let status = budget.status(at);
+    assert_eq!((status.waiting[0].slot, status.waiting[0].holds), (cf8g, false));
 }
 
 #[test]

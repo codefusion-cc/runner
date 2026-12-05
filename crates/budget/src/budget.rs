@@ -4,8 +4,8 @@ use thiserror::Error;
 
 use crate::level::{Watch, disk_low, person_there, profile_for, under_stop};
 use crate::{
-    CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, Profile, Settings, SettingsError, Size,
-    Trouble,
+    CPU_WINDOW, DEFER_LIMIT, HOLD_WAIT, Hold, HostReading, Level, Millis, Now, Profile, Settings,
+    SettingsError, Size, Trouble,
 };
 
 /// What decides an assigned job's place in line besides when it came ([`Budget::assign_in_turn`]).
@@ -1277,8 +1277,8 @@ impl Budget {
     /// first ([`Turn::first`]) on a host that does not overcommit its CPUs: a deploy holds it until it fits. Nor, on
     /// a host that overcommits its CPUs ([`Settings::overcommits`]), while all it lacks is CPUs, however long it
     /// waited: the memory it needs is there now, and the cores it waits for come and go with what the jobs do, not
-    /// with ours ending. Slots of `beside` that would take the memory it needs do not go before it, at any age: it
-    /// would then lack memory, which our jobs hold. Either way it keeps its place, goes first whenever it is tried,
+    /// with ours ending. Slots of `beside` that would take the memory it needs do not go before it, for the hold and
+    /// at least [`HOLD_WAIT`]: it would then lack memory, which our jobs hold. Either way it keeps its place, goes first whenever it is tried,
     /// and holds everyone up again the moment it fits, until it starts.
     fn holds_up(&self, now: Now, waiter: &Waiter, beside: &[Size]) -> bool {
         let Ok(reading) = self.health(now) else {
@@ -1290,12 +1290,17 @@ impl Budget {
             self.assigned_limits(reading)
         };
         if let Err(why) = self.waiter_fits(now, waiter.size, &waiter.turn) {
+            let waited = now.elapsed.since(waiter.since);
             if self.settings.overcommits() && self.lacks_only_cpus(reading, &limits, waiter, why, &[]) {
-                // At any age it keeps the memory it needs from the slots of `beside` that would take it.
-                if beside.is_empty() || self.lacks_only_cpus(reading, &limits, waiter, why, beside) {
+                // It keeps the memory it needs from the slots of `beside` that would take it for the hold, and for
+                // `HOLD_WAIT` however short the hold: a place whose job GitHub took back keeps none for long.
+                if beside.is_empty()
+                    || waited >= self.settings.hold_wait.max(HOLD_WAIT)
+                    || self.lacks_only_cpus(reading, &limits, waiter, why, beside)
+                {
                     return false;
                 }
-            } else if now.elapsed.since(waiter.since) >= self.settings.hold_wait
+            } else if waited >= self.settings.hold_wait
                 && !(waiter.turn.first && !self.settings.overcommits())
             {
                 return false;
