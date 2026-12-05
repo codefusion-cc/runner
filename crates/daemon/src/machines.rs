@@ -1970,7 +1970,10 @@ fn reported_job(record: &Record) -> Option<GithubJob> {
 fn no_cache_peak(usage: &cf_guest_proto::Usage, vm_bytes: Option<u64>) -> Option<u64> {
     let said = usage.memory_peak_no_cache_bytes?;
     let kernel = Some(usage.memory_peak_bytes).filter(|&peak| peak > 0);
-    Some([kernel, vm_bytes].into_iter().flatten().fold(said, u64::min))
+    Some(
+        said.min(kernel.unwrap_or(u64::MAX))
+            .min(vm_bytes.unwrap_or(u64::MAX)),
+    )
 }
 
 fn facts(record: &Record) -> MachineFacts {

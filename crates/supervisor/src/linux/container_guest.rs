@@ -286,9 +286,7 @@ fn run_job(
     );
     let ended = watch.until_the_end(events);
     watch.last_look();
-    let mut usage = usage_of(CGROUP, None);
-    // Read after the workload ended: only the heartbeats' readings count.
-    usage.memory_peak_no_cache_bytes = watch.no_cache_peak.get();
+    let usage = watch.at_the_end(usage_of(CGROUP, None));
     kill_all();
     Ok(Summary {
         end: watch

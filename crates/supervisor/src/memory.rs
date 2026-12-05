@@ -8,17 +8,21 @@
 //! holds much of it for as long as it runs. Counting it makes the number at most a little high, and the number
 //! decides whether a job fits a smaller machine: too low is the error that costs a job.
 
+/// The value of the line `name` in a flat-keyed cgroup file such as `memory.stat`; `None` when the line is missing
+/// or not a number.
+#[must_use]
+pub fn stat_value(stat: &str, name: &str) -> Option<u64> {
+    stat.lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        (key == name).then(|| value.trim().parse().ok())?
+    })
+}
+
 /// The page cache in a cgroup's `memory.stat` the kernel can drop: `active_file` + `inactive_file`. `None` when
 /// either line is missing or not a number.
 #[must_use]
 pub fn droppable_cache(stat: &str) -> Option<u64> {
-    let value = |name: &str| {
-        stat.lines().find_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            (key == name).then(|| value.trim().parse::<u64>().ok())?
-        })
-    };
-    value("active_file")?.checked_add(value("inactive_file")?)
+    stat_value(stat, "active_file")?.checked_add(stat_value(stat, "inactive_file")?)
 }
 
 /// What the cgroup holds now without the page cache it can drop: `current` less [`droppable_cache`], never below
@@ -35,10 +39,8 @@ pub struct Peak(Option<u64>);
 impl Peak {
     /// Takes one reading and answers the peak so far.
     pub fn see(&mut self, reading: Option<u64>) -> Option<u64> {
-        self.0 = match (self.0, reading) {
-            (Some(peak), Some(now)) => Some(peak.max(now)),
-            (peak, now) => peak.or(now),
-        };
+        // `None` orders below every `Some`.
+        self.0 = self.0.max(reading);
         self.0
     }
 

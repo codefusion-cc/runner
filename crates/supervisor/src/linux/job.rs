@@ -126,9 +126,7 @@ fn usage() -> Usage {
 /// `memory_peak_no_cache_bytes` is this one reading's; a [`Watch`] keeps the peak over the job's.
 pub(super) fn usage_of(cgroup: &str, disk: Option<&str>) -> Usage {
     let cpu = fs::read_to_string(format!("{cgroup}/cpu.stat")).unwrap_or_default();
-    let current = fs::read_to_string(format!("{cgroup}/memory.current"))
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok());
+    let current = sys::read_number(format!("{cgroup}/memory.current"));
     let stat = fs::read_to_string(format!("{cgroup}/memory.stat")).ok();
     Usage {
         memory_bytes: current.unwrap_or(0),
@@ -142,10 +140,7 @@ pub(super) fn usage_of(cgroup: &str, disk: Option<&str>) -> Usage {
         pids: sys::number(format!("{cgroup}/pids.current")) as u32,
         memory_file_bytes: stat
             .as_deref()
-            .and_then(|stat| {
-                stat.lines()
-                    .find_map(|line| line.strip_prefix("file ")?.trim().parse().ok())
-            })
+            .and_then(|stat| memory::stat_value(stat, "file"))
             .unwrap_or(0),
         pressure: pressure(cgroup),
         memory_peak_no_cache_bytes: current
@@ -499,9 +494,7 @@ pub fn run(
     if let Some(path) = &verdict {
         say(&format!("trusted gate: {}", read_verdict(path)));
     }
-    let mut summary_usage = usage();
-    // Read after the workload ended, when its own memory is already free: only the heartbeats' readings count.
-    summary_usage.memory_peak_no_cache_bytes = watch.no_cache_peak.get();
+    let summary_usage = watch.at_the_end(usage());
     kill_job();
 
     let mut report = String::new();
@@ -617,7 +610,7 @@ pub(super) struct Watch<'a> {
     killed: bool,
     pub disk_peak: u64,
     /// The most the job held without its droppable page cache, over the readings so far.
-    pub no_cache_peak: memory::Peak,
+    no_cache_peak: memory::Peak,
     heartbeat: Instant,
 }
 
@@ -687,6 +680,15 @@ impl<'a> Watch<'a> {
         say(&tell::stopped(reason, &self.job.host));
         if let Some(workload) = processes().workload(self.sandbox.tree) {
             sys::kill(workload.pid, libc::SIGTERM);
+        }
+    }
+
+    /// The usage a summary reports, read after the workload ended, when its own memory is already free: its peak
+    /// without page cache is the heartbeats' readings', never this late one.
+    pub fn at_the_end(&self, usage: Usage) -> Usage {
+        Usage {
+            memory_peak_no_cache_bytes: self.no_cache_peak.get(),
+            ..usage
         }
     }
 
