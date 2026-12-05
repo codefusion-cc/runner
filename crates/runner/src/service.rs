@@ -845,8 +845,17 @@ fn room_line(facts: HostFacts, settings: &Settings, whose: &str, when: &str) -> 
     let ci = settings.ci_bytes.map_or(String::new(), |bytes| {
         format!(" (memory for CI {}, each machine with its overhead)", gib(bytes))
     });
+    let overcommit = if settings.cpu_overcommit_percent > 100 {
+        format!(
+            " carrying {} vCPUs ({}%, while the cores have room)",
+            settings.booked_cpus(settings.away.cpus),
+            settings.cpu_overcommit_percent
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{} and {} cores, {whose}: {} and {} CPUs for machines{ci}{when}; {}; {} cf-4g side by side",
+        "{} and {} cores, {whose}: {} and {} CPUs for machines{overcommit}{ci}{when}; {}; {} cf-4g side by side",
         gib(facts.total_bytes),
         facts.cores,
         gib(settings.away.cap_bytes),

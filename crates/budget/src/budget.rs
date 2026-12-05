@@ -4,7 +4,8 @@ use thiserror::Error;
 
 use crate::level::{Watch, person_there, profile_for};
 use crate::{
-    DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, Profile, Settings, SettingsError, Size, Trouble,
+    CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, Profile, Settings, SettingsError, Size,
+    Trouble,
 };
 
 /// What decides an assigned job's place in line besides when it came ([`Budget::assign_in_turn`]).
@@ -105,6 +106,10 @@ pub enum Refusal {
     Full { cap_bytes: u64, committed_bytes: u64 },
     /// The vCPUs of the VMs would add up to more than the CPU cap.
     Cpus { cap: u32, committed: u32 },
+    /// The vCPUs would add up past the CPUs CI may use, which the overcommit allows only while the host has cores to
+    /// spare, and it has not: how busy its cores were, in percent, or `None` when it did not say
+    /// ([`Settings::overcommit_busy_percent`]).
+    CpusBusy { busy_percent: Option<u32> },
     /// As many VMs run as the owner allows at once ([`Settings::max_machines`]).
     Machines { cap: u32 },
     /// The Mac could not keep its floor if every VM grew to its full size.
@@ -129,6 +134,7 @@ impl Refusal {
             Refusal::PersonThere => "person-there",
             Refusal::Full { .. } => "full",
             Refusal::Cpus { .. } => "cpus",
+            Refusal::CpusBusy { .. } => "cpus-busy",
             Refusal::Machines { .. } => "max-jobs",
             Refusal::Memory { .. } => "memory",
             Refusal::AssignedFirst { .. } => "assigned-first",
@@ -315,9 +321,11 @@ pub fn macos_admit(held: usize, cap: usize) -> Result<(), Refusal> {
 /// Whether one more VM of `size` fits: the arithmetic of admission, with no memory of its own.
 ///
 /// It fits when the VMs stay within [`Settings::max_machines`], the sizes within `limits.cap_bytes`, the sizes with
-/// their overheads within [`Settings::ci_bytes`], the vCPUs within `limits.cpus`, and
-/// `available_bytes` covers what the VMs in `charges` may still grow by, the new VM in full with its overhead,
-/// and the floor. More available memory, fewer charges or looser limits never turn a yes into a no.
+/// their overheads within [`Settings::ci_bytes`], the vCPUs within `limits.cpus` (each machine's always, all of them
+/// together within [`Settings::booked_cpus`], and past `limits.cpus` never here, where no reading says the host has
+/// cores to spare), and `available_bytes` covers what the VMs in `charges` may still grow by, the new VM in full
+/// with its overhead, and the floor. More available memory, fewer charges or looser limits never turn a yes into a
+/// no.
 pub fn admit(
     settings: &Settings,
     limits: &Profile,
@@ -332,10 +340,47 @@ pub fn admit(
         charges,
         size,
         settings.vcpus_of(size),
+        CpuRoom::of(settings, limits, None, 0),
     )
 }
 
-/// [`admit`] for a VM of `size` with `cpus` vCPUs, which are not its size's for a macOS machine.
+/// The CPUs admission books vCPUs against.
+#[derive(Clone, Copy, Debug)]
+struct CpuRoom {
+    /// The CPUs CI may use: no machine has more vCPUs, and a sum past them needs cores to spare.
+    cpus: u32,
+    /// The most all machines' vCPUs may add up to ([`Settings::booked_cpus`]).
+    booked: u32,
+    /// [`HostReading::cpu_busy_percent`].
+    busy_percent: Option<u32>,
+    /// The vCPUs of the machines too new for that busy share to show them all ([`CPU_WINDOW`]).
+    unshown: u32,
+}
+
+impl CpuRoom {
+    fn of(settings: &Settings, limits: &Profile, busy_percent: Option<u32>, unshown: u32) -> CpuRoom {
+        CpuRoom {
+            cpus: limits.cpus,
+            booked: settings.booked_cpus(limits.cpus),
+            busy_percent,
+            unshown,
+        }
+    }
+
+    /// Room for `cpus` more, as for one machine beyond the counts: the overcommit does not grow with it. That machine
+    /// may go past the CPUs without a look at the cores, as a first turn could before the overcommit; the cores
+    /// decide only for the machines past the raised CPUs.
+    fn raised(self, cpus: u32) -> CpuRoom {
+        CpuRoom {
+            cpus: self.cpus.saturating_add(cpus),
+            booked: self.booked.saturating_add(cpus),
+            ..self
+        }
+    }
+}
+
+/// [`admit`] for a VM of `size` with `cpus` vCPUs, which are not its size's for a macOS machine, on the CPUs of
+/// `room`.
 fn admit_with(
     settings: &Settings,
     limits: &Profile,
@@ -343,6 +388,7 @@ fn admit_with(
     charges: &[Charge],
     size: Size,
     cpus: u32,
+    room: CpuRoom,
 ) -> Result<(), Refusal> {
     let mut committed_bytes = 0u64;
     let mut committed_cpus = 0u32;
@@ -374,11 +420,28 @@ fn admit_with(
             committed_bytes: held_bytes,
         });
     }
-    if committed_cpus.saturating_add(cpus) > limits.cpus {
+    let after_cpus = committed_cpus.saturating_add(cpus);
+    let too_big = cpus > room.cpus;
+    if too_big || after_cpus > room.booked {
         return Err(Refusal::Cpus {
-            cap: limits.cpus,
+            cap: if too_big { room.cpus } else { room.booked },
             committed: committed_cpus,
         });
+    }
+    // Past the CPUs, only onto cores the host has to spare: what its cores were busy with, and every vCPU of the
+    // machines the reading cannot show yet and of this one counted as busy, stay within the share of the CPUs the
+    // owner allows. A machine that has run a whole window counts as what it was measured at.
+    if after_cpus > room.cpus {
+        let starting = u64::from(room.unshown.saturating_add(cpus)) * 100;
+        let spare = room.busy_percent.is_some_and(|busy| {
+            u64::from(settings.cores) * u64::from(busy) + starting
+                <= u64::from(room.cpus) * u64::from(settings.overcommit_busy_percent)
+        });
+        if !spare {
+            return Err(Refusal::CpusBusy {
+                busy_percent: room.busy_percent,
+            });
+        }
     }
     let needed = to_come
         .saturating_add(settings.host_bytes(size))
@@ -399,6 +462,8 @@ struct Slot {
     /// When the reservation runs out; `None` once a VM is to be started for it.
     expires: Option<Millis>,
     origin: Origin,
+    /// When it was granted ([`Now::elapsed`]); `None` for a VM adopted after a restart, which ran before it.
+    began: Option<Millis>,
     /// The newest measurement, and when it came.
     usage: Option<(Millis, Usage)>,
     /// What of the VM's size admission takes as gone from the host already: its resident size as far as the
@@ -570,7 +635,14 @@ impl Budget {
                 break;
             };
             self.started(&waiter.turn);
-            started.push(self.insert(slot, size, cpus, None, self.assigned_origin(now)));
+            started.push(self.insert(
+                slot,
+                size,
+                cpus,
+                None,
+                self.assigned_origin(now),
+                Some(now.elapsed),
+            ));
         }
         Observed {
             level: self.level(now),
@@ -630,7 +702,14 @@ impl Budget {
             Ok(()) => {
                 self.started(&turn);
                 let cpus = self.settings.vcpus_as(size, turn.macos);
-                Assigned::Start(self.insert(slot, size, cpus, None, self.assigned_origin(now)))
+                Assigned::Start(self.insert(
+                    slot,
+                    size,
+                    cpus,
+                    None,
+                    self.assigned_origin(now),
+                    Some(now.elapsed),
+                ))
             }
             Err(why) => {
                 // A job that comes later has waited no longer, whatever a clock that went back says: the line stays
@@ -763,6 +842,7 @@ impl Budget {
             &charges,
             size,
             cpus,
+            self.cpu_room(limits, reading, offered),
         )
         .is_ok()
     }
@@ -783,7 +863,14 @@ impl Budget {
     fn reserved(&mut self, now: Now, size: Size, cpus: u32) -> Grant {
         let expires = now.elapsed.plus(self.settings.reservation_ttl);
         let slot = self.next_id();
-        self.insert(slot, size, cpus, Some(expires), Origin::Claimed)
+        self.insert(
+            slot,
+            size,
+            cpus,
+            Some(expires),
+            Origin::Claimed,
+            Some(now.elapsed),
+        )
     }
 
     /// Whether [`Budget::claim_first`] would grant a slot of `size` now. The cap, the CPUs, CI's memory and the most
@@ -826,7 +913,7 @@ impl Budget {
     pub fn adopt_in_turn(&mut self, size: Size, turn: &Turn) -> Grant {
         let slot = self.next_id();
         let cpus = self.settings.vcpus_as(size, turn.macos);
-        self.insert(slot, size, cpus, None, Origin::Adopted)
+        self.insert(slot, size, cpus, None, Origin::Adopted, None)
     }
 
     /// Records what a slot's VM uses, measured no later than `now`. What the VM has taken from the host stops
@@ -921,18 +1008,30 @@ impl Budget {
         let unstarted = |size: Size| self.unstarted(size);
         let mut held = self.charges();
         held.extend(offered.iter().copied().map(unstarted));
+        let room = self.cpu_room(limits, reading, offered);
         Free(Size::ALL.map(|size| {
             if self.in_turn(now, size).is_err() {
                 return 0;
             }
             let mut charges = held.clone();
+            let mut room = room;
             let one_more = unstarted(size);
             let mut more = 0;
             // The cap is at most the Mac's memory, so this ends; the bound is for a setting that slipped through.
             while more < 1024
-                && admit(&self.settings, limits, reading.available_bytes, &charges, size).is_ok()
+                && admit_with(
+                    &self.settings,
+                    limits,
+                    reading.available_bytes,
+                    &charges,
+                    size,
+                    self.settings.vcpus_of(size),
+                    room,
+                )
+                .is_ok()
             {
                 charges.push(one_more);
+                room.unshown = room.unshown.saturating_add(one_more.cpus);
                 more += 1;
             }
             more
@@ -1036,6 +1135,7 @@ impl Budget {
             &self.charges(),
             size,
             cpus,
+            self.cpu_room(limits, reading, &[]),
         )
     }
 
@@ -1048,7 +1148,8 @@ impl Budget {
         size: Size,
         cpus: u32,
     ) -> Result<(), Refusal> {
-        let (settings, limits) = self.raised(limits, size, cpus);
+        let room = self.cpu_room(limits, reading, &[]).raised(cpus);
+        let (settings, limits) = self.raised(limits, size);
         admit_with(
             &settings,
             &limits,
@@ -1056,11 +1157,12 @@ impl Budget {
             &self.charges(),
             size,
             cpus,
+            room,
         )
     }
 
-    /// The settings and limits with room for one machine of `size` with `cpus` vCPUs more.
-    fn raised(&self, limits: &Profile, size: Size, cpus: u32) -> (Settings, Profile) {
+    /// The settings and limits with room for one machine of `size` more; its CPUs are [`CpuRoom::raised`].
+    fn raised(&self, limits: &Profile, size: Size) -> (Settings, Profile) {
         let mut settings = self.settings.clone();
         settings.max_machines = settings.max_machines.map(|cap| cap.saturating_add(1));
         settings.ci_bytes = settings
@@ -1068,7 +1170,6 @@ impl Budget {
             .map(|bytes| bytes.saturating_add(self.settings.host_bytes(size)));
         let limits = Profile {
             cap_bytes: limits.cap_bytes.saturating_add(size.vm_bytes()),
-            cpus: limits.cpus.saturating_add(cpus),
             ..*limits
         };
         (settings, limits)
@@ -1155,6 +1256,8 @@ impl Budget {
             &[],
             waiter.size,
             self.settings.vcpus_as(waiter.size, waiter.turn.macos),
+            // Alone, it never goes past the CPUs, so how busy they are does not matter.
+            CpuRoom::of(&self.settings, &limits, reading.cpu_busy_percent, 0),
         )
         .is_ok()
     }
@@ -1173,6 +1276,23 @@ impl Budget {
             resident_bytes: 0,
             cpus: self.settings.vcpus_of(size),
         }
+    }
+
+    /// The CPUs under `limits` on what `reading` shows, with a machine of each of `offered` about to start: the
+    /// vCPUs of every slot granted less than [`CPU_WINDOW`] before the reading, and of the offered ones, are not in
+    /// its busy share yet, so a burst of jobs on an idle host does not all go past the CPUs at once.
+    fn cpu_room(&self, limits: &Profile, reading: &HostReading, offered: &[Size]) -> CpuRoom {
+        let unshown = self
+            .slots
+            .values()
+            .filter(|slot| {
+                slot.began
+                    .is_some_and(|began| reading.at.elapsed.since(began) < CPU_WINDOW)
+            })
+            .map(|slot| slot.cpus)
+            .chain(offered.iter().map(|&size| self.settings.vcpus_of(size)))
+            .fold(0u32, u32::saturating_add);
+        CpuRoom::of(&self.settings, limits, reading.cpu_busy_percent, unshown)
     }
 
     /// Every slot as admission counts it.
@@ -1286,6 +1406,7 @@ impl Budget {
         cpus: u32,
         expires: Option<Millis>,
         origin: Origin,
+        began: Option<Millis>,
     ) -> Grant {
         let host_bytes = self.settings.host_bytes(size);
         self.inserted += 1;
@@ -1297,6 +1418,7 @@ impl Budget {
                 host_bytes,
                 expires,
                 origin,
+                began,
                 usage: None,
                 settled_bytes: 0,
                 evicting: false,

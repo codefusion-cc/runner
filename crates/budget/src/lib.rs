@@ -43,7 +43,9 @@ pub use budget::{
     Released, SlotId, Status, Turn, UnknownSlot, Usage, Waiting, admit, macos_admit,
 };
 pub use fake::FakeHost;
-pub use host::{Battery, Host, HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal};
+pub use host::{
+    Battery, CPU_WINDOW, Host, HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal,
+};
 pub use level::{Hold, Level, Trouble};
 pub use settings::{DEFER_LIMIT, DiskShort, Limits, Mode, Profile, Sandbox, Settings, SettingsError};
 pub use size::Size;

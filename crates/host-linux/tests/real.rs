@@ -74,6 +74,17 @@ fn memory_and_swap_agree_with_free() {
     );
 }
 
+/// The busy share the CPU overcommit starts machines under: unknown at the first reading, a share once the counts
+/// span half the window. A host that never says it would hold every machine past the CPUs as `cpus-busy`.
+#[test]
+fn the_cores_busy_share_is_known_once_the_counts_span_half_the_window() {
+    let mut host = LinuxHost::new(root()).expect("this host");
+    assert_eq!(host.read().expect("a reading").cpu_busy_percent, None);
+    std::thread::sleep(Duration::from_millis(cf_budget::CPU_WINDOW.0 / 2 + 500));
+    let busy = host.read().expect("a reading").cpu_busy_percent;
+    assert!(busy.is_some_and(|busy| busy <= 100), "{busy:?}");
+}
+
 #[test]
 fn cores_and_disk_agree_with_the_system() {
     let host = LinuxHost::new(root()).expect("this host");
