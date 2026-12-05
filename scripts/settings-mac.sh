@@ -9,7 +9,7 @@
 # It ends once the Runner started again on the new file, or says why not: settings the Runner refuses (nothing
 # changes), a file it would not start on (the file goes back), or a wait for the machines that ran out. When the
 # settings set `macos` or a key in it, it also waits for the Runner to say whether it offers macOS jobs. Settings the file
-# already holds change nothing. A file that changed again while the script waited (the console's settings) never goes
+# already holds change nothing. A file that changed again while the script waited never goes
 # back.
 set -euo pipefail
 [ $# -gt 0 ] || { echo "no settings: give key=<json> pairs, such as disk_stop_gb=10"; exit 1; }
@@ -68,7 +68,7 @@ fi
 # Swapped in, unless the file changed since it was read; the running Runner looks every 30 seconds.
 if ! cmp -s "$CONFIG" "$WORK/read"; then
   rm -f "$NEXT"
-  echo "not changed: the file changed while this ran (the console's settings?); run it again"
+  echo "not changed: the file changed while this ran; run it again"
   exit 1
 fi
 BEFORE=$CONFIG.before-settings
@@ -82,7 +82,7 @@ put_back() {
     mv "$BEFORE" "$CONFIG"
     echo "not changed: $1; the file went back"
   else
-    echo "$1; the file changed again since the swap (the console's settings?), so it stays, and the one before is at $BEFORE"
+    echo "$1; the file changed again since the swap, so it stays, and the one before is at $BEFORE"
   fi
   exit 1
 }

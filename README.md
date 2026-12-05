@@ -136,7 +136,25 @@ A configuration file says what the Mac is:
 - `scripts/settings-mac.sh key=<json> ...` changes settings this way on a Mac, such as
   `scripts/settings-mac.sh disk_stop_gb=10 job_disk_gb=24` (`key=` removes one): it changes a copy, has `check` accept
   it, swaps it in and waits for the Runner to start again on it. A file the Runner would not start on goes back, unless
-  the console changed it again meanwhile. Settings the file already holds change nothing.
+  it changed again meanwhile. Settings the file already holds change nothing.
+- The console's `settings` command never writes this file. Its changes go into `console-settings.json` in `state_dir`
+  (this user's alone, written whole), which the Runner reads over this file when it starts: a key there wins, and
+  taking it out there (`null` from the console) brings this file's value back. A change is taken only when a Runner
+  could start on the two together, else it is refused with the reason and nothing is written. `maxJobs`,
+  `idleMinutes`, `minFreeMemoryPercent`, `ciMemoryGb`, `ciCpus`, `vcpus` (`{"cf-4g": 2}`) and `cpuOvercommitPercent`
+  apply at the next start of a job, with no restart: a machine that runs keeps the memory and vCPUs it was given, a
+  lower number starts nothing new until the running machines fit it, and a higher one starts more at once. `labels`,
+  `onlyLabels`, `repos` and `maxJobHours` are kept the same way, and the Runner starts again on them once no machine
+  stands. The report's `limits` say each setting's value, whether it comes from the console, this file or the
+  default (`sources`), and this file's value under each the console set (`hostValues`). Values the console wrote into
+  this file before there was `console-settings.json` stay and count as this file's.
+- The Runner always starts. When it cannot use `console-settings.json` (cut short, no JSON, a key or value it does not
+  take, larger than 64 KiB, or a value this file no longer allows), it starts on this file alone, keeps the console's
+  as `console-settings.set-aside.json` beside it and says why in the log and in the report
+  (`consoleSettingsNotApplied`), until the console's next change writes a fresh one.
+- Optional: `console_limits` (`{"ci_memory_gb": 30, "ci_cpus": 8}`), the most CI memory and CPUs the console may set.
+  The console may always lower them. Without it, the most is this file's `ci_memory_gb` and `ci_cpus`, and without
+  those, what the Runner gives CI by default.
 
 The Mac needs Rust to build the Runner (below) and nothing else. Images are public, so a Mac without `gh` fetches a
 release with `curl -fLO https://github.com/codefusion-cc/runner/releases/download/<v>/<file>` for `Image`,
@@ -346,6 +364,9 @@ console, so no App key goes on it; run again (a reboot's startup script), it onl
 sudo scripts/host-setup.sh --machine <name> --console <url> --code-file <file>
 ```
 
+A run leaves the console's settings (`console-settings.json`) as they are and prints one line for each it holds over
+the host's file, such as `ci_memory_gb: the console set 24; the host's 30 applies once the console clears it`.
+
 The script's head lists its options (`--home`, `--image`, `--ref`, `--version`, `--check`). It reads GitHub's API for
 the image with `GITHUB_TOKEN` when that is set, and waits out GitHub's rate limit as the answer says. A `--version` is
 a minimum: an enrolled host whose Runner updated itself to a newer commit of main keeps it, and the run says so;
@@ -430,10 +451,12 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   vCPU of that machine and of the machines started in those 10 seconds counted busy, stay within 75% of the CPUs CI
   may use; otherwise it waits, and the console's sizes say `cpus-busy`. No running job is ever stopped for
   CPU. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
-  and a trusted host refuse it. Still missing: the console's `settings` command does not set it and its pages show
-  `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
-  host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before
-  going back to one.
+  and a trusted host refuse it, also from the console. The console's `settings` command sets it as
+  `cpuOvercommitPercent` (`null` takes it out) and it applies at once; the report's `limits` carry it on a host that
+  may overcommit. Still missing: the console neither sends nor shows it, nor `ciMemoryGb`, `ciCpus`, `vcpus` and where
+  each setting comes from, and its pages show `cpus-busy` as "not free now"; heimforge's host inventory does not carry
+  it; and it has not been measured on a real host, which comes before any host turns it on. An older Runner refuses a
+  file that names it, so take it out before going back to one.
 
 ## Build and try it
 
