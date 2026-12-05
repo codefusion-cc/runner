@@ -248,9 +248,8 @@ pub fn reading(at: Now, raw: &Raw) -> Result<HostReading, HostError> {
     })
 }
 
-/// The span [`CpuWindow`] measures how busy the cores were over: as long as the pressure files' `avg10`, so a burst of
-/// a second or two does not decide, and short enough that a machine that just started shows within a few looks.
-pub const CPU_WINDOW: Millis = Millis::secs(10);
+/// The span [`CpuWindow`] measures how busy the cores were over: [`cf_budget::CPU_WINDOW`].
+pub const CPU_WINDOW: Millis = cf_budget::CPU_WINDOW;
 
 /// How busy the cores were over the last [`CPU_WINDOW`], from counts of `/proc/stat` taken at each reading
 /// ([`HostReading::cpu_busy_percent`](cf_budget::HostReading::cpu_busy_percent)). Unknown until the counts span at
@@ -278,9 +277,13 @@ impl CpuWindow {
         if at.since(first) < Millis(CPU_WINDOW.0 / 2) {
             return None;
         }
-        let percent = cpu_percent(before, ticks)?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some(percent.ceil().clamp(0.0, 100.0) as u32)
+        // In whole ticks, so an exact share stays itself: 7 of 100 is 7, where 7.000000000000001 rounded up was 8.
+        let busy = ticks.busy.checked_sub(before.busy)?;
+        let all = busy
+            .checked_add(ticks.idle.checked_sub(before.idle)?)
+            .filter(|all| *all > 0)?;
+        let percent = (u128::from(busy) * 100).div_ceil(u128::from(all));
+        Some(u32::try_from(percent.min(100)).unwrap_or(100))
     }
 }
 

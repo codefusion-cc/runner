@@ -4,7 +4,7 @@
 mod common;
 
 use Size::{G2, G4};
-use cf_budget::{Budget, GIB, HostFacts, Limits, Mode, Refusal, Settings, SettingsError, Size};
+use cf_budget::{Budget, CPU_WINDOW, GIB, HostFacts, Limits, Mode, Refusal, Settings, SettingsError, Size};
 use common::*;
 
 /// The host that queued at peak: 6 cores, 12 GB, `ci_memory_gb: 10.6`, `ci_cpus: 6`, a cf-4g of 2 vCPUs.
@@ -47,17 +47,33 @@ fn roomy(cores: u32, g2: u32, percent: Option<u32>) -> Settings {
     .expect("settings the budget takes")
 }
 
-/// What a budget grants, size by size, whose host says its cores were `busy` percent busy.
+/// The seconds after a grant when the host's busy share shows the machine whole.
+const SHOWN: u64 = CPU_WINDOW.0 / 1000;
+
+/// What a budget grants, size by size, a busy share's window apart, whose host says its cores were `busy` percent
+/// busy with the machines it already runs: each machine past the CPUs is the only one the reading cannot show yet.
 fn grants(settings: Settings, busy: Option<u32>, sizes: &[Size]) -> Vec<Result<u32, Refusal>> {
     let total = settings.total_bytes;
     let mut budget = Budget::new(settings).expect("settings the budget takes");
-    watch(&mut budget, 0, 60, |reading| {
-        reading.available_bytes = total;
-        reading.cpu_busy_percent = busy;
-    });
+    let read = |budget: &mut Budget, from, to| {
+        watch(budget, from, to, |reading| {
+            reading.available_bytes = total;
+            reading.cpu_busy_percent = busy;
+        });
+    };
+    read(&mut budget, 0, 60);
+    let mut at = 60;
     sizes
         .iter()
-        .map(|size| budget.claim(secs(60), *size).map(|grant| grant.cpus))
+        .map(|size| {
+            let granted = budget.claim(secs(at), *size).map(|grant| {
+                budget.confirm(grant.slot).expect("a slot just granted");
+                grant.cpus
+            });
+            read(&mut budget, at + 1, at + SHOWN);
+            at += SHOWN;
+            granted
+        })
         .collect()
 }
 
@@ -88,8 +104,8 @@ fn at_150_percent_the_six_core_host_runs_a_fourth_cf_2g_while_its_cores_are_idle
 
 #[test]
 fn a_machine_past_the_cpus_waits_for_spare_cores_at_and_around_the_threshold() {
-    // 6 CPUs, 75%: 450 hundredths of a core. A fourth cf-2g puts 2 vCPUs past the CPUs (200), so the host may have
-    // been busy with 250 hundredths of its 6 cores: 41% (246) and not 42% (252).
+    // 6 CPUs, 75%: 450 hundredths of a core. A fourth cf-2g, which the reading cannot show yet, counts 200 busy, so
+    // the host may have been busy with 250 hundredths of its 6 cores: 41% (246) and not 42% (252).
     let settings = six_cores(Some(150)).unwrap();
     assert_eq!(settings.overcommit_busy_percent, 75);
     for (busy, fourth) in [
@@ -122,10 +138,10 @@ fn a_machine_past_the_cpus_waits_for_spare_cores_at_and_around_the_threshold() {
 }
 
 #[test]
-fn the_threshold_is_the_owners_and_each_vcpu_past_the_cpus_counts_as_busy() {
+fn the_threshold_is_the_owners_and_the_machine_that_starts_counts_as_busy() {
     let mut settings = roomy(8, 2, Some(200));
     settings.overcommit_busy_percent = 100;
-    // 8 CPUs, 100%: 800 hundredths. Idle, 4 cf-2g on the CPUs, then 4 more past them (800) fill it exactly.
+    // 8 CPUs, 100%: 800 hundredths. Idle, 4 cf-2g on the CPUs, then 4 more past them, a window apart, fill the 16.
     assert_eq!(
         grants(settings.clone(), Some(0), &[G2; 9]),
         [
@@ -143,15 +159,53 @@ fn the_threshold_is_the_owners_and_each_vcpu_past_the_cpus_counts_as_busy() {
             })
         ]
     );
-    // 1% busy is 8 hundredths: the eighth (800 past) no longer fits, the seventh (600) does.
-    let busy = grants(settings, Some(1), &[G2; 8]);
-    assert_eq!(busy[6], Ok(2));
+    // 75% of 8 cores is 600, and the new machine's 200 reaches 800 exactly; 76% (608) is one share over.
+    assert_eq!(grants(settings.clone(), Some(75), &[G2; 5])[4], Ok(2));
     assert_eq!(
-        busy[7],
+        grants(settings, Some(76), &[G2; 5])[4],
         Err(Refusal::CpusBusy {
-            busy_percent: Some(1)
+            busy_percent: Some(76)
         })
     );
+}
+
+#[test]
+fn a_burst_on_an_idle_host_goes_past_the_cpus_only_once_the_reading_shows_its_machines() {
+    // 6 CPUs at 150%, 75%: 450. Three cf-2g claimed at once fill the CPUs, and a reading taken then is idle: the
+    // fourth would put 6 vCPUs the reading cannot show and its own 2 on cores that may be full (800).
+    let settings = roomy(6, 2, Some(150));
+    let total = settings.total_bytes;
+    let mut budget = Budget::new(settings).unwrap();
+    let read = |budget: &mut Budget, from, to| {
+        watch(budget, from, to, |reading| {
+            reading.available_bytes = total;
+            reading.cpu_busy_percent = Some(0);
+        });
+    };
+    read(&mut budget, 0, 60);
+    for _ in 0..3 {
+        let grant = budget.claim(secs(60), G2).unwrap();
+        budget.confirm(grant.slot).unwrap();
+    }
+    let busy = Err(Refusal::CpusBusy {
+        busy_percent: Some(0),
+    });
+    assert_eq!(budget.fits(secs(60), G2), busy);
+    assert_eq!(budget.free(secs(60)).of(G2), 0);
+    // One second short of a whole window the reading still cannot show them; a whole window on, it can.
+    read(&mut budget, 61, 60 + SHOWN - 1);
+    assert_eq!(budget.fits(secs(60 + SHOWN - 1), G2), busy);
+    read(&mut budget, 60 + SHOWN, 60 + SHOWN);
+    assert_eq!(budget.fits(secs(60 + SHOWN), G2), Ok(()));
+    assert_eq!(budget.free(secs(60 + SHOWN)).of(G2), 1);
+    // Machines found running after a restart ran before any reading in hand: they count as shown.
+    let settings = roomy(6, 2, Some(150));
+    let mut adopted = Budget::new(settings).unwrap();
+    for _ in 0..3 {
+        adopted.adopt(G2);
+    }
+    read(&mut adopted, 0, 60);
+    assert_eq!(adopted.fits(secs(60), G2), Ok(()));
 }
 
 #[test]
@@ -287,20 +341,29 @@ fn side_by_side_counts_the_booked_cpus_and_free_counts_the_spare_cores() {
     let on = roomy(6, 2, Some(150));
     assert_eq!(off.side_by_side(&off.away, G2), 3);
     assert_eq!(on.side_by_side(&on.away, G2), 4);
-    let free = |settings: Settings, busy: Option<u32>| {
+    // With `running` cf-2g that the reading shows: what is free beside them, and whether one more fits.
+    let free = |settings: Settings, running: usize, busy: Option<u32>| {
         let total = settings.total_bytes;
         let mut budget = Budget::new(settings).unwrap();
+        for _ in 0..running {
+            budget.adopt(G2);
+        }
         watch(&mut budget, 0, 60, |reading| {
             reading.available_bytes = total;
             reading.cpu_busy_percent = busy;
         });
         (budget.free(secs(60)).of(G2), budget.fits(secs(60), G2))
     };
-    assert_eq!(free(off.clone(), Some(0)), (3, Ok(())));
-    assert_eq!(free(on.clone(), Some(0)), (4, Ok(())));
+    assert_eq!(free(off.clone(), 0, Some(0)), (3, Ok(())));
+    // Offered at once, three fill the CPUs and a fourth would start on top of them before the reading shows them.
+    assert_eq!(free(on.clone(), 0, Some(0)), (3, Ok(())));
+    // Beside three the reading shows, the spare cores take a fourth.
+    assert_eq!(free(on.clone(), 3, Some(0)), (1, Ok(())));
+    assert_eq!(free(off, 3, Some(0)).0, 0);
     // Busy cores leave room for what fits on the CPUs alone.
-    assert_eq!(free(on.clone(), Some(90)), (3, Ok(())));
-    assert_eq!(free(on, None), (3, Ok(())));
+    assert_eq!(free(on.clone(), 3, Some(90)).0, 0);
+    assert_eq!(free(on.clone(), 0, Some(90)), (3, Ok(())));
+    assert_eq!(free(on, 0, None), (3, Ok(())));
 }
 
 #[test]
@@ -313,25 +376,33 @@ fn a_full_host_says_its_cores_are_busy_and_not_that_none_are_left() {
         reading.cpu_busy_percent = Some(60);
     });
     for _ in 0..3 {
-        budget.claim(secs(60), G2).unwrap();
+        let grant = budget.claim(secs(60), G2).unwrap();
+        budget.confirm(grant.slot).unwrap();
     }
+    watch(&mut budget, 61, 60 + SHOWN, |reading| {
+        reading.available_bytes = total;
+        reading.cpu_busy_percent = Some(60);
+    });
+    let at = 60 + SHOWN;
     assert_eq!(
-        budget.fits(secs(60), G2),
+        budget.fits(secs(at), G2),
         Err(Refusal::CpusBusy {
             busy_percent: Some(60)
         })
     );
     // The cores calm down: the same machine fits, and nothing that runs was touched while they were busy.
-    watch(&mut budget, 61, 62, |reading| {
+    watch(&mut budget, at + 1, at + 2, |reading| {
         reading.available_bytes = total;
         reading.cpu_busy_percent = Some(20);
     });
     assert_eq!(budget.slots(), 3);
-    assert_eq!(budget.fits(secs(62), G2), Ok(()));
+    assert_eq!(budget.fits(secs(at + 2), G2), Ok(()));
     // A reading that no longer says how busy the cores are starts nothing past them.
-    watch(&mut budget, 63, 64, |reading| reading.available_bytes = total);
+    watch(&mut budget, at + 3, at + 4, |reading| {
+        reading.available_bytes = total
+    });
     assert_eq!(
-        budget.fits(secs(64), G2),
+        budget.fits(secs(at + 4), G2),
         Err(Refusal::CpusBusy { busy_percent: None })
     );
 }

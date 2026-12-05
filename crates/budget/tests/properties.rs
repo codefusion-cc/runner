@@ -6,8 +6,8 @@
 mod common;
 
 use cf_budget::{
-    Assigned, Budget, Charge, EvictionCause, GIB, Hold, HostFacts, HostReading, Level, Limits, MIB, Millis,
-    Mode, Now, Pressure, Profile, Settings, Size, SlotId, Thermal, Usage, admit,
+    Assigned, Budget, CPU_WINDOW, Charge, EvictionCause, GIB, Hold, HostFacts, HostReading, Level, Limits,
+    MIB, Millis, Mode, Now, Pressure, Profile, Refusal, Settings, Size, SlotId, Thermal, Usage, admit,
 };
 use common::*;
 use proptest::prelude::*;
@@ -1057,36 +1057,60 @@ proptest! {
     }
 
     /// With the overcommit on, the vCPUs never add up past their share of the CPUs, no machine has more than the
-    /// CPUs, and a sum past the CPUs is granted only while the busy cores and every vCPU past them stay within the
+    /// CPUs, and a sum past the CPUs is granted exactly while the busy cores, with every vCPU of the machines the
+    /// reading cannot show yet (granted less than its window before) and of the new one counted busy, stay within the
     /// share the owner allows.
     #[test]
     fn the_overcommit_never_books_past_its_share_nor_past_the_spare_cores(
         (settings, percent) in overcommitting(),
         busy in prop::option::of(0..=100u32),
-        claims in prop::collection::vec(size(), 0..16),
+        claims in prop::collection::vec((size(), 0..=15u64), 0..16),
     ) {
         let total = settings.total_bytes;
         let cpus = settings.away.cpus;
         let booked = u64::from(cpus) * u64::from(percent) / 100;
         let mut budget = Budget::new(settings.clone()).unwrap();
-        watch(&mut budget, 0, 60, |reading| {
-            reading.available_bytes = total;
-            reading.cpu_busy_percent = busy;
-        });
-        for size in claims {
+        let read = |budget: &mut Budget, from, to| {
+            watch(budget, from, to, |reading| {
+                reading.available_bytes = total;
+                reading.cpu_busy_percent = busy;
+            });
+        };
+        read(&mut budget, 0, 60);
+        let mut at = 60;
+        // When each granted machine began, and its vCPUs.
+        let mut began: Vec<(u64, u32)> = Vec::new();
+        for (size, gap) in claims {
+            if gap > 0 {
+                read(&mut budget, at + 1, at + gap);
+                at += gap;
+            }
             let before = budget.cpus_committed();
-            let granted = budget.claim(secs(60), size);
-            if let Ok(grant) = granted {
-                let after = before + grant.cpus;
-                prop_assert!(grant.cpus <= cpus, "{} vCPUs on {} CPUs", grant.cpus, cpus);
-                prop_assert!(u64::from(after) <= booked, "{} booked of {}", after, booked);
-                if after > cpus {
-                    let busy = busy.expect("a sum past the CPUs only with a reading");
-                    prop_assert!(
-                        u64::from(settings.cores) * u64::from(busy) + u64::from(after - cpus) * 100
-                            <= u64::from(cpus) * u64::from(settings.overcommit_busy_percent)
-                    );
+            let cpus_of = settings.vcpus_of(size);
+            let unshown: u32 = began
+                .iter()
+                .filter(|(then, _)| (at - then) * 1000 < CPU_WINDOW.0)
+                .map(|(_, cpus)| cpus)
+                .sum();
+            let spare = busy.is_some_and(|busy| {
+                u64::from(settings.cores) * u64::from(busy) + u64::from(unshown + cpus_of) * 100
+                    <= u64::from(cpus) * u64::from(settings.overcommit_busy_percent)
+            });
+            let granted = budget.claim(secs(at), size);
+            match &granted {
+                Ok(grant) => {
+                    budget.confirm(grant.slot).unwrap();
+                    began.push((at, grant.cpus));
+                    let after = before + grant.cpus;
+                    prop_assert!(grant.cpus <= cpus, "{} vCPUs on {} CPUs", grant.cpus, cpus);
+                    prop_assert!(u64::from(after) <= booked, "{} booked of {}", after, booked);
+                    prop_assert!(after <= cpus || spare, "{} past {} CPUs on busy cores", after, cpus);
                 }
+                Err(Refusal::CpusBusy { busy_percent }) => {
+                    prop_assert_eq!(*busy_percent, busy);
+                    prop_assert!(before + cpus_of > cpus && !spare, "refused with cores to spare");
+                }
+                Err(_) => {}
             }
             prop_assert_eq!(budget.cpus_committed(), before + granted.map_or(0, |grant| grant.cpus));
         }

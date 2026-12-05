@@ -426,8 +426,9 @@ Each is off unless the configuration file sets it, and with it off the Runner do
 - `cpu_overcommit_percent` (100 to 200, off at 100): the vCPUs of all machines may add up to that share of the CPUs CI
   may use, rounded down (`"cpu_overcommit_percent": 150` lets 6 CPUs carry 9 vCPUs); one machine still never has more
   vCPUs than those CPUs. A machine that takes the sum past the CPUs starts only while the cores the host was busy with
-  over the last 10 seconds (`/proc/stat`, time a cloud hypervisor took counted busy) and every vCPU past the CPUs stay
-  within 75% of them; otherwise it waits, and the console's sizes say `cpus-busy`. No running job is ever stopped for
+  over the last 10 seconds (`/proc/stat` across all its cores, time a cloud hypervisor took counted busy), with every
+  vCPU of that machine and of the machines started in those 10 seconds counted busy, stay within 75% of the CPUs CI
+  may use; otherwise it waits, and the console's sizes say `cpus-busy`. No running job is ever stopped for
   CPU. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
   and a trusted host refuse it. Still missing: the console's `settings` command does not set it, heimforge's host
   inventory does not carry it, and it has not been measured on real hosts. An older Runner refuses a file that names

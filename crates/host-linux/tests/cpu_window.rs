@@ -60,6 +60,13 @@ fn a_share_is_rounded_up_so_a_busy_host_never_looks_idler() {
     let mut window = CpuWindow::default();
     window.see(Millis::secs(0), ticks(0, 0));
     assert_eq!(window.see(Millis::secs(6), ticks(0, 1000)), Some(0));
+    // An exact share is not rounded past itself: 7 of 100 is 7%, though 7 / 100 * 100 is 7.000000000000001.
+    let mut window = CpuWindow::default();
+    window.see(Millis::secs(0), ticks(0, 0));
+    assert_eq!(window.see(Millis::secs(6), ticks(7, 93)), Some(7));
+    let mut window = CpuWindow::default();
+    window.see(Millis::secs(0), ticks(0, 0));
+    assert_eq!(window.see(Millis::secs(6), ticks(57, 43)), Some(57));
 }
 
 #[test]

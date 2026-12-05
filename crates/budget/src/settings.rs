@@ -102,14 +102,17 @@ pub struct Settings {
     pub stale_after: Millis,
     /// How far the vCPUs of all machines may add up past the CPUs CI may use, in percent of them: 100 books them 1:1
     /// (the default), 150 lets 6 CPUs carry 9 vCPUs. One machine never has more vCPUs than the CPUs. Only where
-    /// [`Settings::can_overcommit`]. Experimental (`docs/configuration.md`).
+    /// [`Settings::can_overcommit`]. Experimental (README's "Experimental settings").
     pub cpu_overcommit_percent: u32,
     /// Whether this host may book more vCPUs than its CPUs: a headless Linux host, whose machines' vCPUs float
     /// over all the cores CI may use. Not a Mac, nor a trusted host ([`Settings::one_at_a_time`]).
     pub can_overcommit: bool,
     /// A machine whose vCPUs take the sum past the CPUs CI may use starts only while the cores the host was busy
-    /// with ([`crate::HostReading::cpu_busy_percent`]) and every vCPU booked past those CPUs add up to no more than
-    /// this share of them, in percent. A host that will not say how busy it is starts none.
+    /// with ([`crate::HostReading::cpu_busy_percent`], all its cores, its own work too), with the vCPUs of that
+    /// machine and of every machine too new for the reading to show ([`crate::CPU_WINDOW`]) counted busy, add up to
+    /// no more than this share of those CPUs, in percent. A machine that ran a whole window counts as what the reading
+    /// measured, so a burst of jobs on an idle host does not all start past the CPUs at once. A host that will not
+    /// say how busy it is starts none.
     pub overcommit_busy_percent: u32,
 }
 
