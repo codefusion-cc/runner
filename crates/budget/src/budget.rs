@@ -1474,12 +1474,13 @@ impl Budget {
     /// its way, it holds everyone up again until they end.
     ///
     /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host, but one put
-    /// first ([`Turn::first`]) on a host that does not overcommit its CPUs: it holds it until it fits. Nor, on a
-    /// host that overcommits its CPUs ([`Settings::overcommits`]), while all it lacks is CPUs, however long it
-    /// waited: the memory it needs is there now, and the cores it waits for come and go with what the jobs do, not
-    /// with ours ending. Slots of `beside` that would take the memory it needs do not go before it, for the hold and
-    /// at least [`HOLD_WAIT`]: it would then lack memory, which our jobs hold. Either way it keeps its place, goes
-    /// first whenever it is tried, and holds everyone up again the moment it fits, until it starts.
+    /// first ([`Turn::first`]) or a deploy ([`Size::is_deploy`]) on a host that does not overcommit its CPUs: it
+    /// holds it until it fits. Nor, on a host that overcommits its CPUs ([`Settings::overcommits`]), while all it
+    /// lacks is CPUs, however long it waited: the memory it needs is there now, and the cores it waits for come and
+    /// go with what the jobs do, not with ours ending. Slots of `beside` that would take the memory it needs do not go
+    /// before it, for the hold and at least [`HOLD_WAIT`]: it would then lack memory, which our jobs hold. Either way
+    /// it keeps its place, goes first whenever it is tried, and holds everyone up again the moment it fits, until it
+    /// starts.
     fn holds_up(&self, now: Now, waiter: &Waiter, beside: &[Size]) -> bool {
         let Ok(reading) = self.health(now) else {
             return true;
@@ -1501,7 +1502,7 @@ impl Budget {
                     return false;
                 }
             } else if waited >= self.settings.hold_wait
-                && !(waiter.turn.first && !self.settings.overcommits())
+                && !((waiter.turn.first || waiter.size.is_deploy()) && !self.settings.overcommits())
             {
                 return false;
             }

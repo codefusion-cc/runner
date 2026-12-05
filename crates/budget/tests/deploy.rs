@@ -113,30 +113,35 @@ fn a_waiting_deploy_that_does_not_fit_holds_the_host_as_any_waiting_job_does() {
 }
 
 #[test]
-fn a_waiting_deploy_holds_the_host_for_the_hold_and_no_longer() {
-    // 6 GB with a cf-4g running: a cf-deploy-4g does not fit, a cf-2g does.
+fn a_waiting_deploy_holds_the_host_until_it_fits_and_starts_as_soon_as_it_does() {
+    // 6 GB with a cf-4g running: a cf-deploy-4g does not fit, a cf-2g would.
     let mut budget = open(host(3, [0, 0]));
-    run(&mut budget, Size::G4, "acme/shop");
-    let hold = budget.settings().hold_wait;
-    waits(budget.assign_in_turn(secs(60), Size::Deploy4, job("acme/hosts")));
-    read_busy(&mut budget, 61, 60 + hold.0 / 1000 - 1, 64 * GIB, None);
-    let before = secs(60 + hold.0 / 1000 - 1);
+    let running = run(&mut budget, Size::G4, "acme/shop");
+    let deploy = waits(budget.assign_in_turn(secs(60), Size::Deploy4, job("acme/hosts"))).0;
+    let (test, why) = waits(budget.assign_in_turn(secs(60), Size::G2, job("acme/chat")));
+    assert_eq!(why, Refusal::AssignedFirst { waiting: 1 });
+    let hold = budget.settings().hold_wait.0 / 1000;
+    let end = 60 + 10 * hold;
+    let started = watch(&mut budget, 61, end, |reading| {
+        reading.available_bytes = 64 * GIB;
+    });
+    assert_eq!(started, [], "nothing starts in the room the deploy needs");
+    let status = budget.status(secs(end));
+    let waiter = status.waiting.iter().find(|w| w.slot == deploy).unwrap();
+    assert!(waiter.holds, "ten holds on, the deploy still holds the host");
+
+    budget.release(running).unwrap();
+    let started: Vec<SlotId> = watch(&mut budget, end + 1, end + 1, |_| {})
+        .into_iter()
+        .map(|(_, grant)| grant.slot)
+        .collect();
     assert_eq!(
-        budget.fits(before, Size::G2),
-        Err(Refusal::AssignedFirst { waiting: 1 })
+        started.first(),
+        Some(&deploy),
+        "the deploy starts the moment it fits"
     );
-    read_busy(
-        &mut budget,
-        60 + hold.0 / 1000,
-        60 + hold.0 / 1000,
-        64 * GIB,
-        None,
-    );
-    assert_eq!(
-        budget.fits(secs(60 + hold.0 / 1000), Size::G2),
-        Ok(()),
-        "past the hold, a job behind it starts beside it"
-    );
+    assert!(!budget.line(secs(end + 1)).contains(&deploy));
+    assert!(started.contains(&test) || budget.line(secs(end + 1)) == [test]);
 }
 
 #[test]
@@ -150,6 +155,8 @@ fn room_made_for_a_size_is_never_the_kept_machine() {
     assert_eq!(why, Refusal::KeptForDeploys { machines: 1 });
     budget.make_room(Some(Size::G4));
     let hold = budget.settings().hold_wait.0 / 1000;
+    // The loop catches kept room that stops counting only while room is made for the size; the line above, before
+    // any room is made, would not.
     for at in 61..=60 + 10 * hold {
         let started = watch(&mut budget, at, at, |_| {});
         assert!(started.iter().all(|(_, grant)| grant.slot != cf4g), "at {at}");

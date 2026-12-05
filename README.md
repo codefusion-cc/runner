@@ -110,13 +110,14 @@ A configuration file says what the Mac is:
 - Optional: `hold_seconds` (120; 0 to 300): how long a job GitHub assigned that cannot start yet holds the host.
   Until then nothing starts past it and room is made for it; after, other jobs start beside it while it keeps its
   place in line and starts first once room comes. 0 holds nothing; above 300, GitHub takes the job back anyway. A
-  job put first (`first_labels`) holds a host that does not overcommit its CPUs until it fits. Once jobs of one size
+  job put first (`first_labels`) and a deploy (`cf-deploy`, `cf-deploy-4g`) hold a host that does not overcommit its
+  CPUs until they fit: `hold_seconds` does not apply to them. Once jobs of one size
   have been passed for 10 minutes, room is made for that size again until one starts, for 30 minutes at most, then
   none for 30 minutes. Its place still counts in what the host offers GitHub then, though it is past 10 minutes. A
   job GitHub takes back and hands here again within 10 minutes loses neither; the cost is that room made for a job
   that never comes back holds the other sizes back for those 10 minutes. So a job that
   smaller ones keep passing starts within the hold, 10 minutes and one smaller job's length, about 22 minutes with
-  10-minute jobs, plus however long GitHub takes to hand it back. Main-branch and deploy jobs too: they wait up to
+  10-minute jobs, plus however long GitHub takes to hand it back. Main-branch jobs too: they wait up to
   the hold, 10 minutes and one job's length, where they used to hold the host until they fit. A restart forgets
   the 10 minutes and may add one more such wait. The console's report carries the value in force as `holdSeconds`.
   A Runner older than this one refuses a configuration file that names `hold_seconds`: set it only once the host
@@ -346,9 +347,10 @@ could not remove; `--leave` also tells the console the Mac is gone, `--purge` de
 Two size labels are for deploys: `cf-deploy` (a `cf-2g` machine) and `cf-deploy-4g` (a `cf-4g` machine, with a
 host's `vcpus` for `cf-4g`). A deploy job runs in a machine of its own, as any job does, and it goes first: before
 every job in line but those of `first_labels`, and a job of another size that waits never holds the host against a
-deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host as any
-waiting job does, for `hold_seconds`, and a deploy size passed for 10 minutes has room made for it again, as any size
-does. Room made for another size never takes a machine kept for deploys. Its scale set offers room before the others'
+deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host until
+it fits, as a job put first does: `hold_seconds` does not apply to it. On a host that overcommits its CPUs it holds the
+host as any job does there, and a deploy size passed for 10 minutes has room made for it again, as any size does. Room
+made for another size never takes a machine kept for deploys. Its scale set offers room before the others'
 once the Runner has read that a deploy is queued.
 Until then its offer costs the other sets no room, so a repository whose queue is not read, or cannot be, is always
 offered up to one machine more than there is room for: a deploy and another job assigned at once leave one waiting.
