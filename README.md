@@ -479,8 +479,9 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   `max_machines`. Counts go from 0 to 8. A reserve the host could never hold at once is refused at start with the
   numbers, and so is one beside which a size the host runs would never fit, or that leaves no machine for other jobs.
   A container host or a trusted host refuses it. The console's sizes and `status` name the kept machines and how many
-  are free. A free kept machine alone does not make a full host read GitHub's queue: a deploy goes to its set's polls
-  without it. Still missing: the console's `settings` command does not set it.
+  are free. A full host whose only room is a kept machine reads GitHub's queue every 10 minutes, not every minute: a
+  deploy goes to its set's polls without a read, but one of labels no workflow on main names, or one GitHub holds
+  back, needs one. Still missing: the console's `settings` command does not set it.
 
   The way back: an older Runner refuses a file that names `deploy_reserve`, and it cannot read a deploy machine's
   record, so it would kill a deploy that runs. The console's `update-to` never installs a commit older than the running

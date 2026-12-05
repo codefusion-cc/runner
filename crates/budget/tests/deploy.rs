@@ -373,6 +373,37 @@ fn a_reserve_of_every_machine_is_refused() {
     );
 }
 
+#[test]
+fn a_reserve_that_leaves_a_macos_machine_no_room_is_refused() {
+    // A Mac whose macOS machines take every CPU CI may use: beside a kept cf-deploy's vCPUs none would ever start.
+    let mut settings = dedicated();
+    settings.macos_vcpus = Some(settings.away.cpus);
+    assert!(
+        Budget::new(settings.clone()).is_ok(),
+        "without a reserve it runs them"
+    );
+    settings.deploy_reserve = [1, 0];
+    let refused = Budget::new(settings.clone()).map(|_| ()).unwrap_err();
+    let SettingsError::DeployReserveShutsOut { size, why, .. } = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!((size, why), ("macOS machine", "kept-for-deploys"));
+    assert!(
+        refused.to_string().contains("no room for a macOS machine"),
+        "{refused}"
+    );
+
+    // macOS machines of fewer vCPUs fit beside it.
+    settings.macos_vcpus = Some(settings.away.cpus - 2);
+    let mut budget = open(settings);
+    let macos = Turn {
+        macos: true,
+        ..Turn::default()
+    };
+    assert_eq!(budget.fits_in_turn(secs(60), Size::G8, &macos), Ok(()));
+    starts(budget.assign_in_turn(secs(60), Size::G8, macos));
+}
+
 #[derive(Clone, Debug)]
 enum Step {
     /// A job GitHub assigned.

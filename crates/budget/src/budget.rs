@@ -429,6 +429,21 @@ pub(crate) fn admit_idle(
     )
 }
 
+/// [`admit_idle`] for a macOS machine of `size`, with the macOS vCPUs ([`Settings::macos_vcpus`]).
+pub(crate) fn admit_idle_macos(settings: &Settings, kept: &KeptRoom, size: Size) -> Result<(), Refusal> {
+    let limits = &settings.away;
+    admit_kept(
+        settings,
+        limits,
+        settings.total_bytes,
+        &[],
+        kept,
+        size,
+        settings.vcpus_as(size, true),
+        CpuRoom::of(settings, limits, Some(0), 0),
+    )
+}
+
 /// [`admit_with`] beside the machines kept for deploys (`kept`): they count as booked, their vCPUs as machines about
 /// to start. What smaller deploys leave of a larger kept machine is no machine of its own: it counts with one that
 /// runs, or not at all when nothing else does, since then the deploy admitted is the one that books it. A refusal

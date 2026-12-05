@@ -1053,16 +1053,30 @@ impl Settings {
         }
         // Every size the host runs without the reserve must still fit beside it: one that no longer does would lose
         // its scale sets without a word, and a reserve of every machine leaves none for other jobs.
-        for size in Size::ALL {
-            if admit(self, &self.away, self.total_bytes, &[], size).is_err() {
+        // A macOS machine has vCPUs of its own: a size it runs alone must fit beside the reserve too.
+        let kinds: &[bool] = if self.macos_vcpus.is_some() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for (&macos, size) in kinds.iter().flat_map(|macos| Size::ALL.map(|size| (macos, size))) {
+            let beside = |kept: &KeptRoom| {
+                if macos {
+                    crate::budget::admit_idle_macos(self, kept, size)
+                } else {
+                    admit(self, &self.away, self.total_bytes, &[], size)?;
+                    crate::budget::admit_idle(self, &self.away, self.total_bytes, &[], kept, size)
+                }
+            };
+            if beside(&KeptRoom::default()).is_err() {
                 continue;
             }
-            if let Err(why) = self.can_run(size) {
+            if let Err(why) = beside(&self.kept_room(size, [])) {
                 return Err(SettingsError::DeployReserveShutsOut {
                     machines,
                     kept_bytes,
                     kept_cpus,
-                    size: size.label(),
+                    size: if macos { "macOS machine" } else { size.label() },
                     why: why.name(),
                     cap_bytes,
                     cpus,

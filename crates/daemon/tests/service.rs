@@ -8938,6 +8938,52 @@ async fn an_open_host_with_room_reads_the_queue_every_minute_as_before() {
     assert_eq!(queue_reads(&rig), 11);
 }
 
+/// A host serving [`REPO`] with its deploy sets that keeps one cf-deploy and runs no cf-4g, with a cf-2g job
+/// running: full but for the kept machine, which the deploy set alone offers.
+async fn full_but_for_the_kept_machine() -> Rig {
+    let mut settings = settings_for(2);
+    settings.deploy_reserve = [1, 0];
+    settings.vcpus[1] = settings.away.cpus + 1;
+    let mut rig = Rig::with_settings(settings).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 2).await;
+    rig.job_running().await;
+    rig.settles("room for deploys alone", || {
+        rig.github.offers_room(REPO) && !rig.github.offers_room_to(REPO, &["self-hosted", "cf-2g"])
+    })
+    .await;
+    assert_eq!(rig.machines.room_now(), Some(false));
+    rig
+}
+
+// added: a full host whose only room is the kept machine reads the queue every ten minutes, not every minute: a
+// deploy of labels no workflow on main names gets its set from that read, and runs in the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_machine_alone_reads_the_queue_every_ten_minutes_and_a_branchs_deploy_gets_its_set() {
+    let rig = full_but_for_the_kept_machine().await;
+    let before = queue_reads(&rig);
+    let reads = look_each_second(&rig, 1200).await;
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert_eq!(reads[1] - reads[0], 600, "{reads:?}");
+    assert_eq!(queue_reads(&rig), before + 2);
+
+    rig.github.queue_job_at(
+        REPO,
+        &["self-hosted", "cf-deploy", PR_LABEL],
+        "deploy",
+        "refs/heads/release",
+    );
+    let reads = look_each_second(&rig, 600).await;
+    assert_eq!(reads, vec![600], "the next read, ten minutes after the last");
+    serving(&rig, PR_LABEL).await;
+    rig.settles("a machine for the branch's deploy", || {
+        rig.github.github_looks();
+        rig.standing().len() == 2
+    })
+    .await;
+}
+
 // added: a paused host reads nothing of the queue, by its looks or by a discovery, and says no job is held back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paused_host_reads_no_queue() {

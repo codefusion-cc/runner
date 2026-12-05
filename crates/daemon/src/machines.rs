@@ -2372,7 +2372,12 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         // A scale set with jobs queued takes no notice of the room offered to those without: they had none queued
         // when it was offered.
         let mine = wants(set);
-        let counts = |id: &SetKey| id != set && (!mine || wants(id));
+        // A deploy set with no deploy known queued costs no other size its room: such a set gets a job seldom, and a
+        // job queued for another set now would wait for the next read of the queue.
+        let idle_deploy = |id: &SetKey| {
+            !size.is_deploy() && inner.deploy_sets.contains(id) && inner.demand.get(id) != Some(&true)
+        };
+        let counts = |id: &SetKey| id != set && (!mine || wants(id)) && !idle_deploy(id);
         // A deploy set's poll with a deploy queued goes before every other: it takes no notice of the room offered to
         // sets of other sizes, which wait behind it in line if GitHub hands them a job too. One whose queue is unread
         // takes its turn as any set does, or an idle one would keep a full host from every other size.

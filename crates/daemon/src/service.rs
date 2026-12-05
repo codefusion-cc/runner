@@ -1280,15 +1280,29 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         let now = shared.clock.now();
         let could_act = self.could_act();
-        let due =
-            shared
-                .queue_looks
-                .lock()
-                .expect("queue looks")
-                .due(now, could_act, shared.config.queue_every);
+        let kept_only = !could_act && self.room_kept_alone();
+        let due = {
+            let looks = shared.queue_looks.lock().expect("queue looks");
+            if kept_only {
+                looks.due_for_kept(now)
+            } else {
+                looks.due(now, could_act, shared.config.queue_every)
+            }
+        };
         if due {
-            self.look_at_queue_as(could_act).await;
+            self.look_at_queue_as(could_act || kept_only).await;
         }
+    }
+
+    /// Whether the host's only room is a machine kept for deploys, which a deploy set's polls offer: the queue is
+    /// then read once in [`held::KEPT_ROOM_EVERY`], not every minute.
+    fn room_kept_alone(&self) -> bool {
+        let shared = &self.shared;
+        shared.machines.room_now() == Some(false)
+            && shared.serving.lock().expect("serving").values().any(|serving| {
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && state.size.is_deploy()
+            })
     }
 
     /// Whether the host could act on what a read of the queue finds: it takes jobs (no pause, no hold closes it) and
@@ -1304,8 +1318,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             None => false,
             Some(true) => true,
             Some(false) => shared.serving.lock().expect("serving").values().any(|serving| {
-                // A deploy set whose room is a kept machine alone needs no read: a deploy GitHub holds goes
-                // to its polls, and no other job could start beside it.
+                // A deploy set whose room is a kept machine alone reads less often ([`Service::room_kept_alone`]): a
+                // deploy goes to its polls without a read, and no other job could start beside it.
                 let state = serving.state.lock().expect("set");
                 state.room_since.is_some() && !state.size.is_deploy()
             }),
