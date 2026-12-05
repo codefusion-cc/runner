@@ -23,7 +23,7 @@ use cf_daemon::{
 use cf_fake_console::FakeConsole;
 use cf_fake_github::httpd::Reply;
 use cf_fake_github::{FakeGithub, JobState, Options};
-use cf_ghapp::{Clock as _, Http, RetryPolicy};
+use cf_ghapp::{Clock as _, GithubCalls, Http, RetryPolicy};
 use cf_guest_proto::{Pressure as Stalls, Psi, StopReason};
 use cf_harness::{
     REPO, TestClock, Ticks, admin_requests_from_machines, app_on, enrolled, fast, key_app, key_tokens, until,
@@ -102,7 +102,7 @@ impl Drop for Rig {
 }
 
 fn http() -> Http {
-    Http::new(Duration::from_secs(5), fast())
+    Http::new(Duration::from_secs(5), fast()).counting_into(GithubCalls::new())
 }
 
 impl Rig {
@@ -8713,6 +8713,52 @@ async fn the_report_names_the_installations_rate_limit_as_github_last_said_it() 
     // Once its reset passed, the calls it counted are back: it is not repeated.
     rig.later(Duration::from_secs(1861));
     assert_eq!(rig.report()["status"].get("githubRateLimits"), None);
+}
+
+// added: the report counts the Runner's REST calls of GitHub per credential and group since it started: totals that
+// only grow from report to report while `since` stays, and the console takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_counts_the_rest_calls_per_credential_and_group_and_they_only_grow() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let first = rig.report()["status"]["githubCalls"].clone();
+    let since = first["since"].as_str().expect("since").to_string();
+    assert!(
+        time::OffsetDateTime::parse(&since, &time::format_description::well_known::Rfc3339).is_ok(),
+        "{since}"
+    );
+    let line = |calls: &Value, group: &str| {
+        calls["counts"]
+            .as_array()
+            .expect("counts")
+            .iter()
+            .find(|c| c["credential"] == "installation" && c["group"] == group)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {group} line in {calls}"))
+    };
+    let repositories = line(&first, "repositories");
+    assert!(repositories["id"].is_i64(), "{repositories}");
+    assert!(repositories["counted"].as_u64() >= Some(1), "{repositories}");
+    rig.service.discover().await;
+    let second = rig.report()["status"]["githubCalls"].clone();
+    assert_eq!(second["since"], json!(since), "since stays while the Runner runs");
+    for c in first["counts"].as_array().expect("counts") {
+        let after = line(&second, c["group"].as_str().expect("a group"));
+        for total in ["counted", "notModified", "refused"] {
+            assert!(after[total].as_u64() >= c[total].as_u64(), "{c} then {after}");
+        }
+    }
+    assert!(
+        line(&second, "repositories")["counted"].as_u64() > repositories["counted"].as_u64(),
+        "the second discovery read the repositories again"
+    );
+    rig.settles("the console took it", || {
+        rig.console
+            .reports()
+            .last()
+            .is_some_and(|r| r["status"]["githubCalls"]["since"] == json!(since))
+    })
+    .await;
 }
 
 // added: a host that reads no queue still drops the label sets of queued jobs of a repository it no longer serves: a

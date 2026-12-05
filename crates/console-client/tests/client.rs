@@ -913,3 +913,92 @@ async fn the_peak_without_cache_goes_as_memory_peak_no_cache_bytes_and_is_left_o
     let unknown = events[1]["machine"].as_object().expect("a machine");
     assert!(!unknown.contains_key("memoryPeakNoCacheBytes"), "{unknown:?}");
 }
+
+fn call_line(
+    credential: cf_ghapp::Credential,
+    group: cf_ghapp::Group,
+    counts: [u64; 3],
+) -> cf_ghapp::CallCount {
+    let [counted, not_modified, refused] = counts;
+    cf_ghapp::CallCount {
+        credential,
+        group,
+        counts: cf_ghapp::Counts {
+            counted,
+            not_modified,
+            refused,
+        },
+    }
+}
+
+// added: the REST calls' totals travel as the shape agreed with the console says, and a console from before takes the
+// report all the same.
+#[tokio::test]
+async fn github_calls_travel_as_agreed_and_a_console_from_before_takes_them() {
+    use cf_ghapp::{Credential, Group};
+    let w = world().await;
+    let mut report = report("mac-a");
+    report.status.github_calls = cf_console_client::GithubCallTotals::of(
+        "2026-12-05T19:10:02Z".into(),
+        &[
+            call_line(Credential::Installation(175509793), Group::Queue, [412, 3051, 2]),
+            call_line(Credential::App, Group::Tokens, [9, 0, 0]),
+            call_line(Credential::None, Group::Visibility, [12, 0, 0]),
+        ],
+    );
+    w.client.report(&report).await.expect("the console took it");
+    assert_eq!(
+        w.fake.reports()[0]["status"]["githubCalls"],
+        json!({
+          "since": "2026-12-05T19:10:02Z",
+          "counts": [
+            { "credential": "installation", "id": 175509793, "group": "queue", "counted": 412, "notModified": 3051, "refused": 2 },
+            { "credential": "app", "group": "tokens", "counted": 9, "notModified": 0, "refused": 0 },
+            { "credential": "none", "group": "visibility", "counted": 12, "notModified": 0, "refused": 0 }
+          ]
+        })
+    );
+    let back: cf_console_client::Report =
+        serde_json::from_value(w.fake.reports()[0].clone()).expect("read back");
+    assert_eq!(back.status.github_calls, report.status.github_calls);
+
+    report.status.github_calls = None;
+    w.client.report(&report).await.expect("the console took it");
+    let status = w.fake.reports()[1]["status"].clone();
+    assert!(status.get("githubCalls").is_none(), "{status}");
+    // A Runner from before sends none: it reads as none.
+    let mut old = w.fake.reports()[1].clone();
+    old["status"]
+        .as_object_mut()
+        .expect("status")
+        .remove("githubCalls");
+    let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
+    assert_eq!(read.status.github_calls, None);
+}
+
+// added: at most MAX_GITHUB_CALLS lines in the order given, those all 0 left out, and none at all when nothing is left.
+#[test]
+fn github_calls_keep_the_first_lines_in_order_and_leave_out_zeros() {
+    use cf_console_client::{GithubCallTotals, MAX_GITHUB_CALLS};
+    use cf_ghapp::{Credential, Group};
+    let since = || "2026-12-05T19:10:02Z".to_string();
+    assert_eq!(GithubCallTotals::of(since(), &[]), None);
+    assert_eq!(
+        GithubCallTotals::of(since(), &[call_line(Credential::App, Group::Tokens, [0, 0, 0])]),
+        None
+    );
+    let lines: Vec<_> = (1..=(MAX_GITHUB_CALLS as i64 + 2))
+        .flat_map(|id| {
+            [
+                call_line(Credential::Installation(id), Group::Queue, [0, 0, 0]),
+                call_line(Credential::Installation(id), Group::Workflows, [0, id as u64, 0]),
+            ]
+        })
+        .collect();
+    let totals = GithubCallTotals::of(since(), &lines).expect("lines");
+    assert_eq!(totals.counts.len(), MAX_GITHUB_CALLS);
+    let ids: Vec<i64> = totals.counts.iter().map(|c| c.id.expect("an ID")).collect();
+    assert_eq!(ids, (1..=MAX_GITHUB_CALLS as i64).collect::<Vec<_>>());
+    assert!(totals.counts.iter().all(|c| c.group == "workflows"));
+    assert_eq!(totals.since, since());
+}

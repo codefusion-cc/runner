@@ -126,6 +126,13 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   keeps what the answer to the latest call of each installation said (`GitHubApp::rate_budgets`, a refusal for the
   limit as none left until its wait is over, never undone by an answer to a call sent before it) and reports it as
   `githubRateLimits` until its reset passes.
+- Every try of a REST call is counted where `Http` answers it (`cf_ghapp::GithubCalls`, one per process, from the
+  Runner's start), per credential (an installation's token, the App's own JWT, no token) and group of endpoints named
+  by the call site (`repositories`, `workflows`, `variables`, `queue`, `runners`, `tokens`, `releases`, `visibility`,
+  `other`): `counted` (any answer but a 304 and a refusal for the limit), `notModified` (304) and `refused` (the
+  limit's 403 or 429). A try with no answer counts in none. The report carries the totals as `githubCalls`, so the
+  console sees which host spends an installation's limit on what. The Actions service's calls (sessions, messages,
+  `runner-registration`) and a release file's download are not REST calls and are not counted.
 - Which job goes first is the Runner's to choose only among the jobs it holds: those that wait for room on the Mac,
   across its scale sets, and the offers of one message. Within one scale set, GitHub chooses which assigned job each
   Actions runner gets. A job message names its repository, its name, its run, the run's event and its workflow file at

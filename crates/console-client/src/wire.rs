@@ -172,6 +172,63 @@ pub struct GithubRateLimit {
     pub reset_at: String,
 }
 
+/// The most lines [`GithubCallTotals::counts`] has.
+pub const MAX_GITHUB_CALLS: usize = 64;
+
+/// How many REST calls this Runner made of GitHub since it started, per credential and group of endpoints
+/// (`cf_ghapp::GithubCalls`): totals that only grow while it runs, so the console takes the differences between
+/// reports, and begins again at 0 when `since` changes. Calls to the Actions service of the scale sets are not
+/// counted: they do not spend the REST limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubCallTotals {
+    /// When the Runner began counting, as it started (ISO 8601, by this host's clock).
+    pub since: String,
+    /// The totals, ordered by credential (installations by ID, then `app`, then `none`) and group, at most
+    /// [`MAX_GITHUB_CALLS`]; one whose totals are all 0 is left out.
+    pub counts: Vec<GithubCallCount>,
+}
+
+/// The REST calls of one credential in one group of endpoints, in [`GithubCallTotals`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubCallCount {
+    /// `installation` (a token of the installation `id`), `app` (signed as the App itself) or `none` (no token).
+    pub credential: String,
+    /// The installation's ID; left out for `app` and `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    /// `repositories`, `workflows`, `variables`, `queue`, `runners`, `tokens`, `releases`, `visibility` or `other`.
+    pub group: String,
+    /// Answers GitHub counts against the limit: any but a 304 and a refusal for the rate limit, errors included.
+    pub counted: u64,
+    /// 304 answers, which it does not count.
+    pub not_modified: u64,
+    /// Answers refused for the rate limit.
+    pub refused: u64,
+}
+
+impl GithubCallTotals {
+    /// The totals of `counts` since `since`, the first [`MAX_GITHUB_CALLS`] in their order with those all 0 left out;
+    /// none when no line is left.
+    pub fn of(since: String, counts: &[cf_ghapp::CallCount]) -> Option<GithubCallTotals> {
+        let counts: Vec<GithubCallCount> = counts
+            .iter()
+            .filter(|line| line.counts != cf_ghapp::Counts::default())
+            .take(MAX_GITHUB_CALLS)
+            .map(|line| GithubCallCount {
+                credential: line.credential.as_str().to_string(),
+                id: line.credential.id(),
+                group: line.group.as_str().to_string(),
+                counted: line.counts.counted,
+                not_modified: line.counts.not_modified,
+                refused: line.counts.refused,
+            })
+            .collect();
+        (!counts.is_empty()).then_some(GithubCallTotals { since, counts })
+    }
+}
+
 /// The most entries of [`Status::holds`].
 pub const MAX_HOLDS: usize = 8;
 
@@ -383,6 +440,10 @@ pub struct Status {
     /// from before it said it; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub github_rate_limits: Vec<GithubRateLimit>,
+    /// The REST calls this Runner made of GitHub since it started, per credential and group. Left out before any was
+    /// answered, and by a Runner from before it counted them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_calls: Option<GithubCallTotals>,
     /// Whether a Docker daemon starts in this host's job machines, as the Runner's own check found: while it does
     /// not, the host serves no `cf-docker` label set and answers a test run with Docker `never:`. Left out until the
     /// first check ended, and by a Runner from before it checked; a console from before ignores it.

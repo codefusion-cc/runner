@@ -10,6 +10,7 @@ use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
+use crate::calls::{Call, Credential, GithubCalls, Group};
 use crate::error::Error;
 use crate::http::{Http, RetryPolicy, file_client, is_safe_address, status_error};
 
@@ -142,6 +143,13 @@ impl Releases {
         })
     }
 
+    /// Counts its calls into `calls` instead of the process's ([`crate::Http::counting_into`]). A file's download is
+    /// no REST call and is not counted.
+    pub fn counting_into(mut self, calls: GithubCalls) -> Releases {
+        self.http = self.http.counting_into(calls);
+        self
+    }
+
     fn url(&self, path: &str) -> String {
         format!(
             "{}/repos/{}/{path}",
@@ -154,7 +162,7 @@ impl Releases {
         let url = self.url(path);
         let response = self
             .http
-            .send(|client| {
+            .send_rest(Call::new(Credential::None, Group::Releases), |client| {
                 client
                     .get(&url)
                     .header("Accept", "application/vnd.github+json")

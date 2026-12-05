@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
+use crate::calls::{Call, Credential, Group};
 use crate::error::Error;
 use crate::http::{Http, Response};
 use crate::source::TokenSource;
@@ -77,9 +78,11 @@ impl Rest {
         }
     }
 
-    /// One call; with `etag`, GitHub answers 304 (an [`Error::Status`]) when what it would send has that tag.
+    /// One call, counted under `call`; with `etag`, GitHub answers 304 (an [`Error::Status`]) when what it would send
+    /// has that tag.
     pub(crate) async fn request(
         &self,
+        call: Call,
         method: Method,
         url: &str,
         auth: &Secret<String>,
@@ -89,7 +92,7 @@ impl Rest {
         let bearer = format!("Bearer {}", auth.expose());
         let body = body.map(|body| body.to_string());
         self.http
-            .send(|c| {
+            .send_rest(call, |c| {
                 let mut request = c
                     .request(method.clone(), url)
                     .header("Accept", "application/vnd.github+json")
@@ -108,11 +111,12 @@ impl Rest {
             .await
     }
 
-    /// A call with a token of `to.source` for `to.installation` (and the repository it is about, when it is about
-    /// one); a 401 tells the source that token was refused and tries once with a new one.
+    /// A call in `group` with a token of `to.source` for `to.installation` (and the repository it is about, when it
+    /// is about one); a 401 tells the source that token was refused and tries once with a new one.
     pub(crate) async fn as_installation(
         &self,
         to: Installed<'_>,
+        group: Group,
         method: Method,
         path: &str,
         etag: Option<&str>,
@@ -124,10 +128,11 @@ impl Rest {
             repo,
         } = to;
         let url = self.url(path);
+        let call = Call::new(Credential::Installation(installation), group);
         let mut retried = false;
         loop {
             let token = source.token(installation, repo).await?;
-            match self.request(method.clone(), &url, &token, etag, body).await {
+            match self.request(call, method.clone(), &url, &token, etag, body).await {
                 Err(Error::Status(s)) if s.status == 401 && !retried => {
                     retried = true;
                     source.refused(installation, &token).await;
