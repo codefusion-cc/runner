@@ -199,6 +199,10 @@ pub struct ScaleSetInfo {
     pub has_session: bool,
     /// Messages waiting in its queue.
     pub queued_messages: usize,
+    /// The capacity of its newest poll and of the one before, which GitHub hands jobs by the smaller of.
+    pub capacity: (Option<usize>, Option<usize>),
+    /// The jobs it was handed that it has not finished.
+    pub assigned: usize,
 }
 
 /// A scale set's job counts.
@@ -1043,8 +1047,8 @@ impl FakeGithub {
 
     /// Every scale set that exists.
     pub fn scale_sets(&self) -> Vec<ScaleSetInfo> {
-        self.lock()
-            .scale_sets
+        let st = self.lock();
+        st.scale_sets
             .iter()
             .filter(|s| !s.deleted)
             .map(|s| ScaleSetInfo {
@@ -1054,6 +1058,8 @@ impl FakeGithub {
                 labels: s.labels.clone(),
                 has_session: s.session.is_some(),
                 queued_messages: s.queue.len(),
+                capacity: (s.capacity, s.previous_capacity),
+                assigned: st.stats(s.id).assigned,
             })
             .collect()
     }
@@ -1103,6 +1109,15 @@ impl FakeGithub {
     /// again.
     pub fn assignments(&self) -> usize {
         self.lock().assignments
+    }
+
+    /// Every job: its request, its labels and its state.
+    pub fn jobs(&self) -> Vec<(i64, Vec<String>, JobState)> {
+        self.lock()
+            .jobs
+            .iter()
+            .map(|j| (j.request_id, j.labels.clone(), j.state.clone()))
+            .collect()
     }
 
     /// A job's state.

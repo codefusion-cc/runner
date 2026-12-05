@@ -315,18 +315,37 @@ impl Rig {
                 last = (now, std::time::Instant::now());
             }
             let passed = now - first;
-            assert!(
-                passed < ROUNDS && last.1.elapsed() < ROUND_STALL,
+            if passed < ROUNDS && last.1.elapsed() < ROUND_STALL {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let status = self
+                .console
+                .reports()
+                .last()
+                .map_or(Value::Null, |report| report["status"].clone());
+            let sets: Vec<String> = self
+                .github
+                .scale_sets()
+                .into_iter()
+                .map(|set| {
+                    format!(
+                        "{:?} session {} capacity {:?} assigned {}",
+                        set.labels, set.has_session, set.capacity, set.assigned
+                    )
+                })
+                .collect();
+            panic!(
                 "gave up waiting for {what}: {passed} rounds of the Runner in {:.1?} went by without it, the last \
-                 {:.1?} ago; the console last heard the reason {}",
+                 {:.1?} ago; the console last heard the reason {}, the jobs waiting {}, the sizes {}; GitHub's scale \
+                 sets {sets:?}, its jobs {:?}",
                 began.elapsed(),
                 last.1.elapsed(),
-                self.console
-                    .reports()
-                    .last()
-                    .map_or(Value::Null, |report| report["status"]["reason"].clone()),
+                status["reason"],
+                status["waiting"],
+                status["sizes"],
+                self.github.jobs(),
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
