@@ -2872,6 +2872,55 @@ async fn jobs_that_wait_while_nothing_runs_tell_the_console_what_keeps_the_first
     assert_eq!(idle(&rig).1, json!("nothing runs and no job starts: memory"));
 }
 
+// added: the console hears each job that waits in line here: its size, since when, what it lacks in the words of
+// `sizes`, and whether it holds the host, which it does for two minutes at most.
+#[tokio::test]
+async fn the_report_names_each_job_in_line_with_its_size_since_what_it_lacks_and_whether_it_holds_the_host() {
+    let rig = Rig::with_session().await;
+    let line = |rig: &Rig| rig.report()["status"]["waitingJobs"].clone();
+    assert_eq!(line(&rig), Value::Null, "left out while none waits");
+    // A cf-2g runs: a cf-4g has no room beside it under the 4 GB of machines, which ours hold.
+    let Claim::Start(running) = rig.machines.claim(Size::G2, None) else {
+        panic!("the cf-2g job waits");
+    };
+    let since = cf_daemon::iso(
+        i64::try_from(
+            rig.clock
+                .now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_secs(),
+        )
+        .expect("seconds"),
+    );
+    let Claim::Waits { ticket, why } = rig.machines.claim(Size::G4, None) else {
+        panic!("the cf-4g job got a machine");
+    };
+    assert_eq!(why, "full");
+    let job = |holds: bool| json!([{"size": "cf-4g", "since": since, "lacks": "full", "holds": holds}]);
+    assert_eq!(line(&rig), job(true));
+    // Paused, the host is closed for that, and the job holds nothing.
+    rig.machines.pause(true);
+    let paused = line(&rig);
+    assert_eq!(
+        (&paused[0]["lacks"], &paused[0]["holds"]),
+        (&json!("paused"), &json!(false)),
+        "{paused}"
+    );
+    rig.machines.pause(false);
+    // `report` lets a second pass each time: 1 min 59 s in all.
+    pass(&rig.machines, 116);
+    assert_eq!(line(&rig), job(true), "1 min 59 s");
+    assert_eq!(
+        line(&rig),
+        job(false),
+        "2 min: it keeps its place and holds the host no more"
+    );
+    rig.machines.withdraw(ticket);
+    assert_eq!(line(&rig), Value::Null);
+    rig.machines.release(running);
+}
+
 /// One thing that happens to a Mac serving two repositories whose jobs take the same size. A number picks among
 /// what is there at that moment.
 #[derive(Debug, Clone)]
@@ -8764,6 +8813,45 @@ async fn the_report_says_the_cpu_overcommit_in_force() {
                 .reports()
                 .last()
                 .is_some_and(|r| r["status"]["cpuOvercommitPercent"] == json!(percent))
+        })
+        .await;
+    }
+}
+
+// added: the report says how long a job that cannot start yet holds the host, in whole seconds, as the host runs
+// with it: 120 where the file says nothing, 0 and 300 where it says so. It is not a limit of the `settings` command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_says_the_hold_in_force() {
+    for (what, seconds, said) in [
+        ("a host whose file says nothing", None, 120),
+        ("a host that holds nothing", Some(0), 0),
+        ("a host at the most", Some(300), 300),
+    ] {
+        let settings = match seconds {
+            None => settings_for(2),
+            Some(seconds) => settings_for(2)
+                .limited(&cf_budget::Limits {
+                    hold_wait: Some(Millis::secs(seconds)),
+                    ..cf_budget::Limits::default()
+                })
+                .expect("a hold of 0 to 300 s"),
+        };
+        let rig = Rig::with_settings(settings).await;
+        let report = rig.report();
+        let status = report["status"].as_object().expect("the report's status");
+        assert_eq!(status.get("holdSeconds"), Some(&json!(said)), "{what}");
+        assert_eq!(
+            serde_json::to_string(&status["holdSeconds"]).expect("json"),
+            said.to_string(),
+            "{what}: a whole number"
+        );
+        let limits = report["limits"].as_object().expect("the report's limits");
+        assert!(!limits.contains_key("holdSeconds"), "{what}: not a limit");
+        rig.settles("the console took it", || {
+            rig.console
+                .reports()
+                .last()
+                .is_some_and(|r| r["status"]["holdSeconds"] == json!(said))
         })
         .await;
     }

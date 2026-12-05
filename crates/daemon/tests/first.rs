@@ -286,3 +286,26 @@ async fn a_place_put_first_that_comes_to_stand_for_a_job_not_put_first_draws_no_
         "the room beyond the counts draws no more of them while it waits"
     );
 }
+
+// added: a scale set whose jobs go first sees room made again for a size as any other does, so its place past the place
+// limit still counts while that room is made.
+#[tokio::test]
+async fn a_scale_set_whose_jobs_go_first_sees_room_made_again_for_its_size() {
+    let (w, _) =
+        support::world::mini_with_one(support::world::MINI_PEAK, Some(support::world::MINI_HELD)).await;
+    w.m.with_host(|host| host.set(|r| r.available_bytes = 5 * cf_budget::GIB));
+    let ops = First::new(w.m.clone());
+    let plain = Turn {
+        repo: "acme/hosts".into(),
+        ..Turn::default()
+    };
+    let Claim::Waits { .. } = ops.claim_in_turn(Size::G6, None, plain) else {
+        panic!("a cf-6g never fits beside the cf-4g: it waits");
+    };
+    pass(&w.m, 719);
+    assert!(!w.m.makes_room_again(Size::G6), "11:59: no room made again yet");
+    assert!(!ops.makes_room_again(Size::G6));
+    pass(&w.m, 1);
+    assert!(w.m.makes_room_again(Size::G6), "12:00: room made again");
+    assert!(ops.makes_room_again(Size::G6), "its scale set sees it too");
+}

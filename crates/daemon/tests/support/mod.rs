@@ -269,6 +269,10 @@ impl Slots for Spy {
         self.machines.offers_place(size)
     }
 
+    fn makes_room_again(&self, size: Size) -> bool {
+        self.machines.makes_room_again(size)
+    }
+
     fn withdraw_offer(&self, set: &cf_daemon::SetKey) {
         self.machines.withdraw_offer(set);
     }
@@ -465,12 +469,17 @@ pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
 
 /// A scaler of `repo`'s scale set on the parts' machines, whose jobs are of the capped kind.
 pub fn scaler_capped(parts: &Parts<'_>, repo: &str, capped: Option<Capped>) -> TestScaler {
+    scaler_sized(parts, repo, capped, SIZE)
+}
+
+/// A scaler of `repo`'s scale set of machines of `size` on the parts' machines, whose jobs are of the capped kind.
+pub fn scaler_sized(parts: &Parts<'_>, repo: &str, capped: Option<Capped>, size: Size) -> TestScaler {
     Scaler::new(
         ScalerConfig {
             scale_set_id: parts.set.id,
             repo: repo.into(),
             machine: MACHINE.into(),
-            size: SIZE,
+            size,
             capped,
             first_labels: vec![],
         },
@@ -489,6 +498,25 @@ pub fn scaler_capped(parts: &Parts<'_>, repo: &str, capped: Option<Capped>) -> T
 }
 
 impl Harness {
+    /// A scaler of this harness's scale set that serves machines of `size`, on its machines.
+    pub fn scaler_of_size(&self, size: Size) -> TestScaler {
+        scaler_sized(
+            &Parts {
+                client: &self.client,
+                set: &self.set,
+                session: &self.session,
+                slots: &self.slots,
+                hosts: &self.hosts,
+                roster: &self.roster,
+                clock: &self.clock,
+                events: &self.events,
+            },
+            REPO,
+            None,
+            size,
+        )
+    }
+
     pub fn clock_now(&self) -> std::time::SystemTime {
         use cf_ghapp::Clock;
         self.clock.now()

@@ -1020,3 +1020,22 @@ async fn the_cpu_overcommit_travels_at_the_top_of_the_status() {
     let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
     assert_eq!(read.status.cpu_overcommit_percent, None);
 }
+
+// added: the hold in force travels as whole seconds at the top of the status, 0 included, and a report without it, a
+// Runner's from before, reads as none.
+#[tokio::test]
+async fn the_hold_travels_at_the_top_of_the_status() {
+    let w = world().await;
+    let mut report = report("mac-a");
+    for (i, seconds) in [120, 0, 300].into_iter().enumerate() {
+        report.status.hold_seconds = Some(seconds);
+        w.client.report(&report).await.expect("the console took it");
+        assert_eq!(w.fake.reports()[i]["status"]["holdSeconds"], json!(seconds));
+    }
+    report.status.hold_seconds = None;
+    w.client.report(&report).await.expect("the console took it");
+    let old = w.fake.reports()[3].clone();
+    assert!(old["status"].get("holdSeconds").is_none(), "{old}");
+    let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
+    assert_eq!(read.status.hold_seconds, None);
+}

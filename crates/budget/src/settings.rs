@@ -38,10 +38,12 @@ pub struct Profile {
 /// follows from GitHub's take-back, which no Mac changes, and the scaler orders offered jobs by it too.
 pub const DEFER_LIMIT: Millis = Millis::mins(4);
 
-/// How long an assigned job that waits holds a host that overcommits its CPUs ([`Settings::overcommits`]) at most:
-/// then its place closes the host no more, so other sizes start beside it. It keeps its place in line and starts the
-/// moment it fits; its scale set still counts it, so the set keeps offering what room it has.
-pub const OVERCOMMIT_WAIT: Millis = Millis::mins(2);
+/// How long an assigned job that waits holds the host at most unless the settings say otherwise
+/// ([`Settings::hold_wait`]): then its place closes the host no more, so other sizes start beside or ahead of it. It
+/// keeps its place in line and starts the moment it fits; its scale set still counts it, so the set keeps offering
+/// what room it has. Holding longer left a full fleet's memory idle: a Mac ran two 4 GB jobs and kept 4 GB free for a
+/// waiting job while 200 jobs waited.
+pub const HOLD_WAIT: Millis = Millis::mins(2);
 
 /// Every number the budget decides with. Nothing in the budget's code is a number of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +122,10 @@ pub struct Settings {
     /// percent. A machine that ran a whole window counts as what the reading measured, so a burst of jobs on an idle
     /// host does not all start past the CPUs at once. A host that will not say how busy it is starts none.
     pub overcommit_busy_percent: u32,
+    /// How long an assigned job that waits and does not fit holds the host at most: until then nothing else starts
+    /// but what goes before it in line, and after it others start beside or ahead of it while it keeps its place.
+    /// [`HOLD_WAIT`] unless set; zero holds the host for no time; [`Settings::HOLD_WAIT_MOST`] at most.
+    pub hold_wait: Millis,
 }
 
 /// What the host's owner set on top of the defaults ([`Settings::limited`]); `None` keeps the default.
@@ -149,6 +155,8 @@ pub struct Limits {
     /// How far all machines' vCPUs may add up past the CPUs CI may use, in percent:
     /// [`Settings::cpu_overcommit_percent`].
     pub cpu_overcommit_percent: Option<u32>,
+    /// How long an assigned job that waits holds the host at most: [`Settings::hold_wait`].
+    pub hold_wait: Option<Millis>,
 }
 
 /// A setting the budget refuses, with what is wrong. Settings come from a file, the tray and the console, so a bad
@@ -196,6 +204,11 @@ pub enum SettingsError {
         "the CPUs' busy share under which machines past them start, {percent}%, is not between 1% and 100%"
     )]
     OvercommitBusy { percent: u32 },
+    /// A hold past [`Settings::HOLD_WAIT_MOST`].
+    #[error(
+        "a waiting job holding the host for {seconds} s, past the {most} s after which GitHub takes it back"
+    )]
+    HoldWait { seconds: u64, most: u64 },
     /// A VM size with no vCPU.
     #[error("{label} has no vCPU")]
     NoVcpu { label: &'static str },
@@ -328,6 +341,11 @@ impl Settings {
     /// to 77% busy, a 4-vCPU one up to 65%.
     pub const OVERCOMMIT_BUSY: u32 = 90;
 
+    /// The longest [`Settings::hold_wait`]: the 5 minutes after which GitHub takes back an assigned job no Actions
+    /// runner took (`docs/github-protocol.md`). Past them the job is no longer this host's unless GitHub hands it here
+    /// again, so a longer hold would keep the host closed for a job that may have gone elsewhere.
+    pub const HOLD_WAIT_MOST: Millis = Millis::mins(5);
+
     /// How much of a busy core each vCPU of a machine the reading cannot show yet counts as, in percent: half.
     /// Jobs measured on the fleet use 0.3 to 1.0 CPU of a 2-vCPU machine's vCPUs by their own figure, and about 1.3
     /// to 2 host cores at peak with the VM's overhead, so a whole core a vCPU is more than a job takes but at its
@@ -423,6 +441,7 @@ impl Settings {
             cpu_overcommit_percent: 100,
             can_overcommit: false,
             overcommit_busy_percent: Self::OVERCOMMIT_BUSY,
+            hold_wait: HOLD_WAIT,
         }
     }
 
@@ -633,6 +652,9 @@ impl Settings {
         if let Some(percent) = limits.cpu_overcommit_percent {
             self.cpu_overcommit_percent = percent;
         }
+        if let Some(hold) = limits.hold_wait {
+            self.hold_wait = hold;
+        }
         // CPUs for CI, set: the most every profile gives, and the sizes' vCPUs follow, as on a host with that many.
         if let Some(cpus) = limits.ci_cpus {
             if !(1..=self.cores).contains(&cpus) {
@@ -758,6 +780,13 @@ impl Settings {
                 percent: self.overcommit_busy_percent,
             });
         }
+        if self.hold_wait > Self::HOLD_WAIT_MOST {
+            return Err(SettingsError::HoldWait {
+                // Up, so that 300.5 s does not read as 300 s past 300 s.
+                seconds: self.hold_wait.0.div_ceil(1000),
+                most: Self::HOLD_WAIT_MOST.0 / 1000,
+            });
+        }
         if let Some(size) = Size::ALL.into_iter().find(|size| self.vcpus[size.index()] == 0) {
             return Err(SettingsError::NoVcpu { label: size.label() });
         }
@@ -875,9 +904,9 @@ impl Settings {
     }
 
     /// Whether this host books more vCPUs than its CPUs: [`Settings::cpu_overcommit_percent`] above 100 by at least
-    /// one whole vCPU once rounded down ([`Settings::booked_cpus`]). Only then does a job that waits hold the host for
-    /// [`OVERCOMMIT_WAIT`] at most, and one that lacks only CPUs not at all; a host that books no vCPU past its CPUs
-    /// keeps every job that waits first in line until it starts.
+    /// one whole vCPU once rounded down ([`Settings::booked_cpus`]). Only then does a job that waits and lacks only
+    /// CPUs hold the host not at all. On a host that books none past its CPUs the vCPUs it lacks are booked ones, which
+    /// only this host's jobs ending give back, so it holds the host for [`Settings::hold_wait`] as any job does.
     pub fn overcommits(&self) -> bool {
         self.booked_cpus(self.away.cpus) > self.away.cpus
     }

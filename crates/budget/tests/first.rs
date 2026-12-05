@@ -170,10 +170,16 @@ fn two_jobs_put_first_one_takes_the_room_beyond_the_counts_the_other_the_next_sl
 fn without_a_job_put_first_the_room_beyond_the_counts_keeps_nobody_waiting_and_runs_none_of_theirs() {
     let (mut budget, running, line) = full_with_a_line(two_slots());
     // The room beyond the counts is for jobs put first only: none of the line takes it, now or later.
-    assert_eq!(watch(&mut budget, 61, 400, |_| {}), []);
+    assert_eq!(watch(&mut budget, 61, 179, |_| {}), []);
+    assert!(matches!(
+        budget.claim(secs(179), Size::G2),
+        Err(Refusal::AssignedFirst { waiting: 2 })
+    ));
+    // Two minutes on the line holds the Mac no more, and a claim meets the cap the line waits for.
+    assert_eq!(watch(&mut budget, 180, 400, |_| {}), []);
     assert!(matches!(
         budget.claim(secs(400), Size::G2),
-        Err(Refusal::AssignedFirst { waiting: 2 })
+        Err(Refusal::Full { .. })
     ));
     // And holding it back for one that may come keeps nobody waiting: a job that ends gives its slot to the line.
     budget.release(running[0]).unwrap();

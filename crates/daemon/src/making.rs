@@ -6,19 +6,26 @@
 //! other size starts until it does: the budget holds them back ([`cf_budget::Budget::make_room`]) and puts it first
 //! in line. Its scale set keeps offering a place in line while GitHub has taken the job back, so that GitHub hands
 //! it here again. A size whose polls have found no room for long is offered that place before any of its jobs is
-//! assigned, since none would be otherwise. Room is made for one size at a time, for half an hour at most; a size
-//! the empty Mac cannot run is never offered a place.
+//! assigned, since none would be otherwise. Room is made for one size at a time, for as long as a job that waits
+//! holds the host at most ([`cf_budget::Settings::hold_wait`], 2 minutes unless set): room made longer left memory
+//! idle while jobs of other sizes waited. A size passed that way for [`PASSED_LIMIT`], whichever of its jobs waited,
+//! has room made again until one starts, for [`MAKE_ROOM_LIMIT`] at most, so that no size starves. A size the empty
+//! Mac cannot run is never offered a place.
 //!
 //! A headless host is one of many that serve the same jobs. One that offers a place while it is full wins the job
 //! from those with room, holds back its other sizes for it, and loses it when GitHub takes it back five minutes
 //! later. So a headless host makes room, and offers a place, only for the size the console names it
 //! ([`Making::name`]): the console sees every host and names one, for a size none has room for.
 
-use cf_budget::{Budget, Millis, Now, OVERCOMMIT_WAIT, Refusal, Settings, Size, Status};
+use cf_budget::{Budget, Millis, Now, Refusal, Settings, Size, Status, Waiting};
 
-/// How long room is made for one size at most. Then its job waits in line as any job does, until GitHub takes it
-/// back, and no room is made, and no place offered, for as long again.
+/// How long room is made for a size passed for [`PASSED_LIMIT`] at most. Then none is made, and no place offered,
+/// for as long again, as after any room that could not be made.
 pub const MAKE_ROOM_LIMIT: Millis = Millis::mins(30);
+
+/// How long jobs of a size may be passed, each once it held the host for [`cf_budget::Settings::hold_wait`], before
+/// room is made for the size again, until one of it starts.
+pub const PASSED_LIMIT: Millis = Millis::mins(10);
 
 /// How long the polls of a size must have found no room before its scale set offers a place in line.
 pub const STARVED_AFTER: Millis = Millis::mins(10);
@@ -41,6 +48,20 @@ struct Room {
     alone: Option<Millis>,
     /// Since when the Mac holds none of its own machines and the size still lacks memory.
     empty: Option<Millis>,
+    /// Made because the size was passed for [`PASSED_LIMIT`]: it lasts past the hold, until one starts.
+    again: bool,
+}
+
+/// How long a size passed is still counted so, and room made for it again still made, with none of its jobs in line:
+/// as long as the scaler offers a place in line to a job GitHub took back ([`crate::scaler::PLACE_LIMIT`]), so that
+/// a take-back, a withdrawn place and GitHub handing the job here again lose neither.
+pub const AWAY_LIMIT: Millis = Millis::secs(crate::scaler::PLACE_LIMIT.as_secs());
+
+/// Since when jobs of a size have been passed, and when one of its jobs was last in line.
+#[derive(Clone, Copy, Debug)]
+struct Passed {
+    since: Millis,
+    seen: Millis,
 }
 
 /// For which size room is made, and what decides when it is.
@@ -51,6 +72,8 @@ pub struct Making {
     resting: Option<Millis>,
     /// Since when each size's polls have found no room.
     starved: [Option<Millis>; 4],
+    /// Since when jobs of each size have been passed, across their places in line and GitHub's take-backs.
+    passed: [Option<Passed>; 4],
     /// The size the console named this host to make room for: on a headless host, the only one it makes room for.
     named: Option<Size>,
 }
@@ -69,6 +92,11 @@ pub enum Offered {
 impl Making {
     fn size(&self) -> Option<Size> {
         self.room.map(|room| room.size)
+    }
+
+    /// Whether room is made again for `size` now: its jobs were passed for [`PASSED_LIMIT`].
+    pub fn makes_room_again(&self, size: Size) -> bool {
+        self.room.is_some_and(|room| room.again && room.size == size)
     }
 
     /// The size the console names this host to make room for, or none. Says whether that changed.
@@ -91,15 +119,29 @@ impl Making {
     /// back and did not hand here again, or on an empty Mac that has no room for the size anyway; and tells the
     /// budget what room is made for.
     pub fn check(&mut self, budget: &mut Budget, now: Now) {
+        // One look at the budget serves all that follows.
+        let status = (self.room.is_some() || budget.waiting() > 0 || self.passed.iter().any(Option::is_some))
+            .then(|| budget.status(now));
+        if let Some(status) = &status {
+            self.note_passed(budget.settings(), status, now);
+        }
         let rests = self.rests(now);
         let named = self.named;
-        match &mut self.room {
-            Some(room) => {
+        let again = Size::ALL.map(|size| {
+            self.passed[size.index()].is_some_and(|passed| now.elapsed.since(passed.since) >= PASSED_LIMIT)
+        });
+        match (&mut self.room, status) {
+            (Some(room), Some(status)) => {
                 let size = room.size;
-                let status = budget.status(now);
                 // What keeps its job waiting, or one more machine of the size from starting while GitHub has the
                 // job back.
-                let waiter = status.waiting.iter().find(|waiter| waiter.size == size);
+                // The one room is made for: the first of the size that still holds the host, else the first of the
+                // size. One cut before it (`overdue`) ends no room made for a later one.
+                let mut of_size = status.waiting.iter().filter(|waiter| waiter.size == size);
+                let waiter = of_size
+                    .clone()
+                    .find(|waiter| !overdue(budget.settings(), waiter))
+                    .or_else(|| of_size.next());
                 let why = waiter.map_or_else(|| budget.fits(now, size).err(), |waiter| waiter.why);
                 let short = matches!(why, Some(Refusal::Memory { .. }));
                 room.alone = match waiter {
@@ -121,23 +163,24 @@ impl Making {
                         false,
                         "the console no longer names this host to make room for this size",
                     ))
-                } else if now.elapsed.since(room.since) >= MAKE_ROOM_LIMIT {
+                } else if room.again && past(Some(room.since), MAKE_ROOM_LIMIT) {
                     Some((true, "room was made for half an hour and is still not there"))
-                } else if budget.settings().overcommits() && past(Some(room.since), OVERCOMMIT_WAIT)
-                    || waiter.is_some_and(|waiter| overdue(budget, now, waiter.slot))
+                } else if !room.again
+                    && (past(Some(room.since), budget.settings().hold_wait)
+                        || waiter.is_some_and(|waiter| overdue(budget.settings(), waiter)))
                 {
                     // No rest: the job cut holds the host no more, and room is never made for it again, but another
-                    // that waits less than two minutes may have room made for it at once.
+                    // that waited less may have room made for it at once.
                     Some((
                         false,
-                        "room was made for two minutes on a host that overcommits its CPUs: others may have room",
+                        "room was made for as long as a waiting job holds the host: others may have room",
                     ))
                 } else if past(room.empty, NO_ROOM_WAIT) {
                     Some((
                         true,
                         "the host is empty and still has no room: what else runs on it holds the memory",
                     ))
-                } else if past(room.alone, TAKEN_BACK_WAIT) {
+                } else if past(room.alone, if room.again { AWAY_LIMIT } else { TAKEN_BACK_WAIT }) {
                     Some((false, "GitHub took the job back and did not hand it here again"))
                 } else {
                     None
@@ -155,8 +198,7 @@ impl Making {
                 }
             }
             // Room is made only beside machines of the Mac's own ([`worth`]).
-            None if budget.waiting() > 0 && budget.slots() > 0 && !rests => {
-                let status = budget.status(now);
+            (None, Some(status)) if budget.waiting() > 0 && budget.slots() > 0 && !rests => {
                 // The first in line waits for what keeps it out; those behind it, for it. Only room it waits for
                 // is room to make: not a hold, a trouble or a Mac that calms down.
                 let mut line = status.waiting.iter().filter(|waiter| !waiter.never).peekable();
@@ -164,14 +206,20 @@ impl Making {
                     Some(first) if held_back(budget.settings(), first.why) => line.find(|waiter| {
                         may_make(budget.settings(), named, waiter.size)
                             && worth(budget.settings(), &status, waiter.size)
-                            && !overdue(budget, now, waiter.slot)
+                            && (!overdue(budget.settings(), waiter) || again[waiter.size.index()])
                     }),
                     _ => None,
                 };
                 if let Some(waiter) = first {
+                    let again = again[waiter.size.index()];
+                    let limit = if again {
+                        MAKE_ROOM_LIMIT
+                    } else {
+                        budget.settings().hold_wait
+                    };
                     tracing::info!(
                         size = waiter.size.label(),
-                        limit_min = MAKE_ROOM_LIMIT.0 / 60_000,
+                        limit_s = limit.0 / 1000,
                         "a job of this size waits for room the smaller ones keep taking: none of them starts until it does"
                     );
                     self.room = Some(Room {
@@ -179,16 +227,18 @@ impl Making {
                         since: now.elapsed,
                         alone: None,
                         empty: None,
+                        again,
                     });
                 }
             }
-            None => {}
+            _ => {}
         }
         budget.make_room(self.size());
     }
 
     /// A machine of `size` got its slot: the room is made, and the budget lets the other sizes start again.
     pub fn started(&mut self, budget: &mut Budget, size: Size) {
+        self.passed[size.index()] = None;
         if self.size() == Some(size) {
             tracing::info!(
                 size = size.label(),
@@ -237,6 +287,35 @@ impl Making {
         worth(budget.settings(), &budget.status(now), size)
     }
 
+    /// Notes the sizes whose jobs are passed now: one waited the hold and holds the host no more, for room that
+    /// making room frees. A size none of whose jobs has been in line for [`AWAY_LIMIT`] is passed no more.
+    fn note_passed(&mut self, settings: &Settings, status: &Status, now: Now) {
+        for size in Size::ALL {
+            let mut in_line = status
+                .waiting
+                .iter()
+                .filter(|waiter| waiter.size == size && !waiter.never);
+            let passed = &mut self.passed[size.index()];
+            if in_line
+                .clone()
+                .any(|waiter| !waiter.holds && overdue(settings, waiter) && held_back(settings, waiter.why))
+            {
+                passed.get_or_insert(Passed {
+                    since: now.elapsed,
+                    seen: now.elapsed,
+                });
+            }
+            if let Some(passed) = passed
+                && in_line.next().is_some()
+            {
+                passed.seen = now.elapsed;
+            }
+            if passed.is_some_and(|passed| now.elapsed.since(passed.seen) >= AWAY_LIMIT) {
+                *passed = None;
+            }
+        }
+    }
+
     fn rests(&self, now: Now) -> bool {
         self.resting.is_some_and(|until| now.elapsed < until)
     }
@@ -248,18 +327,15 @@ fn may_make(settings: &Settings, named: Option<Size>, size: Size) -> bool {
     !settings.headless || named == Some(size)
 }
 
-/// Whether the job that waits under `slot` holds the host no longer: on a host that overcommits its CPUs, it waited
-/// [`OVERCOMMIT_WAIT`], and room made for it would hold the host for it.
-fn overdue(budget: &Budget, now: Now, slot: cf_budget::SlotId) -> bool {
-    budget.settings().overcommits()
-        && budget
-            .waited(now, slot)
-            .is_some_and(|waited| waited >= OVERCOMMIT_WAIT)
+/// Whether the job that waits holds the host no longer: it waited [`Settings::hold_wait`], and room made for it would
+/// hold the host for it.
+fn overdue(settings: &Settings, waiter: &Waiting) -> bool {
+    waiter.waited >= settings.hold_wait
 }
 
 /// Whether what keeps a machine out is what the Mac's own machines, or the jobs in line, hold: room that making room
 /// frees. Not a hold, a trouble, the person or a Mac that calms down. Nor, on a host that overcommits its CPUs, its
-/// CPUs: a job that lacks only those holds nobody back there ([`cf_budget::OVERCOMMIT_WAIT`]).
+/// CPUs: a job that lacks only those holds nobody back there ([`Settings::overcommits`]).
 fn held_back(settings: &Settings, why: Option<Refusal>) -> bool {
     if settings.overcommits() && matches!(why, Some(Refusal::Cpus { .. } | Refusal::CpusBusy { .. })) {
         return false;

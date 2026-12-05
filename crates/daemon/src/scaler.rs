@@ -627,7 +627,8 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
     ///
     /// A paused machine, or one that waits for its machines to end, offers only what runs and what it promised: GitHub
     /// takes a job in line back after five minutes and then hands it to a machine that runs it. A job in line past
-    /// [`PLACE_LIMIT`] gets no room either, nor does any new job while it waits.
+    /// [`PLACE_LIMIT`] gets no room either, nor does any new job while it waits; while room is made again for its size,
+    /// one such job still counts.
     pub fn capacity(&self) -> usize {
         let held = self.active() + self.promised.len();
         let set = (self.config.repo.clone(), self.config.scale_set_id);
@@ -663,18 +664,28 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         held + self.waiting.len() - overdue + open
     }
 
-    /// How many of the jobs the places in line stand for were first assigned here [`PLACE_LIMIT`] ago or more.
+    /// How many of the jobs the places in line stand for were first assigned here [`PLACE_LIMIT`] ago or more: one
+    /// fewer while room is made again for the size, which comes only after its jobs were passed that long. That room
+    /// is for one job; the others are GitHub's to run elsewhere.
     fn overdue(&self) -> usize {
+        if self.waiting.is_empty() {
+            return 0;
+        }
         let now = self.clock.now();
         let stood_for = self.pending.iter().skip(self.idle()).take(self.waiting.len());
-        stood_for
+        let overdue = stood_for
             .filter(|job| {
                 self.assigned_since.iter().any(|assigned| {
                     same_job(&assigned.job, job)
                         && now.duration_since(assigned.since).unwrap_or(Duration::ZERO) >= PLACE_LIMIT
                 })
             })
-            .count()
+            .count();
+        if self.slots.makes_room_again(self.config.size) {
+            overdue.saturating_sub(1)
+        } else {
+            overdue
+        }
     }
 }
 

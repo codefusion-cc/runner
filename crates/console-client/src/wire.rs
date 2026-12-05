@@ -152,6 +152,25 @@ pub struct HeldJobs {
     pub oldest_wait_seconds: u64,
 }
 
+/// The most entries of [`Status::waiting_jobs`].
+pub const MAX_WAITING_JOBS: usize = 32;
+
+/// A job GitHub assigned to this host that waits in line for room on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingJob {
+    /// Its size's label, such as `cf-6g`.
+    pub size: String,
+    /// When it began to wait (ISO 8601).
+    pub since: String,
+    /// What keeps it out, in the words of [`SizeStatus::why`]; left out when nothing does and it starts at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacks: Option<String>,
+    /// Whether it holds the host: no machine of any size starts here past it. A job holds it for two minutes at most
+    /// unless the host's `hold_seconds` says otherwise, then keeps its place without holding it.
+    pub holds: bool,
+}
+
 /// The most installations [`Status::github_rate_limits`] names.
 pub const MAX_RATE_LIMITS: usize = 16;
 
@@ -381,6 +400,13 @@ pub struct Status {
     /// it. Left out by a Runner from before it said it; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_overcommit_percent: Option<u32>,
+    /// How long a job GitHub assigned that cannot start yet holds the host, in whole seconds, as the host runs with
+    /// it: the file's `hold_seconds`, 0 to 300, or 120 where it leaves it out. A job put first on a host that does not
+    /// overcommit its CPUs holds it until it fits all the same. Read from the host's settings file at start; the
+    /// console's `settings` command does not change it. Left out by a Runner from before it said it; a console from
+    /// before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_seconds: Option<u64>,
     /// Whether the console's pause is in effect on the host.
     pub paused: bool,
     /// The host's readings.
@@ -441,6 +467,11 @@ pub struct Status {
     /// before it said them; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_jobs: Vec<HeldJobs>,
+    /// The jobs GitHub assigned to this host that wait in line for room on it, first in line first, at most
+    /// [`MAX_WAITING_JOBS`]. Not [`Status::held_jobs`], which GitHub holds back. Left out while none waits, and by a
+    /// Runner from before it said them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_jobs: Vec<WaitingJob>,
     /// Each installation's REST rate limit as GitHub's latest answer to a call of this Runner said it, at most
     /// [`MAX_RATE_LIMITS`]. One whose reset passed is left out. Left out before any answer said it, and by a Runner
     /// from before it said it; a console from before ignores it.
