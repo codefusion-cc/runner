@@ -619,6 +619,9 @@ impl Budget {
         }
         let evict = self.pick_eviction(now);
         let mut started = Vec::new();
+        // Those passed that the host keeps out for now: one that lacks only CPUs is passed only by a job that leaves
+        // it the memory it needs ([`Budget::holds_up`]).
+        let mut passed = Vec::new();
         for slot in self.line(now) {
             let Some(index) = self.waiting.iter().position(|waiter| waiter.slot == slot) else {
                 continue;
@@ -628,9 +631,17 @@ impl Budget {
             if self.waiter_fits(now, size, &self.waiting[index].turn).is_err() {
                 // A job that may be turned away holds up nobody behind it while it is, nor one the host itself
                 // keeps out ([`Budget::holds_up`]): each behind it asks for itself.
-                if self.waiting[index].turn.refusable || !self.holds_up(now, &self.waiting[index]) {
+                if self.waiting[index].turn.refusable {
                     continue;
                 }
+                if !self.holds_up(now, &self.waiting[index], &[]) {
+                    passed.push(slot);
+                    continue;
+                }
+                break;
+            }
+            // It fits, so it holds up those behind it ([`Budget::holds_up`]) while one passed keeps it out.
+            if self.kept_out_by_passed(now, size, &passed).is_some() {
                 break;
             }
             let Some(waiter) = self.waiting.remove(index) else {
@@ -683,8 +694,8 @@ impl Budget {
     /// ([`Refusal::AssignedFirst`], and [`Budget::free`] is zero, so the Runner offers GitHub nothing), but one of
     /// the size room is made for ([`Budget::make_room`]), which goes before the jobs of other sizes. One the host
     /// itself keeps out, which would not fit even with none of ours running ([`Budget::holds_up`]), keeps its place
-    /// and holds nobody up. On a host that overcommits its CPUs, neither does one that lacks only CPUs, nor one that
-    /// waited [`OVERCOMMIT_WAIT`].
+    /// and holds nobody up. On a host that overcommits its CPUs, neither does one that lacks only CPUs, but for a job
+    /// that would take the memory it needs, nor one that waited [`OVERCOMMIT_WAIT`].
     pub fn assign(&mut self, now: Now, size: Size) -> Assigned {
         self.assign_in_turn(now, size, Turn::default())
     }
@@ -696,7 +707,7 @@ impl Budget {
         }
         let slot = self.next_id();
         let in_turn = if turn.first {
-            self.first_in_turn(now)
+            self.first_in_turn(now, size)
         } else {
             self.in_turn(now, size)
         };
@@ -817,7 +828,7 @@ impl Budget {
         let reading = self.takes_jobs(now)?;
         let limits = profile_for(&self.settings, Some(reading));
         if turn.first {
-            self.first_in_turn(now)?;
+            self.first_in_turn(now, size)?;
             self.admits_first(reading, limits, size, cpus)
         } else {
             self.in_turn(now, size)?;
@@ -831,7 +842,8 @@ impl Budget {
         let Ok(reading) = self.takes_jobs(now) else {
             return false;
         };
-        if self.in_turn(now, size).is_err() {
+        let beside: Vec<Size> = offered.iter().copied().chain([size]).collect();
+        if self.in_turn_beside(now, size, &beside).is_err() {
             return false;
         }
         let mut charges = self.charges();
@@ -1011,15 +1023,19 @@ impl Budget {
         held.extend(offered.iter().copied().map(unstarted));
         let room = self.cpu_room(limits, reading, offered);
         Free(Size::ALL.map(|size| {
-            if self.in_turn(now, size).is_err() {
+            if self.made_for(size).is_err() {
                 return 0;
             }
             let mut charges = held.clone();
             let mut room = room;
             let one_more = unstarted(size);
+            // Each slot counted leaves a job that waits for CPUs alone its memory, beside those offered before.
+            let mut beside = offered.to_vec();
+            beside.push(size);
             let mut more = 0;
             // The cap is at most the Mac's memory, so this ends; the bound is for a setting that slipped through.
             while more < 1024
+                && self.assigned_first(now, Some(size), &beside).is_none()
                 && admit_with(
                     &self.settings,
                     limits,
@@ -1033,6 +1049,7 @@ impl Budget {
             {
                 charges.push(one_more);
                 room.unshown = room.unshown.saturating_add(one_more.cpus);
+                beside.push(size);
                 more += 1;
             }
             more
@@ -1071,7 +1088,7 @@ impl Budget {
     fn closed_by(&self, now: Now) -> Option<Refusal> {
         self.takes_jobs(now)
             .err()
-            .or_else(|| self.assigned_first(now, None))
+            .or_else(|| self.assigned_first(now, None, &[]))
     }
 
     /// [`Budget::health`], and a person at a Mac that takes no new job while they are.
@@ -1186,16 +1203,31 @@ impl Budget {
 
     /// Whether a job put first ([`Turn::first`]) may go before what waits: only the jobs put first that wait and hold
     /// up those behind them go before it.
-    fn first_in_turn(&self, now: Now) -> Result<(), Refusal> {
-        self.held_up_by(now, |waiter| waiter.turn.first)
+    fn first_in_turn(&self, now: Now, size: Size) -> Result<(), Refusal> {
+        self.held_up_by(now, &[size], |waiter| waiter.turn.first)
             .map_or(Ok(()), Err)
     }
 
     /// Whether a slot of `size` may go before what waits: room made for another size is why it may not, more than
     /// the jobs in line, since none of them gets a slot either.
     fn in_turn(&self, now: Now, size: Size) -> Result<(), Refusal> {
+        self.in_turn_beside(now, size, &[size])
+    }
+
+    /// [`Budget::in_turn`] with a slot of each of `beside` about to start, the slot of `size` among them: none may
+    /// take the memory a job that waits for CPUs alone needs ([`Budget::holds_up`]).
+    fn in_turn_beside(&self, now: Now, size: Size, beside: &[Size]) -> Result<(), Refusal> {
         self.made_for(size)?;
-        self.assigned_first(now, Some(size)).map_or(Ok(()), Err)
+        self.assigned_first(now, Some(size), beside).map_or(Ok(()), Err)
+    }
+
+    /// Whether one of the waiting jobs `passed`, which the host keeps out for now, keeps out a slot of `size` that would
+    /// take the memory it needs ([`Budget::holds_up`]): what [`Budget::observe`] and the status both ask.
+    fn kept_out_by_passed(&self, now: Now, size: Size, passed: &[SlotId]) -> Option<Refusal> {
+        if passed.is_empty() {
+            return None;
+        }
+        self.held_up_by(now, &[size], |waiter| passed.contains(&waiter.slot))
     }
 
     /// How long the assigned job that waits under `slot` has waited, or `None` when none waits under it.
@@ -1218,20 +1250,20 @@ impl Budget {
     /// of any size. A job the settings have since made impossible goes before nobody, so it does not count; nor
     /// does one of another size when room is made for `size` ([`Budget::make_room`]): that size is first in line.
     /// Nor does one that the host itself keeps out ([`Budget::holds_up`]).
-    fn assigned_first(&self, now: Now, size: Option<Size>) -> Option<Refusal> {
+    fn assigned_first(&self, now: Now, size: Option<Size>, beside: &[Size]) -> Option<Refusal> {
         let made = size.filter(|&size| self.making_room == Some(size));
-        self.held_up_by(now, |waiter| made.is_none_or(|made| waiter.size == made))
+        self.held_up_by(now, beside, |waiter| made.is_none_or(|made| waiter.size == made))
     }
 
-    /// How many of the waiting jobs that `counts` takes go first: those the settings still run and that hold up
-    /// those behind them ([`Budget::holds_up`]).
-    fn held_up_by(&self, now: Now, counts: impl Fn(&Waiter) -> bool) -> Option<Refusal> {
+    /// How many of the waiting jobs that `counts` takes go first, before the slots of `beside` (none: any slot):
+    /// those the settings still run and that hold up those behind them ([`Budget::holds_up`]).
+    fn held_up_by(&self, now: Now, beside: &[Size], counts: impl Fn(&Waiter) -> bool) -> Option<Refusal> {
         let waiting = self
             .waiting
             .iter()
             .filter(|waiter| counts(waiter))
             .filter(|waiter| self.settings.can_run(waiter.size).is_ok())
-            .filter(|waiter| self.holds_up(now, waiter))
+            .filter(|waiter| self.holds_up(now, waiter, beside))
             .count();
         (waiting > 0).then_some(Refusal::AssignedFirst { waiting })
     }
@@ -1247,8 +1279,9 @@ impl Budget {
     /// On a host that overcommits its CPUs ([`Settings::overcommits`]) a job that does not fit now holds up nobody
     /// once it waited [`OVERCOMMIT_WAIT`], nor while all it lacks is CPUs: the memory it needs is there now, and the
     /// cores it waits for come and go with what the jobs do, not with ours ending. It keeps its place, goes first
-    /// whenever it is tried, and holds everyone up again the moment it fits, until it starts.
-    fn holds_up(&self, now: Now, waiter: &Waiter) -> bool {
+    /// whenever it is tried, and holds everyone up again the moment it fits, until it starts. Slots of `beside`
+    /// that would take the memory it needs do not go before it: it would then lack memory, which our jobs hold.
+    fn holds_up(&self, now: Now, waiter: &Waiter, beside: &[Size]) -> bool {
         let Ok(reading) = self.health(now) else {
             return true;
         };
@@ -1260,7 +1293,7 @@ impl Budget {
         if self.settings.overcommits()
             && let Err(why) = self.waiter_fits(now, waiter.size, &waiter.turn)
             && (now.elapsed.since(waiter.since) >= OVERCOMMIT_WAIT
-                || self.lacks_only_cpus(reading, &limits, waiter, why))
+                || self.lacks_only_cpus(reading, &limits, waiter, why, beside))
         {
             return false;
         }
@@ -1284,13 +1317,15 @@ impl Budget {
     }
 
     /// Whether a waiting job kept out for `why` lacks CPUs alone: the memory, the cap and the machines it needs are
-    /// there now, beside every machine of ours, and only the vCPUs or the busy cores say no.
+    /// there now, beside every machine of ours and one more of each of `beside`, and only the vCPUs or the busy cores
+    /// say no.
     fn lacks_only_cpus(
         &self,
         reading: &HostReading,
         limits: &Profile,
         waiter: &Waiter,
         why: Refusal,
+        beside: &[Size],
     ) -> bool {
         if !matches!(why, Refusal::Cpus { .. } | Refusal::CpusBusy { .. }) {
             return false;
@@ -1307,11 +1342,13 @@ impl Budget {
         } else {
             (self.settings.clone(), *limits)
         };
+        let mut charges = self.charges();
+        charges.extend(beside.iter().map(|&size| self.unstarted(size)));
         admit_with(
             &settings,
             &limits,
             reading.available_bytes,
-            &self.charges(),
+            &charges,
             waiter.size,
             self.settings.vcpus_as(waiter.size, waiter.turn.macos),
             any_cpus,
@@ -1360,6 +1397,8 @@ impl Budget {
     /// Every waiting job with what keeps it waiting at `now`.
     fn waiting_now(&self, now: Now) -> Vec<Waiting> {
         let mut ahead = 0;
+        // Those ahead that hold up only a job that would take the memory they need, as in `observe`.
+        let mut passed = Vec::new();
         // A job the settings ruled out keeps its place; the others take theirs in the order they start.
         let mut line = self.line(now).into_iter();
         self.waiting
@@ -1378,11 +1417,20 @@ impl Budget {
                 let why = match ruled_out {
                     Some(limit) => Some(limit),
                     // What keeps the first one out is what `observe` asks of it: a test run fits as a claim would.
-                    None if ahead == 0 => self.waiter_fits(now, size, turn).err(),
+                    None if ahead == 0 => self
+                        .waiter_fits(now, size, turn)
+                        .err()
+                        .or_else(|| self.kept_out_by_passed(now, size, &passed)),
                     None => Some(Refusal::AssignedFirst { waiting: ahead }),
                 };
                 // One the host itself keeps out goes before nobody, as in `observe`.
-                ahead += usize::from(ruled_out.is_none() && self.holds_up(now, waiter));
+                if ruled_out.is_none() {
+                    if self.holds_up(now, waiter, &[]) {
+                        ahead += 1;
+                    } else if !turn.refusable {
+                        passed.push(slot);
+                    }
+                }
                 Waiting {
                     slot,
                     size,

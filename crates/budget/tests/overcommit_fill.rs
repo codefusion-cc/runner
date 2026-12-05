@@ -4,10 +4,10 @@
 
 mod common;
 
-use Size::{G2, G4, G6};
+use Size::{G2, G4, G6, G8};
 use cf_budget::{
-    Assigned, Budget, CPU_WINDOW, GIB, HostFacts, Limits, OVERCOMMIT_WAIT, Refusal, Settings, Size, SlotId,
-    Usage,
+    Assigned, Budget, CPU_WINDOW, GIB, HostFacts, Level, Limits, OVERCOMMIT_WAIT, Refusal, Settings, Size,
+    SlotId, Usage,
 };
 use common::*;
 
@@ -359,7 +359,137 @@ fn a_job_put_first_that_lacks_only_cpus_is_fitted_with_its_extra_machine() {
             busy_percent: Some(100)
         }
     );
-    // It holds nobody up: a claim meets the count of machines, not the job in line.
-    assert_eq!(budget.claim(secs(at), G2), Err(Refusal::Machines { cap: 6 }));
+    // It holds nobody up, so the host stays open; a claim would take the machine it needs, and does not pass it.
+    assert_eq!(budget.level(secs(at)), Level::Open);
+    assert_eq!(
+        budget.claim(secs(at), G2).map(|_| ()),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
     assert_eq!(budget.withdraw(slot), Ok(G6));
+}
+
+/// The case the property test found (`properties.proptest-regressions`, 496a2d1c): a headless host of 4 CPUs and
+/// 16 GiB at 150%, with no busy share read, runs a cf-2g; a cf-8g of 4 vCPUs waits for CPUs alone (6 vCPUs past the
+/// 4 a host with no reading lets run), its memory there.
+fn cpu_waiter_on_a_small_host() -> (Budget, SlotId) {
+    cpu_waiter_with(Limits::default(), (2, 2, 4))
+}
+
+/// [`cpu_waiter_on_a_small_host`] with the owner's `limits` laid over it, its cf-2g, cf-4g and cf-8g of `vcpus`.
+fn cpu_waiter_with(limits: Limits, vcpus: (u32, u32, u32)) -> (Budget, SlotId) {
+    let settings = Settings::for_headless(
+        HostFacts {
+            total_bytes: 16 * GIB,
+            cores: 4,
+        },
+        0,
+    )
+    .limited(&Limits {
+        cpu_overcommit_percent: Some(150),
+        ..limits
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            settings.vcpus_of(G2),
+            settings.vcpus_of(G4),
+            settings.vcpus_of(G8)
+        ),
+        vcpus
+    );
+    let total = settings.total_bytes;
+    let mut budget = Budget::new(settings).unwrap();
+    read_busy(&mut budget, 0, 60, total, None);
+    assert!(matches!(budget.assign(secs(60), G2), Assigned::Start(_)));
+    let Assigned::Waits { slot, why } = budget.assign(secs(60), G8) else {
+        panic!("the cf-8g should wait");
+    };
+    assert!(matches!(why, Refusal::CpusBusy { .. }), "{why:?}");
+    assert_eq!(budget.level(secs(60)), Level::Open, "it lacks only CPUs");
+    (budget, slot)
+}
+
+#[test]
+fn a_job_that_waits_for_cpus_is_passed_only_by_one_that_leaves_it_its_memory() {
+    let (mut budget, _) = cpu_waiter_on_a_small_host();
+    // A cf-4g beside the cf-2g would leave the cf-8g short of memory, which our jobs then hold: it does not pass.
+    assert_eq!(
+        budget.fits(secs(60), G4),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    assert_eq!(budget.free(secs(60)).of(G4), 0);
+    assert_eq!(
+        budget.claim(secs(60), G4).map(|_| ()),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    // A cf-2g leaves it room, and passes; the host stays open.
+    assert!(budget.claim(secs(60), G2).is_ok());
+    assert_eq!(budget.level(secs(60)), Level::Open);
+}
+
+#[test]
+fn a_job_in_line_behind_one_that_waits_for_cpus_starts_only_if_it_leaves_it_its_memory() {
+    let (mut budget, cf8g) = cpu_waiter_on_a_small_host();
+    let Assigned::Waits { slot: cf4g, .. } = budget.assign(secs(60), G4) else {
+        panic!("the cf-4g should wait behind the cf-8g");
+    };
+    let total = budget.settings().total_bytes;
+    let started: Vec<SlotId> = watch(&mut budget, 61, 61, |reading| {
+        reading.available_bytes = total;
+        reading.cpu_busy_percent = None;
+    })
+    .into_iter()
+    .map(|(_, grant)| grant.slot)
+    .collect();
+    assert!(started.is_empty(), "the cf-4g would take the cf-8g's memory");
+    assert_eq!(budget.withdraw(cf4g), Ok(G4));
+    assert_eq!(budget.withdraw(cf8g), Ok(G8));
+}
+
+#[test]
+fn a_job_kept_out_by_one_that_waits_for_cpus_holds_up_those_behind_it() {
+    let (mut budget, cf8g) = cpu_waiter_on_a_small_host();
+    let Assigned::Waits { slot: cf4g, .. } = budget.assign(secs(60), G4) else {
+        panic!("the cf-4g should wait behind the cf-8g");
+    };
+    let Assigned::Waits { slot: cf2g, .. } = budget.assign(secs(60), G2) else {
+        panic!("the cf-2g should wait behind the cf-4g");
+    };
+    let total = budget.settings().total_bytes;
+    let started: Vec<SlotId> = watch(&mut budget, 61, 61, |reading| {
+        reading.available_bytes = total;
+        reading.cpu_busy_percent = None;
+    })
+    .into_iter()
+    .map(|(_, grant)| grant.slot)
+    .collect();
+    assert!(
+        started.is_empty(),
+        "the cf-2g would pass the cf-4g that waited longer"
+    );
+    let whys: Vec<(SlotId, Option<Refusal>)> = budget
+        .status(secs(61))
+        .waiting
+        .into_iter()
+        .map(|waiting| (waiting.slot, waiting.why))
+        .collect();
+    assert_eq!(whys[1], (cf4g, Some(Refusal::AssignedFirst { waiting: 1 })));
+    assert_eq!(whys[2], (cf2g, Some(Refusal::AssignedFirst { waiting: 1 })));
+    assert_eq!(budget.withdraw(cf8g), Ok(G8));
+}
+
+#[test]
+fn room_offered_together_leaves_a_job_that_waits_for_cpus_its_memory() {
+    // A cf-2g of one vCPU: CPUs would let two more start beside the cf-2g, but two take the cf-8g's memory.
+    let (budget, _) = cpu_waiter_with(
+        Limits {
+            vcpus: [Some(1), None, None, None],
+            ..Limits::default()
+        },
+        (1, 2, 4),
+    );
+    assert!(budget.fits(secs(60), G2).is_ok());
+    assert_eq!(budget.free(secs(60)).of(G2), 1);
+    assert!(!budget.fits_beside(secs(60), &[G2], G2, &Default::default()));
+    assert_eq!(budget.free_beside(secs(60), &[G2]).of(G2), 0);
 }
