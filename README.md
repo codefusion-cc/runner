@@ -151,7 +151,8 @@ A configuration file says what the Mac is:
 - The Runner always starts. When it cannot use `console-settings.json` (cut short, no JSON, a key or value it does not
   take, larger than 64 KiB, or a value this file no longer allows), it starts on this file alone, keeps the console's
   as `console-settings.set-aside.json` beside it and says why in the log and in the report
-  (`consoleSettingsNotApplied`), until the console's next change writes a fresh one.
+  (`consoleSettingsNotApplied`), until the console's next change writes a fresh one. A file it cannot read at all
+  stays where it is, and the Runner runs without it until it starts again.
 - Optional: `console_limits` (`{"ci_memory_gb": 30, "ci_cpus": 8}`), the most CI memory and CPUs the console may set.
   The console may always lower them. Without it, the most is this file's `ci_memory_gb` and `ci_cpus`, and without
   those, what the Runner gives CI by default.
