@@ -25,6 +25,12 @@ impl StatusError {
         self.status == 429
             || (self.status == 403 && (self.retry_after.is_some() || self.body.contains("rate limit")))
     }
+
+    /// Whether GitHub refused for a permission the App lacks or something it does not show: a 403 or a 404 that is
+    /// no rate limit.
+    pub fn is_refused_access(&self) -> bool {
+        matches!(self.status, 403 | 404) && !self.is_rate_limited()
+    }
 }
 
 impl fmt::Display for StatusError {
@@ -97,6 +103,11 @@ impl Error {
             Error::Status(s) => s.retry_after,
             _ => None,
         }
+    }
+
+    /// Whether GitHub refused the call for its rate limits ([`StatusError::is_rate_limited`]).
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Error::Status(s) if s.is_rate_limited())
     }
 
     /// Whether trying the same call again later can work: network trouble, rate limits and server errors do; a
