@@ -1199,13 +1199,18 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// those sets reaches GitHub: one more to serve, one that expired. While the host could act on nothing it found
     /// ([`Service::could_act`]) the queue is not read, and the sets served stay as they are.
     pub async fn look_at_queue(&self) {
+        self.look_at_queue_as(self.could_act()).await;
+    }
+
+    /// [`Service::look_at_queue`], with [`Service::could_act`] as it was found.
+    async fn look_at_queue_as(&self, could_act: bool) {
         if self.shared.config.policy.trusted.is_some() {
             return;
         }
         let Some(read) = self.shared.main.lock().expect("main").clone() else {
             return;
         };
-        if !self.reads_queue() {
+        if !self.reads_queue(could_act) {
             // No held job is named, and no scale set counts as having none queued: nobody knows.
             self.held_jobs(&QueuedNow::default()).await;
             return;
@@ -1262,7 +1267,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 .expect("queue looks")
                 .due(now, could_act, shared.config.queue_every);
         if due {
-            self.look_at_queue().await;
+            self.look_at_queue_as(could_act).await;
         }
     }
 
@@ -1299,12 +1304,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
-    /// Whether this look reads the queue ([`Service::could_act`]), kept for [`QueueLooks::due`] and logged when it
-    /// changes.
-    fn reads_queue(&self) -> bool {
+    /// Whether this look reads the queue: `could_act`, as [`Service::could_act`] found it once for the look, kept for
+    /// [`QueueLooks::due`] and logged when it changes.
+    fn reads_queue(&self, could_act: bool) -> bool {
         let shared = &self.shared;
         let now = shared.clock.now();
-        let could_act = self.could_act();
         let mut looks = shared.queue_looks.lock().expect("queue looks");
         if could_act {
             if looks.read(now) {
@@ -1340,7 +1344,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut problems = read.problems.clone();
         let now_queued = if wants && shared.config.policy.trusted.is_none() {
             // Read only while the host could act on it; the sets of queued jobs served stay as they are otherwise.
-            let fresh = self.reads_queue();
+            let fresh = self.reads_queue(self.could_act());
             let (queued, queue_problems, queued_now) = self.queued_wanted(&read, fresh).await;
             wanted.extend(queued);
             problems.extend(queue_problems);
@@ -1565,7 +1569,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     }
 
     /// The scale sets of queued jobs to serve beside main's, from a new look at the queue (`fresh`) and those seen
-    /// before, and what went wrong or was left out. Without a new look none expires: none was seen again.
+    /// before, and what went wrong or was left out. Without a new look none expires (none was seen again), but those
+    /// of a repository no longer served or that main names go.
     async fn queued_wanted(
         &self,
         read: &Read,
@@ -1613,9 +1618,17 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 None => true,
             },
         );
-        if fresh {
-            problems.extend(queued.select(&look, bounds));
-        }
+        // Without a new look none expires, but a set of a repository the App no longer serves, or one main names
+        // now, goes as it would.
+        let bounds = if fresh {
+            bounds
+        } else {
+            Bounds {
+                keep: Duration::MAX,
+                ..bounds
+            }
+        };
+        problems.extend(queued.select(&look, bounds));
         let clients = shared.clients.lock().expect("clients");
         let wanted = queued
             .sets()
@@ -2614,8 +2627,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     .app
                     .rate_budgets()
                     .into_iter()
-                    // A reset no date can name is no answer to repeat.
-                    .filter(|(_, budget)| OffsetDateTime::from_unix_timestamp(budget.reset).is_ok())
+                    // A reset no date can name is no answer to repeat, nor is one that passed: the calls it counted
+                    // are back, whatever it said.
+                    .filter(|(_, budget)| {
+                        OffsetDateTime::from_unix_timestamp(budget.reset).is_ok()
+                            && budget.reset > crate::secs(shared.clock.now())
+                    })
                     .take(MAX_RATE_LIMITS)
                     .map(|(installation, budget)| GithubRateLimit {
                         installation,

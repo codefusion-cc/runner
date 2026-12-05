@@ -1419,3 +1419,34 @@ async fn each_installations_rate_limit_is_kept_as_githubs_latest_answer_said_it(
     assert_eq!(h.app.rate_budgets()[&1], secondary);
     assert_eq!(h.app.rate_budgets().len(), 1);
 }
+
+// added: an answer to a call sent before a refusal for the rate limit, which comes after it, does not read as calls
+// left: the latest call sent says the budget, not the latest answer.
+#[tokio::test]
+async fn an_answer_to_an_earlier_call_does_not_undo_a_refusal_for_the_rate_limit() {
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    h.app.repositories(1).await.unwrap();
+    h.fake.set_rate_headers(Some(["4000", "5000", "1800000000"]));
+    h.fake.delay(
+        "GET /repos/org/app/actions/variables",
+        std::time::Duration::from_millis(500),
+        1,
+    );
+    let app = h.app.clone();
+    let earlier = tokio::spawn(async move { app.variables(1, "org/app").await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    h.fake.fail(
+        "GET /installation/repositories",
+        Reply::status_json(403, &serde_json::json!({"message": "secondary rate limit"}))
+            .with_header("retry-after", "600"),
+        1,
+    );
+    assert!(h.app.repositories(1).await.is_err());
+    assert_eq!(h.app.rate_budgets()[&1].remaining, 0);
+    assert!(earlier.await.unwrap().is_ok(), "the earlier call answered");
+    assert_eq!(h.app.rate_budgets()[&1].remaining, 0, "the refusal's word stands");
+    // A call sent after the refusal says it again.
+    h.app.repositories(1).await.unwrap();
+    assert_eq!(h.app.rate_budgets()[&1].remaining, 4000);
+}

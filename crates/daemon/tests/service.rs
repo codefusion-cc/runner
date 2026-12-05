@@ -8677,20 +8677,27 @@ async fn the_report_names_the_installations_rate_limit_as_github_last_said_it() 
         None,
         "no answer yet"
     );
-    rig.github.set_rate_headers(Some(["4321", "5000", "1800000000"]));
+    let reset = rig.github.now_epoch() + 1800;
+    rig.github
+        .set_rate_headers(Some(["4321", "5000", &reset.to_string()]));
     rig.service.discover().await;
     let limits = rig.report()["status"]["githubRateLimits"].clone();
     let installation = limits[0]["installation"].as_i64().expect("an ID");
+    let reset_at = time::OffsetDateTime::from_unix_timestamp(reset)
+        .expect("a date")
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formatted");
     assert_eq!(
         limits,
         json!([{
             "installation": installation,
             "remaining": 4321,
             "limit": 5000,
-            "resetAt": "2027-01-15T08:00:00Z",
+            "resetAt": reset_at,
         }])
     );
-    rig.github.set_rate_headers(Some(["17", "5000", "1800000060"]));
+    rig.github
+        .set_rate_headers(Some(["17", "5000", &(reset + 60).to_string()]));
     rig.service.discover().await;
     assert_eq!(
         rig.report()["status"]["githubRateLimits"][0]["remaining"],
@@ -8701,6 +8708,30 @@ async fn the_report_names_the_installations_rate_limit_as_github_last_said_it() 
             .reports()
             .last()
             .is_some_and(|r| r["status"]["githubRateLimits"][0]["remaining"] == json!(17))
+    })
+    .await;
+    // Once its reset passed, the calls it counted are back: it is not repeated.
+    rig.later(Duration::from_secs(1861));
+    assert_eq!(rig.report()["status"].get("githubRateLimits"), None);
+}
+
+// added: a host that reads no queue still drops the label sets of queued jobs of a repository it no longer serves: a
+// discovery leaves out only the queue, not what the read of the repositories says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_host_drops_the_queued_sets_of_a_repository_it_no_longer_serves() {
+    let rig = Rig::new(2).await;
+    under_way_elsewhere(&rig, REPO, &["self-hosted", "cf-2g", PR_LABEL]);
+    rig.service.discover().await;
+    serving(&rig, PR_LABEL).await;
+    rig.console.pause(true);
+    closes(&rig, "paused").await;
+    let reads = queue_reads(&rig);
+    // The repository turns public, which this host does not serve.
+    rig.github.add_repo(REPO, false);
+    rig.service.discover().await;
+    assert_eq!(queue_reads(&rig), reads, "no queue read");
+    rig.settles("neither main's set nor the queued job's", || {
+        rig.service.sets().is_empty()
     })
     .await;
 }

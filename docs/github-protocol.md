@@ -123,8 +123,9 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   again while the limit holds serves the scale sets GitHub still has under its name for the repositories it could
   not read, until a look reads them.
 - Every REST answer names the installation's rate limit (`x-ratelimit-remaining`, `-limit`, `-reset`); the Runner
-  keeps what the latest answer of each installation said (`GitHubApp::rate_budgets`, a refusal for the limit as none
-  left until its wait is over) and reports it as `githubRateLimits`.
+  keeps what the answer to the latest call of each installation said (`GitHubApp::rate_budgets`, a refusal for the
+  limit as none left until its wait is over, never undone by an answer to a call sent before it) and reports it as
+  `githubRateLimits` until its reset passes.
 - Which job goes first is the Runner's to choose only among the jobs it holds: those that wait for room on the Mac,
   across its scale sets, and the offers of one message. Within one scale set, GitHub chooses which assigned job each
   Actions runner gets. A job message names its repository, its name, its run, the run's event and its workflow file at

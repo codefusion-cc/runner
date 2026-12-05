@@ -379,8 +379,8 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_jobs: Vec<HeldJobs>,
     /// Each installation's REST rate limit as GitHub's latest answer to a call of this Runner said it, at most
-    /// [`MAX_RATE_LIMITS`]. Left out before any answer said it, and by a Runner from before it said it; a console from
-    /// before ignores it.
+    /// [`MAX_RATE_LIMITS`]. One whose reset passed is left out. Left out before any answer said it, and by a Runner
+    /// from before it said it; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub github_rate_limits: Vec<GithubRateLimit>,
     /// Whether a Docker daemon starts in this host's job machines, as the Runner's own check found: while it does
