@@ -897,6 +897,439 @@ async fn variables_github_will_not_show_are_named_and_the_labels_written_out_are
     .await;
 }
 
+/// GitHub's answer once the installation's rate limit is used up: 403, `x-ratelimit-remaining: 0`, and the reset
+/// `reset` says (seconds from now, a text that is no number, or none).
+fn rate_limited(reset: Option<&str>) -> Reply {
+    let reply = Reply::status_json(
+        403,
+        &json!({"message": "API rate limit exceeded for installation ID 1."}),
+    )
+    .with_header("x-ratelimit-remaining", "0");
+    match reset {
+        Some(reset) => reply.with_header("x-ratelimit-reset", reset),
+        None => reply,
+    }
+}
+
+/// The reset `seconds` from now, as `x-ratelimit-reset` names it.
+fn reset_in(seconds: i64) -> String {
+    (epoch(std::time::SystemTime::now()) + seconds).to_string()
+}
+
+fn epoch(at: std::time::SystemTime) -> i64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs() as i64
+}
+
+/// How many seconds from the Runner's now its next look comes, when a rate limit moved it.
+fn retry_in(rig: &Rig) -> Option<i64> {
+    rig.service
+        .next_retry()
+        .map(|at| epoch(at) - epoch(rig.clock.now()))
+}
+
+/// The repositories GitHub has scale sets of.
+fn repos_with_sets(rig: &Rig) -> BTreeSet<String> {
+    rig.github.scale_sets().into_iter().map(|s| s.repo).collect()
+}
+
+/// The production case of 2026-12-05: a host made again while the installation's rate limit is used up. What it could
+/// read is served at once; the repositories after the refusal wait for the reset, with no call to GitHub before it,
+/// and are served once it passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_host_serves_what_it_read_at_once_and_the_rest_after_the_reset_and_not_before() {
+    let rig = Rig::new(3).await;
+    for repo in ["org/later", "org/more"] {
+        rig.github.add_repo(repo, true);
+        rig.github.set_workflow(repo, "ci.yml", WORKFLOW);
+    }
+    let refused = "GET /repos/org/later/contents";
+    rig.github
+        .fail_until_recovered(refused, rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    until("org/app's scale set", || {
+        repos_with_sets(&rig) == BTreeSet::from([REPO.to_string()])
+    })
+    .await;
+    assert_eq!(rig.service.sets().len(), 1);
+    assert_eq!(rig.github.count("/repos/org/later/"), 1, "asked once");
+    assert_eq!(rig.github.count("/repos/org/more/"), 0, "held back");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/later: its workflows could not be read") && error.contains("rate limit"),
+        "{error}"
+    );
+    assert!(error.contains("org/more: not read until"), "{error}");
+    let retry = retry_in(&rig).expect("a look at the reset");
+    assert!((60..=91).contains(&retry), "{retry}");
+
+    // Before the reset no call goes to GitHub for them, whatever looks come.
+    rig.github.recover(refused);
+    rig.later(Duration::from_secs(30));
+    rig.service.discover().await;
+    rig.service.look_at_queue().await;
+    let now = epoch(rig.clock.now());
+    let at = epoch(rig.service.next_retry().expect("still held"));
+    rig.later(Duration::from_secs(u64::try_from(at - now - 2).expect("ahead")));
+    rig.service.discover().await;
+    assert_eq!(
+        rig.github.count("/repos/org/later/"),
+        1,
+        "nothing before the reset"
+    );
+    assert_eq!(
+        rig.github.count("/repos/org/more/"),
+        0,
+        "nothing before the reset"
+    );
+    assert_eq!(repos_with_sets(&rig), BTreeSet::from([REPO.to_string()]));
+
+    // Once it passed, both are read and served.
+    rig.later(Duration::from_secs(3));
+    rig.service.discover().await;
+    until("every scale set", || repos_with_sets(&rig).len() == 3).await;
+    assert_eq!(rig.service.sets().len(), 3);
+    assert_eq!(rig.service.next_retry(), None);
+    assert_eq!(rig.service.discovery_error(), None);
+}
+
+/// A case of [`each_rate_limit_answer_holds_reads_back_until_its_reset_and_a_refusal_does_not`]: its name, GitHub's
+/// answer, and the wait it names in seconds, or none for a refusal that is no rate limit.
+type Case = (&'static str, fn() -> Reply, Option<i64>);
+
+/// Each way GitHub says its limit is used up holds the installation back until the reset it names, held between the
+/// floor and the hour, plus the spread; a refusal that is no rate limit holds nothing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_rate_limit_answer_holds_reads_back_until_its_reset_and_a_refusal_does_not() {
+    let floor = cf_daemon::RETRY_FLOOR.as_secs() as i64;
+    let spread = cf_daemon::RETRY_SPREAD.as_secs() as i64;
+    let every = ServiceConfig::new(MACHINE, "", "", RUNNING)
+        .discover_every
+        .as_secs() as i64;
+    // Each answer is made when its case starts: a reset is a moment, and the cases before take time.
+    let cases: [Case; 11] = [
+        // Waited out in the HTTP client (at most two seconds here), then held to the floor.
+        ("reset in 1 s", || rate_limited(Some(&reset_in(1))), Some(floor)),
+        ("reset in 59 s", || rate_limited(Some(&reset_in(59))), Some(59)),
+        ("reset in 61 s", || rate_limited(Some(&reset_in(61))), Some(61)),
+        (
+            "reset in 30 min",
+            || rate_limited(Some(&reset_in(30 * 60))),
+            Some(30 * 60),
+        ),
+        (
+            "reset in 3 h",
+            || rate_limited(Some(&reset_in(3 * 3600))),
+            Some(3600),
+        ),
+        ("reset past", || rate_limited(Some(&reset_in(-30))), Some(floor)),
+        ("no reset", || rate_limited(None), Some(every)),
+        ("malformed reset", || rate_limited(Some("soon")), Some(every)),
+        (
+            "429",
+            || Reply::text(429, "slow down").with_header("retry-after", "120"),
+            Some(120),
+        ),
+        (
+            "secondary",
+            || {
+                Reply::status_json(
+                    403,
+                    &json!({"message": "You have exceeded a secondary rate limit."}),
+                )
+                .with_header("retry-after", "90")
+                .with_header("x-ratelimit-remaining", "12")
+            },
+            Some(90),
+        ),
+        (
+            "missing permission",
+            || Reply::status_json(403, &json!({"message": "Resource not accessible by integration"})),
+            None,
+        ),
+    ];
+    for (case, reply, wait) in cases {
+        let rig = Rig::new(2).await;
+        rig.github
+            .fail_until_recovered("GET /repos/org/app/contents", reply());
+        rig.service.discover().await;
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains("org/app: its workflows could not be read"),
+            "{case}: {error}"
+        );
+        assert!(rig.github.scale_sets().is_empty(), "{case}");
+        match (wait, retry_in(&rig)) {
+            (None, None) => {}
+            // A second either way: the reset is read in whole seconds, on a clock that went on.
+            (Some(wait), Some(retry)) => assert!(
+                (wait - 1..=wait + spread + 1).contains(&retry),
+                "{case}: in {retry} s, not {wait} s and up to {spread} s more"
+            ),
+            (wait, retry) => panic!("{case}: wanted a look in {wait:?} s, it comes in {retry:?} s"),
+        }
+        // A rate limit spends no more calls of the installation until the look it moved.
+        let calls = rig.github.count("/repos/org/app/");
+        rig.service.discover().await;
+        let again = rig.github.count("/repos/org/app/") - calls;
+        assert_eq!(again, usize::from(wait.is_none()), "{case}");
+    }
+}
+
+/// Two hosts that met the same reset ask again at different moments, each within the spread after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hosts_with_one_reset_look_again_at_different_moments() {
+    let rig = Rig::new(2).await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
+    let host = |jitter: fn() -> f64| {
+        service_with(
+            &rig.github,
+            &rig.console,
+            &rig.parts,
+            &rig.machines,
+            &rig.token,
+            &rig.battery,
+            (
+                &rig.outbox,
+                Some(&rig.updates),
+                &rig.settings,
+                rig.folder.path(),
+                rig.update_limit,
+            ),
+            move |config| config.jitter = jitter,
+        )
+    };
+    let (early, late) = (host(|| 0.1), host(|| 0.9));
+    early.discover().await;
+    late.discover().await;
+    let (early, late) = (
+        epoch(early.next_retry().expect("early")),
+        epoch(late.next_retry().expect("late")),
+    );
+    let reset = epoch(rig.clock.now()) + 61;
+    assert!(
+        (reset - 1..=reset + 4).contains(&early),
+        "{early} against {reset}"
+    );
+    assert!(
+        (reset + 26..=reset + 31).contains(&late),
+        "{late} against {reset}"
+    );
+}
+
+/// The running service looks again once the limit resets, not at its next discovery five minutes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_running_service_looks_again_at_the_reset() {
+    let mut rig = Rig::new(2).await;
+    rig.stop_pump().await;
+    let listing = "GET /repos/org/app/contents";
+    // Asks for longer than the HTTP client waits out: the floor holds it, ten seconds, with no spread.
+    rig.github.fail_until_recovered(
+        listing,
+        Reply::text(429, "slow down").with_header("retry-after", "3"),
+    );
+    let service = Arc::new(service_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            Some(&rig.updates),
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        |config| config.jitter = || 0.0,
+    ));
+    let began = std::time::Instant::now();
+    let (stop, stopped) = cf_scaleset::shutdown();
+    let running = tokio::spawn({
+        let service = service.clone();
+        async move { service.run(stopped).await }
+    });
+    until("the first look", || service.next_retry().is_some()).await;
+    rig.github.recover(listing);
+    let asked = rig.github.count(listing);
+    tokio::time::sleep(cf_daemon::RETRY_FLOOR.saturating_sub(began.elapsed() + Duration::from_secs(2))).await;
+    assert_eq!(rig.github.count(listing), asked, "not before the reset");
+    assert!(rig.github.scale_sets().is_empty());
+    let deadline = began + cf_daemon::RETRY_FLOOR + Duration::from_secs(5);
+    while rig.github.scale_sets().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no look at the reset");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(service.next_retry(), None);
+    stop.trigger();
+    running.await.expect("the loop ends");
+}
+
+/// A Runner that starts again while the limit is used up (every merge to main restarts the fleet) serves the scale
+/// sets GitHub still has of it, rather than nothing, until the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_while_the_limit_is_used_up_serves_the_scale_sets_github_has_of_it() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before: Vec<(i64, String)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect();
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    let served: Vec<String> = rig.service.sets().into_iter().map(|s| s.name).collect();
+    assert_eq!(served, vec![before[0].1.clone()]);
+    until("its session again", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let after: Vec<(i64, String)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect();
+    assert_eq!(after, before, "the same scale set, none made or deleted");
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|e| e.contains("org/app: its workflows could not be read")),
+        "still said"
+    );
+}
+
+/// The list of repositories refused for the limit on a host that serves them: it keeps them, and asks again only
+/// after the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_limited_list_of_repositories_keeps_what_the_host_serves() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set", || rig.github.scale_sets().len() == 1).await;
+    let listing = "GET /installation/repositories";
+    rig.github
+        .fail_until_recovered(listing, rate_limited(Some(&reset_in(61))));
+    let calls = rig.github.count(listing);
+    rig.service.discover().await;
+    assert_eq!(rig.service.sets().len(), 1, "kept");
+    assert_eq!(rig.github.scale_sets().len(), 1, "nothing deleted");
+    assert!(retry_in(&rig).is_some());
+    rig.service.discover().await;
+    rig.service.look_at_queue().await;
+    assert_eq!(rig.github.count(listing), calls + 1, "asked once until the reset");
+    assert_eq!(rig.service.sets().len(), 1, "kept");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(error.contains("installation 1: not read until"), "{error}");
+}
+
+/// Variables GitHub refused for its rate limit are no missing permission: the repository keeps the scale sets its
+/// variables made, and a fresh host serves none made from empty variables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limited_variables_keep_the_sets_they_made_and_never_serve_empty_ones() {
+    let sized = "on: push\njobs:\n  sized:\n    runs-on: ${{ vars.CI_RUNNER }}\n    steps: []\n";
+    for path in ["actions/variables", "actions/organization-variables"] {
+        // A fresh host.
+        let rig = Rig::new(3).await;
+        rig.github.set_workflow(REPO, "sized.yml", sized);
+        rig.github.set_variable(REPO, "CI_RUNNER", "cf-4g");
+        rig.github
+            .fail_until_recovered(path, rate_limited(Some(&reset_in(61))));
+        rig.service.discover().await;
+        let labels: Vec<Vec<String>> = rig.github.scale_sets().into_iter().map(|s| s.labels).collect();
+        assert!(labels.is_empty(), "{path}: {labels:?}");
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains("org/app: its variables could not be read") && !error.contains("counts as"),
+            "{path}: {error}"
+        );
+        assert!(retry_in(&rig).is_some(), "{path}");
+
+        // A host that served them.
+        let rig = Rig::new(3).await;
+        rig.github.set_workflow(REPO, "sized.yml", sized);
+        rig.github.set_variable(REPO, "CI_RUNNER", "cf-4g");
+        rig.service.discover().await;
+        until("two scale sets", || rig.github.scale_sets().len() == 2).await;
+        let before: BTreeSet<Vec<String>> = rig.github.scale_sets().into_iter().map(|s| s.labels).collect();
+        rig.github
+            .fail_until_recovered(path, rate_limited(Some(&reset_in(61))));
+        rig.service.discover().await;
+        let after: BTreeSet<Vec<String>> = rig.github.scale_sets().into_iter().map(|s| s.labels).collect();
+        assert_eq!(after, before, "{path}");
+        assert_eq!(rig.service.sets().len(), 2, "{path}");
+    }
+}
+
+/// With GitHub answering as usual, a look makes the calls it made before the ETags, asks with the ETag of each
+/// listing it read, and keeps the same scale sets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_while_github_answers_makes_the_same_calls_with_etags_and_keeps_the_same_sets() {
+    let rig = Rig::with_session().await;
+    let rest = |from: usize| -> Vec<(String, bool)> {
+        rig.github.requests()[from..]
+            .iter()
+            .filter(|r| {
+                !r.from_console
+                    && (r.line.starts_with("GET /repos/") || r.line.starts_with("GET /installation/"))
+            })
+            .map(|r| (r.line.clone(), r.if_none_match.is_some()))
+            .collect()
+    };
+    let sets = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect::<Vec<_>>();
+    let from = rig.github.requests().len();
+    let unchanged = rig.github.not_modified();
+    rig.service.discover().await;
+    let calls = rest(from);
+    let mut lines: Vec<&str> = calls.iter().map(|(line, _)| line.as_str()).collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "GET /installation/repositories",
+            "GET /repos/org/app/actions/organization-variables",
+            "GET /repos/org/app/actions/runs",
+            "GET /repos/org/app/actions/runs",
+            "GET /repos/org/app/actions/variables",
+            "GET /repos/org/app/contents/.github/workflows",
+        ],
+        "no blob read again"
+    );
+    for (line, tagged) in &calls {
+        assert_eq!(*tagged, line != "GET /installation/repositories", "{line}");
+    }
+    assert_eq!(
+        rig.github.not_modified() - unchanged,
+        5,
+        "every listing unchanged"
+    );
+    assert_eq!(
+        rig.github
+            .scale_sets()
+            .into_iter()
+            .map(|s| (s.id, s.name))
+            .collect::<Vec<_>>(),
+        sets
+    );
+    assert_eq!(rig.service.sets().len(), 1);
+    assert_eq!(rig.service.next_retry(), None);
+    assert_eq!(rig.service.discovery_error(), None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_that_cannot_be_read_keeps_its_scale_sets_and_one_nothing_asks_for_is_deleted() {
     let rig = Rig::new(2).await;
@@ -6167,6 +6600,43 @@ async fn a_rate_limited_queue_is_not_said_to_need_actions_read() {
         error.contains("queued jobs could not be read") && !error.contains("Actions: read"),
         "{error}"
     );
+    serving(&rig, PR_LABEL).await;
+}
+
+// added: a look at the queue GitHub refused for its rate limit asks again only after the reset, and the next
+// discovery comes then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queue_refused_for_the_rate_limit_is_not_asked_again_before_the_reset() {
+    let rig = Rig::new(2).await;
+    under_way_elsewhere(&rig, REPO, &["self-hosted", "cf-2g", PR_LABEL]);
+    rig.service.discover().await;
+    serving(&rig, PR_LABEL).await;
+    rig.github
+        .fail_until_recovered("/actions/runs", rate_limited(Some(&reset_in(61))));
+    let before = rig.github.count("/actions/runs");
+    rig.service.look_at_queue().await;
+    let asked = rig.github.count("/actions/runs") - before;
+    assert!(asked >= 1, "asked");
+    let retry = retry_in(&rig).expect("a look at the reset");
+    assert!((60..=91).contains(&retry), "{retry}");
+    rig.later(Duration::from_secs(u64::try_from(retry - 2).expect("ahead")));
+    rig.service.look_at_queue().await;
+    rig.service.discover().await;
+    assert_eq!(
+        rig.github.count("/actions/runs") - before,
+        asked,
+        "nothing before the reset"
+    );
+    serving(&rig, PR_LABEL).await;
+    rig.github.recover("/actions/runs");
+    // The installation was held back as a whole: the look the reset brings reads it again, its queue too.
+    rig.later(Duration::from_secs(3));
+    rig.service.discover().await;
+    assert!(
+        rig.github.count("/actions/runs") - before > asked,
+        "asked after it"
+    );
+    assert_eq!(rig.service.next_retry(), None);
     serving(&rig, PR_LABEL).await;
 }
 

@@ -31,6 +31,7 @@ use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
 use crate::names::{ServePolicy, scale_set_name};
 use crate::queued::{Bounds, Look, Queued, QueuedSet};
+use crate::rate_limit::{Limit, Limits};
 use crate::roster::{Roster, Runner};
 use crate::scaler::{Room, Scaler, ScalerConfig, Start, reconcile, start_runner};
 use crate::secs;
@@ -129,6 +130,9 @@ pub struct ServiceConfig {
     /// macOS may hold every open on a volume (a privacy prompt nobody answers at the Mac's screen, a disk that hangs).
     /// Past it the folder does not answer until the look ends. Well over a disk waking up or a left machine ended.
     pub look_answer: Duration,
+    /// A number from 0 to 1 at random: where in [`crate::RETRY_SPREAD`] after a rate limit's reset this host asks
+    /// GitHub again, so hosts that share the limit do not ask together.
+    pub jitter: fn() -> f64,
 }
 
 impl ServiceConfig {
@@ -168,6 +172,7 @@ impl ServiceConfig {
             ),
             look_every: Duration::from_secs(30),
             look_answer: Duration::from_secs(30),
+            jitter: rand::random::<f64>,
         }
     }
 }
@@ -381,6 +386,8 @@ struct Shared<H, V> {
     /// Where the next look at the queues starts among the repositories: the first one the last look had no time
     /// for, so that no repository is late every time.
     queue_cursor: AtomicUsize,
+    /// The installations GitHub refused for its rate limit, whose calls wait for its reset.
+    limits: Mutex<Limits>,
     results: Mutex<Vec<CommandResult>>,
     /// Registrations GitHub would not remove, and when each is tried again.
     refused: Mutex<BTreeMap<String, Instant>>,
@@ -658,6 +665,21 @@ fn kept_pause(path: Option<&std::path::Path>) -> bool {
     }
 }
 
+/// What a look says of `what` while a rate limit holds its calls back: when it is asked again, and GitHub's refusal.
+fn held_back(what: &str, limit: &Limit) -> String {
+    format!(
+        "{what}: not read until {}, after GitHub's rate limit resets ({})",
+        iso(epoch_secs(limit.until)),
+        limit.error
+    )
+}
+
+/// Whole seconds since 1970.
+fn epoch_secs(at: SystemTime) -> i64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// A moment as the console reads it.
 pub fn iso(seconds: i64) -> String {
     OffsetDateTime::from_unix_timestamp(seconds)
@@ -822,6 +844,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 main: Mutex::new(None),
                 queued: Mutex::new(Queued::default()),
                 queue_cursor: AtomicUsize::new(0),
+                limits: Mutex::new(Limits::default()),
                 refused: Mutex::new(BTreeMap::new()),
                 sweeping: AsyncMutex::new(()),
                 console_paused: Mutex::new(paused),
@@ -1048,6 +1071,36 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         self.shared.discovery_error.lock().expect("discovery").clone()
     }
 
+    /// When the next look at GitHub comes before its turn: once the soonest rate limit GitHub refused a read for
+    /// resets ([`crate::retry_at`]). None while no limit holds a call back.
+    pub fn next_retry(&self) -> Option<SystemTime> {
+        self.shared.limits.lock().expect("limits").next()
+    }
+
+    /// The rate limit that holds the calls of `of` (an installation, or `None` for the App's list of them) back now.
+    fn limit_of(&self, of: Option<i64>) -> Option<Limit> {
+        let now = self.shared.clock.now();
+        self.shared
+            .limits
+            .lock()
+            .expect("limits")
+            .holding(of, now)
+            .cloned()
+    }
+
+    /// Holds the calls of `of` back until GitHub's rate limit resets, when `error` is one.
+    fn note_limit(&self, of: Option<i64>, error: &cf_ghapp::Error) {
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        let unit = (shared.config.jitter)();
+        let mut limits = shared.limits.lock().expect("limits");
+        if limits.note(of, error, now, shared.config.discover_every, unit)
+            && let Some(limit) = limits.holding(of, now)
+        {
+            tracing::warn!(installation = ?of, until = %iso(epoch_secs(limit.until)), %error, "GitHub's rate limit: no call until it resets");
+        }
+    }
+
     /// Reads the repositories the App serves, their workflows and their variables, and serves one scale set per
     /// repository and set of labels whose size this Mac can run. A repository that could not be read keeps the
     /// scale sets it has; a scale set no workflow asks for any more is closed and, once no Actions runner of it
@@ -1199,6 +1252,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             }
         };
         let mut wanted = read.wanted.clone();
+        if wants {
+            wanted.extend(self.standing(&read).await);
+        }
         let mut problems = read.problems.clone();
         let now_queued = if wants && shared.config.policy.trusted.is_none() {
             let (queued, queue_problems, queued_now) = self.queued_wanted(&read).await;
@@ -1216,6 +1272,65 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .await;
         self.held_jobs(&now_queued).await;
         kept
+    }
+
+    /// What a host stands on for the repositories this look could not read and it serves nothing of yet, a Runner
+    /// that started again or a host made again under its name while GitHub's rate limit is used up: its scale sets
+    /// GitHub still has, with the names this host gives and sizes it runs now. They are served until a look reads the
+    /// repository, which closes and deletes those its workflows no longer ask for. A repository it serves something
+    /// of keeps what it serves, and costs no call here.
+    async fn standing(&self, read: &Read) -> BTreeMap<String, Wanted> {
+        let shared = &self.shared;
+        let machine = &shared.config.machine;
+        let mut standing = BTreeMap::new();
+        if read.unread.is_empty() || shared.config.policy.trusted.is_some() {
+            return standing;
+        }
+        let serves: BTreeSet<String> = shared
+            .serving
+            .lock()
+            .expect("serving")
+            .values()
+            .map(|s| s.state.lock().expect("set").repo.clone())
+            .collect();
+        let settings = shared.machines.settings();
+        for (repo, _) in &read.repos {
+            let name = &repo.full_name;
+            if !read.unread.contains(name) || serves.contains(name) {
+                continue;
+            }
+            let Some(client) = shared.clients.lock().expect("clients").get(name).cloned() else {
+                continue;
+            };
+            let sets = match client.list_scale_sets().await {
+                Ok(sets) => sets,
+                Err(error) => {
+                    tracing::info!(repo = %name, %error, "the scale sets this host had could not be listed");
+                    continue;
+                }
+            };
+            for set in sets {
+                let labels = LabelSet::new(set.label_names());
+                if set.name != scale_set_name(machine, name, &labels) {
+                    continue;
+                }
+                let Ok(size) = self.size_here(repo, &labels, &settings) else {
+                    continue;
+                };
+                tracing::info!(repo = %name, set = %set.name, "a scale set this host had is served while its repository cannot be read");
+                standing.insert(
+                    set.name,
+                    Wanted {
+                        repo: name.clone(),
+                        client: client.clone(),
+                        labels: labels.labels().to_vec(),
+                        size,
+                        capped: Capped::of(&labels),
+                    },
+                );
+            }
+        }
+        standing
     }
 
     /// Serves the scale sets `wanted` and closes, and once no Actions runner of it is left deletes, every other of
@@ -1434,10 +1549,20 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             {
                 let (app, installation, name) =
                     (shared.app.clone(), repos[i].1, repos[i].0.full_name.clone());
+                if let Some(limit) = self.limit_of(Some(installation)) {
+                    // Not asked until GitHub's rate limit resets.
+                    answers[i] = Some(Err(limit.error));
+                    continue;
+                }
                 reads.spawn(async move { (i, app.waiting_jobs(installation, &name).await) });
             }
             match tokio::time::timeout_at(deadline, reads.join_next()).await {
-                Ok(Some(Ok((i, answer)))) => answers[i] = Some(answer),
+                Ok(Some(Ok((i, answer)))) => {
+                    if let Err(error) = &answer {
+                        self.note_limit(Some(repos[i].1), error);
+                    }
+                    answers[i] = Some(answer);
+                }
                 // A read that panicked counts as one not made in time.
                 Ok(Some(Err(error))) => tracing::error!(%error, "a read of a queue failed"),
                 Ok(None) | Err(_) => break,
@@ -1598,19 +1723,45 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut unread: BTreeSet<String> = BTreeSet::new();
         let mut problems: Vec<String> = Vec::new();
         let mut served: Vec<(Repo, i64)> = Vec::new();
-        let installations = shared.app.installations().await?;
+        shared.limits.lock().expect("limits").expire(shared.clock.now());
+        if let Some(limit) = self.limit_of(None) {
+            return Err(limit.error);
+        }
+        let installations = match shared.app.installations().await {
+            Ok(installations) => installations,
+            Err(error) => {
+                self.note_limit(None, &error);
+                return Err(error);
+            }
+        };
         for installation in installations {
-            let repos = match shared.app.repositories(installation.id).await {
+            let listed = match self.limit_of(Some(installation.id)) {
+                Some(limit) => Err(held_back(&format!("installation {}", installation.id), &limit)),
+                None => shared.app.repositories(installation.id).await.map_err(|error| {
+                    self.note_limit(Some(installation.id), &error);
+                    format!("installation {}: {error}", installation.id)
+                }),
+            };
+            let repos = match listed {
                 Ok(repos) => repos,
-                Err(error) => {
-                    problems.push(format!("installation {}: {error}", installation.id));
-                    // Whichever repositories it has keep their scale sets.
-                    let serving = shared.serving.lock().expect("serving");
+                Err(problem) => {
+                    problems.push(problem);
+                    // Whichever repositories it has keep their scale sets, and those the last look found keep
+                    // their place.
                     unread.extend(
-                        serving
+                        shared
+                            .serving
+                            .lock()
+                            .expect("serving")
                             .values()
                             .map(|s| s.state.lock().expect("set").repo.clone()),
                     );
+                    if let Some(last) = shared.main.lock().expect("main").as_ref() {
+                        for (repo, of) in last.repos.iter().filter(|(_, of)| *of == installation.id) {
+                            unread.insert(repo.full_name.clone());
+                            served.push((repo.clone(), *of));
+                        }
+                    }
                     continue;
                 }
             };
@@ -1630,6 +1781,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     // What its workflows ask for does not matter: its jobs come to Actions runners of its own.
                     continue;
                 }
+                if let Some(limit) = self.limit_of(Some(installation.id)) {
+                    // Asked once GitHub's rate limit reset: until then nothing is concluded about it.
+                    problems.push(held_back(&name, &limit));
+                    unread.insert(name);
+                    continue;
+                }
                 let files = match shared
                     .app
                     .workflow_files(installation.id, &name, shared.config.max_workflow_bytes)
@@ -1637,6 +1794,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 {
                     Ok(files) => files,
                     Err(error) => {
+                        self.note_limit(Some(installation.id), &error);
                         problems.push(format!("{name}: its workflows could not be read ({error})"));
                         unread.insert(name);
                         continue;
@@ -1646,7 +1804,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 // is not known and stands for the pool's label, as any value does that names no size.
                 let variables = match shared.app.variables(installation.id, &name).await {
                     Ok(variables) => variables,
-                    Err(cf_ghapp::Error::Status(refused)) if matches!(refused.status, 403 | 404) => {
+                    // Refused, not limited: a rate limit is no missing permission, and empty variables would serve
+                    // the wrong labels.
+                    Err(cf_ghapp::Error::Status(refused))
+                        if matches!(refused.status, 403 | 404) && !refused.is_rate_limited() =>
+                    {
                         problems.push(format!(
                             "{name}: its variables could not be read ({refused}); a `runs-on` that takes its \
                              label from a variable counts as `self-hosted`"
@@ -1656,6 +1818,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     // GitHub did not answer, which says nothing of the variables: the scale sets made from them
                     // stay as they are until it does.
                     Err(error) => {
+                        self.note_limit(Some(installation.id), &error);
                         problems.push(format!("{name}: its variables could not be read ({error})"));
                         unread.insert(name);
                         continue;
@@ -3304,7 +3467,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let looks = async {
             loop {
+                // Once a rate limit GitHub refused a read for resets, the next discovery comes then.
+                let retry = self
+                    .next_retry()
+                    .map(|at| at.duration_since(self.shared.clock.now()).unwrap_or_default());
                 tokio::select! {
+                    () = tokio::time::sleep(retry.unwrap_or_default()), if retry.is_some() => {
+                        self.discover().await;
+                        discover.reset();
+                        queue.reset();
+                    }
                     _ = discover.tick() => {
                         self.discover().await;
                         // A discovery reads the queue too: the next look at it is a whole interval away.

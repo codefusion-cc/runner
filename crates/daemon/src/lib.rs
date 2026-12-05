@@ -20,6 +20,7 @@ pub mod names;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod platform;
 mod queued;
+mod rate_limit;
 mod records;
 mod roster;
 mod scaler;
@@ -44,6 +45,7 @@ pub use platform::{
     HostMachines, HostService, HostSetup, Platform, This, budget_settings, host_service, job_disks_bytes,
     records_dir, state_disk_bytes,
 };
+pub use rate_limit::{RETRY_CEILING, RETRY_FLOOR, RETRY_SPREAD, retry_at};
 pub use records::{
     Disagrees, DiskStore, Ending, GithubJob, MemoryStore, RULES, Record, SavedSlot, Store, TestRunFacts,
     Upgrade,
