@@ -1693,9 +1693,11 @@ async fn a_repository_served_from_the_kept_list_that_turns_public_is_closed_at_o
         "{error}"
     );
 
-    // GitHub shows it public: its sets close in this look, long before the limit resets.
+    // GitHub shows it public once the failed question's hold ended: its sets close in that look, long before the
+    // limit resets.
     rig.github.recover("GET /repos/org/app");
     rig.github.set_private(REPO, false);
+    rig.later(Duration::from_secs(5 * 60) + cf_daemon::RETRY_SPREAD + Duration::from_secs(1));
     rig.service.discover().await;
     assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
     let error = rig.service.discovery_error().expect("said");
@@ -1705,43 +1707,156 @@ async fn a_repository_served_from_the_kept_list_that_turns_public_is_closed_at_o
     );
 }
 
-/// GitHub's limit for calls with no token, which the Runner's updates share, refused the question: it is not asked
-/// again until that limit resets, and the repository is not served meanwhile.
+/// A visibility question GitHub refused or failed is not asked again before its hold ends, so failures do not spend
+/// the address's 60 calls an hour at every look; the repository is not served meanwhile. The limit for calls with no
+/// token (a 403 naming it, or a 429) holds every question until it resets; any other failure holds that repository's
+/// for the wait GitHub named, else five minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visibility_question_refused_for_the_limit_is_not_asked_again_until_it_resets() {
-    let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
-        rig.github.fail_until_recovered(
-            "GET /repos/org/app",
-            Reply::status_json(
-                403,
-                &serde_json::json!({"message": "API rate limit exceeded for 203.0.113.1."}),
-            ),
+async fn a_failed_visibility_question_is_not_asked_again_before_its_hold_ends() {
+    let five_minutes = Duration::from_secs(5 * 60);
+    let cases: [(&str, ReplyOf, Option<Duration>, Duration, &str); 3] = [
+        (
+            "the limit, 403",
+            || {
+                Reply::status_json(
+                    403,
+                    &json!({"message": "API rate limit exceeded for 203.0.113.1."}),
+                )
+            },
+            None,
+            cf_daemon::RETRY_CEILING,
+            "GitHub's limit for calls with no token holds until ",
+        ),
+        (
+            "the limit, 429",
+            || {
+                Reply::status_json(429, &json!({"message": "Too many requests"}))
+                    .with_header("retry-after", "120")
+            },
+            Some(Duration::from_secs(100)),
+            Duration::from_secs(120),
+            "GitHub's limit for calls with no token holds until ",
+        ),
+        (
+            "a fault",
+            || Reply::text(502, "Bad gateway"),
+            Some(five_minutes - Duration::from_secs(20)),
+            five_minutes,
+            "GitHub did not answer the last question; asked again after ",
+        ),
+    ];
+    for (case, reply, before, hold, why) in cases {
+        let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+            rig.github.fail_until_recovered("GET /repos/org/app", reply());
+        })
+        .await;
+        let asks = |rig: &Rig| {
+            rig.github
+                .requests()
+                .iter()
+                .filter(|l| l.line == "GET /repos/org/app")
+                .count()
+        };
+        assert_eq!(asks(&rig), 1, "{case}");
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+        for _ in 0..3 {
+            rig.service.discover().await;
+        }
+        if let Some(before) = before {
+            rig.later(before);
+            rig.service.discover().await;
+        }
+        assert_eq!(asks(&rig), 1, "{case}: held back");
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains(&format!(
+                "org/app: not served until GitHub shows it is still private ({why}"
+            )),
+            "{case}: {error}"
         );
+
+        rig.github.recover("GET /repos/org/app");
+        rig.later(hold + cf_daemon::RETRY_SPREAD + Duration::from_secs(1));
+        rig.service.discover().await;
+        assert_eq!(asks(&rig), 2, "{case}: asked again once its hold ended");
+    }
+}
+
+/// However many private repositories a kept list holds, one look asks the visibility of ten at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_look_asks_the_visibility_of_ten_repositories_at_most() {
+    let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+        edit_kept(rig, |file| {
+            let repos = &mut file.installations.get_mut(&1).expect("one").repositories;
+            let first = repos[0].clone();
+            for at in 0..40 {
+                let mut more = first.clone();
+                more.full_name = format!("org/r{at:02}");
+                more.html_url = format!("https://github.com/org/r{at:02}");
+                repos.push(more);
+            }
+        });
     })
     .await;
     let asks = |rig: &Rig| {
         rig.github
             .requests()
             .iter()
-            .filter(|l| l.line == "GET /repos/org/app")
+            .filter(|l| l.line.starts_with("GET /repos/org/") && l.line.matches('/').count() == 3)
             .count()
     };
-    assert_eq!(asks(&rig), 1);
-    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
-    for _ in 0..3 {
-        rig.service.discover().await;
-    }
-    assert_eq!(asks(&rig), 1, "held back by the limit");
-    let error = rig.service.discovery_error().expect("said");
-    assert!(
-        error.contains("org/app: not served until GitHub shows it is still private (GitHub's limit for calls with no token holds until "),
-        "{error}"
-    );
-
-    rig.github.recover("GET /repos/org/app");
-    rig.later(cf_daemon::RETRY_CEILING + cf_daemon::RETRY_SPREAD + Duration::from_secs(1));
+    assert_eq!(asks(&rig), 10);
     rig.service.discover().await;
-    assert_eq!(asks(&rig), 2, "asked again once it reset");
+    assert_eq!(asks(&rig), 20, "the next ten at the next look");
+}
+
+/// A repository of the first installation's kept list that is public now has its sets closed at that look, though
+/// a later installation's list is refused too, which keeps every repository with a set being served unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_public_now_is_closed_when_a_later_installation_is_refused_too() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    let limited = || rate_limited(Some(&reset_in(3600)));
+    rig.console.set_installations(&[(1, "org"), (2, "org")]);
+    rig.github.fail_until_recovered(LISTING, limited());
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    rig.github.set_private(REPO, false);
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+}
+
+/// The list is kept as read at GitHub's clock, the `Date` of its answer, so both ends of its age are GitHub's: one
+/// read while this host's clock ran half an hour ahead is not taken for fresher than it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_list_is_dated_by_githubs_clock_when_it_is_read() {
+    let mut rig = Rig::lasting(2).await;
+    rig.github.set_clock_offset(-30 * 60);
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    rig.restart().await;
+    // 65 minutes later by this host's clock, 95 by GitHub's since the read.
+    let github_now = epoch(std::time::SystemTime::now()) + 65 * 60;
+    rig.github.fail_until_recovered(
+        LISTING,
+        rate_limited(Some(&(github_now + 61).to_string()))
+            .with_header("date", &cf_fake_github::http_date(github_now)),
+    );
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(error.contains("older than 90 minutes"), "{error}");
 }
 
 /// A kept list that is not this user's alone, of another installation, or no file of this Runner's is not used.

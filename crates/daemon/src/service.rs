@@ -714,6 +714,8 @@ struct Strangers {
     answers: BTreeMap<String, (bool, SystemTime)>,
     /// Until when the address's limit for such calls holds further questions back, once it refused one.
     until: Option<SystemTime>,
+    /// Until when each repository whose question failed otherwise is not asked again.
+    failed: BTreeMap<String, SystemTime>,
 }
 
 /// How long a repository's visibility, asked of GitHub with no token, stands for a kept list
@@ -723,6 +725,10 @@ const VISIBILITY_KEEP: Duration = Duration::from_secs(30 * 60);
 /// The most repositories one look asks the visibility of: GitHub allows an address 60 calls an hour with no token,
 /// and the Runner's updates ask for releases on the same allowance.
 const VISIBILITY_ASKS: usize = 10;
+
+/// How long a repository whose visibility question failed, for anything but the limit, waits to be asked again when
+/// GitHub named no wait: its repository is not served meanwhile.
+const VISIBILITY_FAILED_HOLD: Duration = Duration::from_secs(5 * 60);
 
 /// How long one such question may take.
 const VISIBILITY_WAIT: Duration = Duration::from_secs(10);
@@ -1923,23 +1929,32 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 continue;
             }
             let now = shared.clock.now();
-            let (known, held_until) = {
+            let (known, held_until, failed_until) = {
                 let strangers = shared.strangers.lock().expect("strangers");
                 let known = strangers
                     .answers
                     .get(&repo.full_name)
                     .filter(|(_, at)| now.duration_since(*at).is_ok_and(|age| age < VISIBILITY_KEEP))
                     .map(|(public, _)| *public);
-                (known, strangers.until.filter(|until| *until > now))
+                let failed = strangers.failed.get(&repo.full_name).copied();
+                (
+                    known,
+                    strangers.until.filter(|until| *until > now),
+                    failed.filter(|until| *until > now),
+                )
             };
-            let public = match (known, held_until) {
-                (Some(public), _) => Ok(public),
-                (None, Some(until)) => Err(format!(
+            let public = match (known, held_until, failed_until) {
+                (Some(public), _, _) => Ok(public),
+                (None, Some(until), _) => Err(format!(
                     "GitHub's limit for calls with no token holds until {}",
                     clock_time(secs(until))
                 )),
-                (None, None) if *asked >= VISIBILITY_ASKS => Err("not asked in this look".to_string()),
-                (None, None) => {
+                (None, None, Some(until)) => Err(format!(
+                    "GitHub did not answer the last question; asked again after {}",
+                    clock_time(secs(until))
+                )),
+                (None, None, None) if *asked >= VISIBILITY_ASKS => Err("not asked in this look".to_string()),
+                (None, None, None) => {
                     *asked += 1;
                     let asking = async {
                         cf_ghapp::Releases::new(
@@ -1966,16 +1981,25 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             shared.strangers.lock().expect("strangers").until = Some(until);
                             Err(error.to_string())
                         }
-                        Ok(answer) => answer.map_err(|error| error.to_string()),
-                        Err(_) => Err("GitHub did not answer".to_string()),
+                        Ok(Ok(public)) => Ok(public),
+                        failed => {
+                            // Not asked again for a while, so failures do not spend the allowance at every look: the
+                            // wait GitHub named, else `VISIBILITY_FAILED_HOLD`.
+                            let (named, why) = match failed {
+                                Ok(Err(error)) => (error.retry_after(), error.to_string()),
+                                _ => (None, "GitHub did not answer".to_string()),
+                            };
+                            let until =
+                                crate::retry_at(now, named, VISIBILITY_FAILED_HOLD, (shared.config.jitter)());
+                            let mut strangers = shared.strangers.lock().expect("strangers");
+                            strangers.failed.insert(repo.full_name.clone(), until);
+                            Err(why)
+                        }
                     };
                     if let Ok(public) = answer {
-                        shared
-                            .strangers
-                            .lock()
-                            .expect("strangers")
-                            .answers
-                            .insert(repo.full_name.clone(), (public, now));
+                        let mut strangers = shared.strangers.lock().expect("strangers");
+                        strangers.failed.remove(&repo.full_name);
+                        strangers.answers.insert(repo.full_name.clone(), (public, now));
                     }
                     answer
                 }
@@ -2026,6 +2050,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut kept: BTreeMap<i64, SystemTime> = BTreeMap::new();
         let mut kept_said: Vec<String> = Vec::new();
         let mut visibility_asked = 0;
+        // Repositories of kept lists GitHub shows public now. Taken out of the unread ones once every installation was
+        // looked at: a later installation's refusal puts every repository with a set being served back in.
+        let mut public_now: BTreeSet<String> = BTreeSet::new();
         for installation in installations {
             // With GitHub's refusal and when it came: only its rate-limit signature lets a kept list stand in, and its
             // `Date` says how old that list is by GitHub's clock.
@@ -2035,20 +2062,25 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     limit.error,
                     limit.at,
                 )),
-                None => shared.app.repositories(installation.id).await.map_err(|error| {
-                    self.note_limit(Some(installation.id), &error);
-                    (
-                        format!("installation {}: {error}", installation.id),
-                        error,
-                        shared.clock.now(),
-                    )
-                }),
+                None => shared
+                    .app
+                    .repositories_dated(installation.id)
+                    .await
+                    .map_err(|error| {
+                        self.note_limit(Some(installation.id), &error);
+                        (
+                            format!("installation {}: {error}", installation.id),
+                            error,
+                            shared.clock.now(),
+                        )
+                    }),
             };
             let repos = match listed {
-                Ok(repos) => {
-                    shared
-                        .kept
-                        .keep(installation.id, &repos, shared.clock.now(), &listed_ids);
+                Ok((repos, dated)) => {
+                    // Kept as read at GitHub's clock (its `Date`), as its age is measured, so a host whose clock
+                    // runs ahead does not make it look fresher; at this host's when the answer had no `Date`.
+                    let read_at = dated.map_or_else(|| shared.clock.now(), crate::time_of);
+                    shared.kept.keep(installation.id, &repos, read_at, &listed_ids);
                     repos
                 }
                 Err((problem, refusal, refused_at)) => {
@@ -2096,13 +2128,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             problems.push(said.clone());
                             kept_said.push(said);
                             kept.insert(installation.id, read_at);
-                            let (repos, public_now) = self
+                            let (repos, public) = self
                                 .still_private(repos, &mut visibility_asked, &mut problems)
                                 .await;
-                            // Public now: no longer standing as unread, so the sets it has close in this look.
-                            for name in &public_now {
-                                unread.remove(name);
-                            }
+                            public_now.extend(public);
                             repos
                         }
                         Err(why) => {
@@ -2195,6 +2224,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     );
                 }
             }
+        }
+        // Public now: no longer standing as unread, so the sets it has close in this look.
+        for name in &public_now {
+            unread.remove(name);
         }
         *shared.kept_said.lock().expect("kept said") = (!kept_said.is_empty()).then(|| kept_said.join("; "));
         Ok(Read {
