@@ -116,6 +116,7 @@ pub fn status(machine: &str) -> Status {
         idle_with_jobs_waiting_seconds: 0,
         idle_with_jobs_waiting_reason: None,
         sizes: vec![],
+        deploy_reserve: vec![],
         commands: vec![],
         held_jobs: vec![],
         waiting_jobs: vec![],

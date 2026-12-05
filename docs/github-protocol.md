@@ -139,4 +139,6 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   Actions runner gets. A job message names its repository, its name, its run, the run's event and its workflow file at
   a ref (`jobWorkflowRef`, `owner/repo/.github/workflows/ci.yml@refs/heads/main`); it names no head branch and no run
   attempt. The one `JobAssigned` kept from the probes (`cf-scaleset`'s `types.rs`) shows none of them, perhaps only
-  because it was cut short; a job whose message names none of them waits as a pull request's would (`turns.rs`). A job that should never wait behind pull requests runs on labels of its own.
+  because it was cut short; a job whose message names none of them waits as a pull request's would (`turns.rs`). A job that should never wait behind pull requests runs on labels of its own. A deploy asks for `cf-deploy` or `cf-deploy-4g`: it waits only behind jobs put first, and its scale set offers
+  room before the others' once the queue read shows a deploy queued, since that read, not the job message, is what
+  the Runner knows before GitHub hands a job over.
