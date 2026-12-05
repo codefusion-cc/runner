@@ -307,6 +307,7 @@ impl World {
             && reading.thermal < Thermal::Serious
             && !reading.on_battery
             && reading.disk_free_bytes + reading.disk_reclaimable_bytes >= self.settings.disk_hold_bytes
+            && reading.disk_free_bytes >= self.settings.disk_evict_bytes
             && reading.available_bytes >= self.limits(reading).floor_bytes
     }
 

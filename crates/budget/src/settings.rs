@@ -97,7 +97,8 @@ pub struct Settings {
     /// ([`crate::HostReading::disk_reclaimable_bytes`]), no slot opens.
     pub disk_hold_bytes: u64,
     /// Under this much free disk the job with the largest scratch disk is stopped. What the system would free does
-    /// not count: a machine's writes need the space now.
+    /// not count: a machine's writes need the space now. No slot opens under it either, even when what would be
+    /// freed meets the hold: a host that is stopping a job for disk takes no new one. At most the hold.
     pub disk_evict_bytes: u64,
     /// The size of each job's disk: a machine's scratch disk, or the most a container may write into its layer.
     pub job_disk_bytes: u64,

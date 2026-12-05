@@ -514,6 +514,36 @@ async fn a_small_disk_takes_jobs_down_to_the_hold_its_settings_give_with_the_dis
     assert!(w.parts.vms.stopped().is_empty(), "above the stop the job goes on");
 }
 
+/// A host with nothing free, whose system would free as much as the hold, under a hold and a stop that are the same:
+/// it is stopping a job for disk, so no scale set offers GitHub room for one more.
+#[tokio::test]
+async fn a_host_under_its_stop_offers_github_nothing_whatever_the_system_would_free() {
+    let limits = cf_budget::Limits {
+        disk_hold_bytes: Some(7 * GIB),
+        disk_evict_bytes: Some(7 * GIB),
+        job_disk_bytes: Some(6 * GIB),
+        ..cf_budget::Limits::default()
+    };
+    let w = World::on(cf_daemon::testing::settings_for(2).limited(&limits).unwrap());
+    let disk = |free: u64, reclaimable: u64| {
+        w.m.with_host(|host| {
+            host.set(|r| {
+                r.disk_free_bytes = free;
+                r.disk_reclaimable_bytes = reclaimable;
+            })
+        });
+        pass(&w.m, 61);
+    };
+    disk(0, 7 * GIB);
+    assert_eq!(w.m.offer_room(&(REPO.to_string(), SET), SIZE, None), 0);
+    disk(7 * GIB, 0);
+    assert_eq!(
+        w.m.offer_room(&(REPO.to_string(), SET), SIZE, None),
+        1,
+        "at the stop and the hold, room is offered again"
+    );
+}
+
 #[tokio::test]
 async fn when_the_disk_runs_out_the_job_with_the_most_on_it_is_stopped() {
     let mut w = World::new(2);

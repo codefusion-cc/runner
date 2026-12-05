@@ -108,9 +108,10 @@ A configuration file says what the Mac is:
   every job in line and, when the host's slots are full, on one machine beyond `max_machines` and the memory and CPU
   caps. It never stops a running job and never takes the memory the Mac keeps for itself. `[]` turns it off.
 - Optional, for a host with a small disk, in GB of 2^30 bytes at the file system of `state_dir`: `disk_hold_gb` (no
-  job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped; 5, and never
-  above `disk_hold_gb`, which lowers it when set alone) and `job_disk_gb` (each job's disk, 4 to 512; 40). A hold the
-  file system can never meet, or a job's disk larger than it, is refused. `check` prints the disk line.
+  job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped, and no job
+  starts even when what the system would free meets the hold; 5, and never above `disk_hold_gb`, which lowers it when
+  set alone) and `job_disk_gb` (each job's disk, 4 to 512; 40). A hold the file system can never meet, or a job's disk
+  larger than it, is refused. `check` prints the disk line.
 - Optional, on a Mac whose own disk is small: `job_disk_dir` (`"/Volumes/External/codefusion-runner/jobs"`), the folder
   Linux jobs' disks and their templates go in instead of `state_dir`. It must be absolute, without `..`, reached through
   no link, on APFS (a job's disk is a free clone of its template), and this user's alone (`chmod 700`), on a volume that
