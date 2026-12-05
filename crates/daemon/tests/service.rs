@@ -2899,8 +2899,17 @@ async fn the_report_names_each_job_in_line_with_its_size_since_what_it_lacks_and
     assert_eq!(why, "full");
     let job = |holds: bool| json!([{"size": "cf-4g", "since": since, "lacks": "full", "holds": holds}]);
     assert_eq!(line(&rig), job(true));
+    // Paused, the host is closed for that, and the job holds nothing.
+    rig.machines.pause(true);
+    let paused = line(&rig);
+    assert_eq!(
+        (&paused[0]["lacks"], &paused[0]["holds"]),
+        (&json!("paused"), &json!(false)),
+        "{paused}"
+    );
+    rig.machines.pause(false);
     // `report` lets a second pass each time: 1 min 59 s in all.
-    pass(&rig.machines, 117);
+    pass(&rig.machines, 116);
     assert_eq!(line(&rig), job(true), "1 min 59 s");
     assert_eq!(
         line(&rig),

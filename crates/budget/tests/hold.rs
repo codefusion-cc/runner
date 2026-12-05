@@ -6,7 +6,8 @@ mod common;
 
 use Size::{G2, G8};
 use cf_budget::{
-    Assigned, Budget, Free, GIB, HOLD_WAIT, Limits, Millis, Refusal, Settings, SettingsError, Size, SlotId,
+    Assigned, Budget, Free, GIB, HOLD_WAIT, Hold, Limits, Millis, Refusal, Settings, SettingsError, Size,
+    SlotId, Turn,
 };
 use common::*;
 
@@ -203,4 +204,39 @@ fn a_hold_past_the_most_by_less_than_a_second_says_a_second_past_it() {
             most: 300
         })
     );
+}
+
+#[test]
+fn a_job_put_first_that_lacks_memory_holds_a_host_at_100_percent_until_it_fits() {
+    let mut budget = open(one_vcpu(dedicated()));
+    let ours = budget.adopt(Size::G4).slot;
+    watch(&mut budget, 61, 61, |r| r.available_bytes = 12 * GIB);
+    let first = Turn {
+        repo: "acme/hosts".into(),
+        first: true,
+        ..Turn::default()
+    };
+    let (cf8g, why) = waits(budget.assign_in_turn(secs(61), G8, first));
+    assert!(matches!(why, Refusal::Memory { .. }), "{why:?}");
+    // Well past the hold, nothing starts past it: a deploy waits for no other job.
+    assert_eq!(read(&mut budget, 62, 61 + 600), []);
+    let at = secs(61 + 600);
+    assert_eq!(budget.claim(at, G2), Err(Refusal::AssignedFirst { waiting: 1 }));
+    assert!(budget.status(at).waiting[0].holds);
+    budget.release(ours).unwrap();
+    let started = read(&mut budget, 61 + 601, 61 + 601);
+    assert_eq!(started, [cf8g]);
+}
+
+#[test]
+fn a_paused_host_is_held_by_nobody_and_each_job_in_line_says_it_is_paused() {
+    let (mut budget, _, cf8g) = memory_waiter(dedicated());
+    let (cf2g, _) = waits(budget.assign(secs(61), G2));
+    budget.hold(Hold::Paused, true);
+    let status = budget.status(secs(62));
+    let line: Vec<_> = status.waiting.iter().map(|w| (w.slot, w.why, w.holds)).collect();
+    let paused = Some(Refusal::Held(Hold::Paused));
+    assert_eq!(line, [(cf8g, paused, false), (cf2g, paused, false)]);
+    budget.hold(Hold::Paused, false);
+    assert!(budget.status(secs(62)).waiting[0].holds, "held again once open");
 }

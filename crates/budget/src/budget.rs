@@ -294,7 +294,8 @@ pub struct Waiting {
     pub never: bool,
     /// How long it has waited.
     pub waited: Millis,
-    /// Whether it holds the host now: whether no slot of any size is granted past it ([`Budget::holds_up`]).
+    /// Whether it holds the host now: whether no slot of any size is granted past it ([`Budget::holds_up`]). Never
+    /// while the host is closed for all alike: `why` then says what closes it.
     pub holds: bool,
 }
 
@@ -1272,12 +1273,13 @@ impl Budget {
     /// keeps its place and starts as soon as it fits; once the host gives back enough that only our jobs are in
     /// its way, it holds everyone up again until they end.
     ///
-    /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host. Nor, on a host
-    /// that overcommits its CPUs ([`Settings::overcommits`]), while all it lacks is CPUs: the memory it needs is there
-    /// now, and the cores it waits for come and go with what the jobs do, not with ours ending. Slots of `beside` that
-    /// would take the memory it needs do not go before it: it would then lack memory, which our jobs hold. Either
-    /// way it keeps its place, goes first whenever it is tried, and holds everyone up again the moment it fits, until
-    /// it starts.
+    /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host, but one put
+    /// first ([`Turn::first`]) on a host that does not overcommit its CPUs: a deploy holds it until it fits. Nor, on
+    /// a host that overcommits its CPUs ([`Settings::overcommits`]), while all it lacks is CPUs, however long it
+    /// waited: the memory it needs is there now, and the cores it waits for come and go with what the jobs do, not
+    /// with ours ending. Slots of `beside` that would take the memory it needs do not go before it, at any age: it
+    /// would then lack memory, which our jobs hold. Either way it keeps its place, goes first whenever it is tried,
+    /// and holds everyone up again the moment it fits, until it starts.
     fn holds_up(&self, now: Now, waiter: &Waiter, beside: &[Size]) -> bool {
         let Ok(reading) = self.health(now) else {
             return true;
@@ -1287,11 +1289,17 @@ impl Budget {
         } else {
             self.assigned_limits(reading)
         };
-        if let Err(why) = self.waiter_fits(now, waiter.size, &waiter.turn)
-            && (now.elapsed.since(waiter.since) >= self.settings.hold_wait
-                || self.settings.overcommits() && self.lacks_only_cpus(reading, &limits, waiter, why, beside))
-        {
-            return false;
+        if let Err(why) = self.waiter_fits(now, waiter.size, &waiter.turn) {
+            if self.settings.overcommits() && self.lacks_only_cpus(reading, &limits, waiter, why, &[]) {
+                // At any age it keeps the memory it needs from the slots of `beside` that would take it.
+                if beside.is_empty() || self.lacks_only_cpus(reading, &limits, waiter, why, beside) {
+                    return false;
+                }
+            } else if now.elapsed.since(waiter.since) >= self.settings.hold_wait
+                && !(waiter.turn.first && !self.settings.overcommits())
+            {
+                return false;
+            }
         }
         // What our machines hold of the host's memory comes back when they end. One nobody measured yet counts with
         // all it may hold: it may already hold it (one adopted after a restart, one that just started), and
@@ -1397,6 +1405,8 @@ impl Budget {
         let mut passed = Vec::new();
         // A job the settings ruled out keeps its place; the others take theirs in the order they start.
         let mut line = self.line(now).into_iter();
+        // A host closed for all alike holds nobody back: it is closed, for the reason each job in line says.
+        let closed = self.health(now).err();
         self.waiting
             .iter()
             .map(|waiter| match self.settings.can_run(waiter.size) {
@@ -1410,8 +1420,8 @@ impl Budget {
                 let Waiter { slot, size, turn, .. } = waiter;
                 let (slot, size) = (*slot, *size);
                 let ruled_out = self.settings.can_run(size).err();
-                let why = match ruled_out {
-                    Some(limit) => Some(limit),
+                let why = match ruled_out.or(closed) {
+                    Some(why) => Some(why),
                     // What keeps the first one out is what `observe` asks of it: a test run fits as a claim would.
                     None if ahead == 0 => self
                         .waiter_fits(now, size, turn)
@@ -1432,7 +1442,7 @@ impl Budget {
                     why,
                     never: ruled_out.is_some(),
                     waited: now.elapsed.since(waiter.since),
-                    holds,
+                    holds: holds && closed.is_none(),
                 }
             })
             .collect()

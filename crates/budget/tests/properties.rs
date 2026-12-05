@@ -534,20 +534,35 @@ impl World {
                     Err(refusal) => {
                         prop_assert_eq!(fits, Err(refusal));
                         prop_assert_eq!(free.of(*size), 0, "said free, then refused: {:?}", refusal);
-                        // On any host, a job that waited the hold holds up a claim only while it fits, to start
-                        // at the next reading.
-                        let young = self.waiting.iter().any(|&(.., since)| {
-                            self.now.elapsed.0.saturating_sub(since.0) < self.settings.hold_wait.0
-                        });
-                        let starts = self
+                        // The jobs that hold the host: on any host, each one that waited the hold only while it
+                        // fits, to start in turn. A refusal for jobs in line comes from them, or on a
+                        // host that overcommits from one that lacks only CPUs and keeps the memory it needs.
+                        let holding: Vec<_> = self
                             .budget
                             .status(self.now)
                             .waiting
-                            .iter()
-                            .any(|waiter| waiter.why.is_none());
+                            .into_iter()
+                            .filter(|waiter| waiter.holds)
+                            .collect();
+                        for waiter in &holding {
+                            let since = self
+                                .waiting
+                                .iter()
+                                .find(|(slot, ..)| *slot == waiter.slot)
+                                .map(|w| w.2);
+                            let young = since.is_some_and(|since| {
+                                self.now.elapsed.0.saturating_sub(since.0) < self.settings.hold_wait.0
+                            });
+                            // `why` says only of the first in line what it lacks itself; one behind it fits but
+                            // for those ahead.
+                            let fits = matches!(waiter.why, None | Some(Refusal::AssignedFirst { .. }));
+                            prop_assert!(young || fits, "held up past the hold: {:?}", waiter);
+                        }
                         prop_assert!(
-                            young || starts || !matches!(refusal, Refusal::AssignedFirst { .. }),
-                            "held up past the hold"
+                            !matches!(refusal, Refusal::AssignedFirst { .. })
+                                || !holding.is_empty()
+                                || self.settings.overcommits(),
+                            "held up by nobody"
                         );
                     }
                 }
@@ -837,7 +852,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
 
     #[test]
-    fn nothing_is_promised_that_the_rules_do_not_allow(settings in any_settings(), ops in prop::collection::vec(op(), 1..400)) {
+    fn nothing_is_promised_that_the_rules_do_not_allow(settings in any_settings(), opens in any::<bool>(), ops in prop::collection::vec(op(), 1..400)) {
         let mut world = World {
             budget: Budget::new(settings.clone()).unwrap(),
             settings,
@@ -851,8 +866,14 @@ proptest! {
             hold: false,
             last_stop: None,
         };
+        // Half the runs start cold. The others open with eighty calm seconds and a claim of the smallest size: they
+        // grant at least once wherever the host runs that size, so none has to be thrown away for granting nothing.
+        let opening: Vec<Op> = (0..if opens { 20 } else { 0 })
+            .map(|_| Op::Read { after_ms: 4000, reading: fine() })
+            .chain(opens.then_some(Op::Claim(Size::G2)))
+            .collect();
         let mut granted = 0;
-        for op in &ops {
+        for op in opening.iter().chain(&ops) {
             let before = world.held.len();
             world.step(op)?;
             granted += usize::from(matches!(op, Op::Claim(_)) && world.held.len() > before);
@@ -868,7 +889,7 @@ proptest! {
         prop_assert_eq!((world.budget.committed_bytes(), world.budget.cpus_committed(), world.budget.slots()), (0, 0, 0));
         prop_assert_eq!(world.budget.waiting(), 0);
         // Not a rule, but a guard for this test: it must not pass because nothing was ever granted.
-        prop_assume!(granted > 0 || ops.len() < 150);
+        prop_assert!(granted > 0 || !opens || !world.can_run(Size::G2), "nothing was ever granted");
     }
 
     /// More memory, fewer VMs, more of them already grown or looser limits never turn a yes into a no; the other

@@ -6,8 +6,8 @@ mod common;
 
 use Size::{G2, G4, G6, G8};
 use cf_budget::{
-    Assigned, Budget, CPU_WINDOW, GIB, HOLD_WAIT, HostFacts, Level, Limits, Refusal, Settings, Size, SlotId,
-    Usage,
+    Assigned, Budget, CPU_WINDOW, GIB, HOLD_WAIT, HostFacts, Level, Limits, Millis, Refusal, Settings, Size,
+    SlotId, Usage,
 };
 use common::*;
 
@@ -428,6 +428,25 @@ fn a_job_that_waits_for_cpus_is_passed_only_by_one_that_leaves_it_its_memory() {
     // A cf-2g leaves it room, and passes; the host stays open.
     assert!(budget.claim(secs(60), G2).is_ok());
     assert_eq!(budget.level(secs(60)), Level::Open);
+}
+
+#[test]
+fn with_no_hold_and_long_past_the_default_a_job_that_waits_for_cpus_still_keeps_its_memory() {
+    let no_hold = Limits {
+        hold_wait: Some(Millis::ZERO),
+        ..Limits::default()
+    };
+    for (limits, at) in [(no_hold, 60), (Limits::default(), 60 + 600)] {
+        let (mut budget, _) = cpu_waiter_with(limits, (2, 2, 4));
+        let total = budget.settings().total_bytes;
+        read_busy(&mut budget, 61, at, total, None);
+        assert_eq!(
+            budget.claim(secs(at), G4).map(|_| ()),
+            Err(Refusal::AssignedFirst { waiting: 1 }),
+            "a cf-4g would leave the cf-8g short of memory, at second {at}"
+        );
+        assert!(budget.claim(secs(at), G2).is_ok(), "a cf-2g leaves it room");
+    }
 }
 
 #[test]
