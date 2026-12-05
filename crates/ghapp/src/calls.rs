@@ -58,7 +58,8 @@ pub enum Group {
     Tokens,
     /// A public repository's releases, branches and compares, read for an update.
     Releases,
-    /// A question about a repository asked with no token.
+    /// A question about a repository asked with no token. The console reads the word; no call of this client is in
+    /// it yet.
     Visibility,
     /// Anything not named above.
     Other,
@@ -155,7 +156,7 @@ struct Totals {
     app: Rows,
     none: Rows,
     /// Each installation's, made the first time one of its calls is answered: a read lock after that.
-    installations: RwLock<BTreeMap<i64, Arc<Rows>>>,
+    installations: RwLock<BTreeMap<i64, Rows>>,
 }
 
 /// The REST calls counted since `since`. Cheap to clone: clones count together. Totals only ever grow.
@@ -218,25 +219,16 @@ impl GithubCalls {
             Credential::App => add(&self.totals.app),
             Credential::None => add(&self.totals.none),
             Credential::Installation(id) => {
-                let known = self
-                    .totals
-                    .installations
-                    .read()
-                    .expect("installations")
-                    .get(&id)
-                    .cloned();
-                let rows = match known {
-                    Some(rows) => rows,
-                    None => self
-                        .totals
-                        .installations
+                let installations = &self.totals.installations;
+                if let Some(rows) = installations.read().expect("installations").get(&id) {
+                    add(rows)
+                } else {
+                    add(installations
                         .write()
                         .expect("installations")
                         .entry(id)
-                        .or_default()
-                        .clone(),
-                };
-                add(&rows)
+                        .or_default())
+                }
             }
         };
     }
@@ -252,21 +244,14 @@ impl GithubCalls {
                 refused: row[REFUSED].load(Ordering::Relaxed),
             }
         };
-        let installations: Vec<(Credential, Arc<Rows>)> = self
-            .totals
-            .installations
-            .read()
-            .expect("installations")
-            .iter()
-            .map(|(&id, rows)| (Credential::Installation(id), rows.clone()))
-            .collect();
+        let installations = self.totals.installations.read().expect("installations");
         let others = [
             (Credential::App, &self.totals.app),
             (Credential::None, &self.totals.none),
         ];
         installations
             .iter()
-            .map(|(credential, rows)| (*credential, &**rows))
+            .map(|(&id, rows)| (Credential::Installation(id), rows))
             .chain(others)
             .flat_map(|(credential, rows)| {
                 Group::ALL.into_iter().map(move |group| CallCount {
