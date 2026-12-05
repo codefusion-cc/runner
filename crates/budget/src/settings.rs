@@ -39,8 +39,8 @@ pub struct Profile {
 pub const DEFER_LIMIT: Millis = Millis::mins(4);
 
 /// How long an assigned job that waits holds a host that overcommits its CPUs ([`Settings::overcommits`]) at most:
-/// then its place closes the host no more and its scale set counts it no more, so that GitHub takes it back and
-/// hands it to a machine with room. Under GitHub's five minutes, which no host changes. If room comes first, it starts.
+/// then its place closes the host no more, so other sizes start beside it. It keeps its place in line and starts the
+/// moment it fits; its scale set still counts it, so the set keeps offering what room it has.
 pub const OVERCOMMIT_WAIT: Millis = Millis::mins(2);
 
 /// Every number the budget decides with. Nothing in the budget's code is a number of its own.

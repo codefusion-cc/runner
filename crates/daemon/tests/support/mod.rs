@@ -285,10 +285,6 @@ impl Slots for Spy {
         self.machines.held()
     }
 
-    fn place_limit(&self) -> Duration {
-        self.machines.place_limit()
-    }
-
     fn reserve_capped(&self, size: Size, kind: Capped) -> Result<Ticket, Refusal> {
         self.machines.reserve_capped(size, kind)
     }

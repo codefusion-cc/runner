@@ -126,8 +126,10 @@ impl Making {
                 } else if budget.settings().overcommits() && past(Some(room.since), OVERCOMMIT_WAIT)
                     || waiter.is_some_and(|waiter| overdue(budget, now, waiter.slot))
                 {
+                    // No rest: the job cut holds the host no more, and room is never made for it again, but another
+                    // that waits less than two minutes may have room made for it at once.
                     Some((
-                        true,
+                        false,
                         "room was made for two minutes on a host that overcommits its CPUs: others may have room",
                     ))
                 } else if past(room.empty, NO_ROOM_WAIT) {

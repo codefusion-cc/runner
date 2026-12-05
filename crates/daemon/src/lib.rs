@@ -52,8 +52,7 @@ pub use records::{
 };
 pub use roster::{JobInfo, Roster, Runner};
 pub use scaler::{
-    IDLE_GRACE, OVERCOMMIT_PLACE_LIMIT, PLACE_LIMIT, PROMISE_TTL, Room, Scaler, ScalerConfig, WasOutOfMemory,
-    reconcile,
+    IDLE_GRACE, PLACE_LIMIT, PROMISE_TTL, Room, Scaler, ScalerConfig, WasOutOfMemory, reconcile,
 };
 pub use service::{
     Console, HeldKey, HostExtras, KEY_NOT_ASKED, LoggedReports, NAME_KEPT_UNANSWERED, Nudge, OutboxReports,

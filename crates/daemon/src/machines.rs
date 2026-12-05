@@ -2397,14 +2397,6 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         inner.paused || inner.draining || inner.holding
     }
 
-    fn place_limit(&self) -> std::time::Duration {
-        if self.lock().budget.settings().overcommits() {
-            crate::OVERCOMMIT_PLACE_LIMIT
-        } else {
-            crate::PLACE_LIMIT
-        }
-    }
-
     fn state(&self) -> (bool, String) {
         let mut inner = self.lock();
         let now = inner.host.now();

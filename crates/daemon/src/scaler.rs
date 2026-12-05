@@ -29,11 +29,6 @@ pub const PROMISE_TTL: Duration = Duration::from_secs(2 * 60);
 /// comes before.
 pub const PLACE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
-/// [`PLACE_LIMIT`] on a host that overcommits its CPUs: as long as its budget lets a job that waits hold the host
-/// ([`cf_budget::OVERCOMMIT_WAIT`]). Past it the place no longer counts, so GitHub hands the job to a machine with
-/// room when it takes it back.
-pub const OVERCOMMIT_PLACE_LIMIT: Duration = Duration::from_millis(cf_budget::OVERCOMMIT_WAIT.0);
-
 /// How often an Actions runner whose name is taken is registered again under another.
 const NAME_TRIES: usize = 3;
 
@@ -668,17 +663,15 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         held + self.waiting.len() - overdue + open
     }
 
-    /// How many of the jobs the places in line stand for were first assigned here [`PLACE_LIMIT`] ago or more
-    /// ([`Slots::place_limit`]).
+    /// How many of the jobs the places in line stand for were first assigned here [`PLACE_LIMIT`] ago or more.
     fn overdue(&self) -> usize {
         let now = self.clock.now();
-        let limit = self.slots.place_limit();
         let stood_for = self.pending.iter().skip(self.idle()).take(self.waiting.len());
         stood_for
             .filter(|job| {
                 self.assigned_since.iter().any(|assigned| {
                     same_job(&assigned.job, job)
-                        && now.duration_since(assigned.since).unwrap_or(Duration::ZERO) >= limit
+                        && now.duration_since(assigned.since).unwrap_or(Duration::ZERO) >= PLACE_LIMIT
                 })
             })
             .count()

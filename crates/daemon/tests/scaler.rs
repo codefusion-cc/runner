@@ -1572,31 +1572,30 @@ async fn overcommitting_host_with_one_running() -> (Harness, String) {
     (h, runner)
 }
 
-// added: on a host that overcommits its CPUs, a job in line counts in what its scale set tells GitHub for two
-// minutes, not ten, so that GitHub hands it to a machine with room when it takes it back.
+// added: on a host that overcommits its CPUs, a job that waited two minutes no longer holds the host, but it keeps its
+// place in line: its scale set still counts it and offers room as before, and it starts here once CPUs free.
 #[tokio::test]
-async fn on_a_host_that_overcommits_a_place_in_line_counts_for_two_minutes() {
-    let (mut h, _running) = overcommitting_host_with_one_running().await;
-    assert_eq!(cf_daemon::OVERCOMMIT_PLACE_LIMIT, Duration::from_secs(120));
+async fn on_a_host_that_overcommits_a_job_in_line_past_two_minutes_keeps_its_place() {
+    let (mut h, running) = overcommitting_host_with_one_running().await;
+    let waits = pull_job(REPO, 2);
     let capacity = h
         .scaler
-        .scale(Some(&assigned(vec![pull_job(REPO, 2)], 2)))
+        .scale(Some(&assigned(vec![waits.clone()], 2)))
         .await
         .unwrap();
     assert_eq!(h.machines.snapshot().waiting, 1, "the second waits for cores");
     assert_eq!(capacity, 2, "the running job and the one in line");
     h.clock
-        .advance(cf_daemon::OVERCOMMIT_PLACE_LIMIT - Duration::from_secs(1));
-    assert_eq!(h.scaler.scale(None).await.unwrap(), 2, "1 min 59 s");
-    h.clock.advance(Duration::from_secs(1));
+        .advance(Duration::from_millis(cf_budget::OVERCOMMIT_WAIT.0));
     assert_eq!(
         h.scaler.scale(None).await.unwrap(),
-        1,
-        "2 min: the place no longer counts"
+        2,
+        "2 min: the place still counts, and the offer stands"
     );
-    assert_eq!(
-        h.machines.snapshot().waiting,
-        1,
-        "it still waits here, and starts if room comes"
-    );
+    h.clock.advance(Duration::from_secs(30));
+    assert_eq!(h.scaler.scale(None).await.unwrap(), 2, "2 min 30 s");
+    finish(&h.hosts, &mut h.scaler, &running, pull_job(REPO, 1), 1).await;
+    h.scaler.scale(None).await.unwrap();
+    assert_eq!(h.machines.snapshot().waiting, 0, "the CPUs freed: it starts here");
+    assert_eq!(h.hosts.started().len(), 2);
 }

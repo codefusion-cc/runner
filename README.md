@@ -431,8 +431,8 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   the CPUs CI may use: on 8 CPUs a 2-vCPU machine starts up to 77% busy and a 4-vCPU one up to 65%. Otherwise it
   waits, and the console's sizes say `cpus-busy`. On such a host a job GitHub assigned that waits only for CPUs, its
   memory there, does not stop other sizes from starting; it starts the moment the cores let it, before anything newer.
-  A job that waits for memory holds the host as on any other, but for 2 minutes at most: then its scale set stops
-  counting it, so GitHub can hand it to a machine with room. No running job is ever stopped for CPU. The cost: jobs
+  A job that waits for memory holds the host as on any other, but for 2 minutes at most: then other sizes start
+  beside it, while it keeps its place in line and starts here once room comes, unless GitHub hands it elsewhere first. No running job is ever stopped for CPU. The cost: jobs
   on a fuller host run slower, and timing-sensitive tests may fail; setting 100 brings back the behavior before the
   overcommit. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
   and a trusted host refuse it. Still missing: the console's `settings` command does not set it and its pages show

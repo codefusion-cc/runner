@@ -101,12 +101,6 @@ pub trait Slots: Send + Sync {
     /// Whether the machine takes new jobs, and why not.
     fn state(&self) -> (bool, String);
 
-    /// How long a job GitHub assigned here may wait in line before its scale set offers it no more room:
-    /// [`crate::PLACE_LIMIT`], or [`crate::OVERCOMMIT_PLACE_LIMIT`] on a host that overcommits its CPUs.
-    fn place_limit(&self) -> std::time::Duration {
-        crate::PLACE_LIMIT
-    }
-
     /// Whether the machine is paused, or waits for its machines to end before it stops or starts again: a job in line
     /// starts here only after that.
     fn held(&self) -> bool {

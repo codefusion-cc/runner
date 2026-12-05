@@ -537,3 +537,29 @@ async fn a_pool_host_that_overcommits_makes_no_room_for_a_job_past_two_minutes()
     assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
     w.m.withdraw(cf6g);
 }
+
+// added: on a pool host that overcommits, room cut at two minutes does not rest: a second job of the size the console
+// names has room made for it at once, while the first is never made room for again.
+#[tokio::test]
+async fn a_pool_host_that_overcommits_makes_room_for_the_next_job_at_once_after_two_minutes() {
+    let w = gcp_overcommitting_with_three_cf4g().await;
+    w.m.make_room_for(Some(Size::G6));
+    let (first, _) = waits(w.m.claim(Size::G6, None));
+    pass(&w.m, 121);
+    assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"), "2 min");
+    let (second, _) = waits(w.m.claim(Size::G6, None));
+    pass(&w.m, 1);
+    assert_eq!(
+        w.m.snapshot().room(Size::G2).why,
+        Some("making-room"),
+        "room is made for the second at once"
+    );
+    pass(&w.m, 120);
+    assert_ne!(
+        w.m.snapshot().room(Size::G2).why,
+        Some("making-room"),
+        "and for two minutes too"
+    );
+    w.m.withdraw(second);
+    w.m.withdraw(first);
+}
