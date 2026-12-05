@@ -369,6 +369,11 @@ pub struct Status {
     /// What one more machine of each size meets now. Left out by a Runner that does not say it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sizes: Vec<SizeStatus>,
+    /// The machines the host keeps for deploy jobs (`deploy_reserve`), one entry a deploy label that keeps any:
+    /// while they are kept, the other sizes' `why` is `kept-for-deploys` where only they keep one more out. Left out
+    /// while none is kept, and by a Runner from before them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deploy_reserve: Vec<DeployReserve>,
     /// The kinds of [`Command`] this Runner does, so that the console offers no other. Left out by a Runner from
     /// before it said them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -414,7 +419,8 @@ pub struct SizeStatus {
     /// How many more fit now; -1 for a size the host never runs.
     pub free: i64,
     /// Why none fits, while none does: `never`, `memory`, `full`, `cpus`, `assigned-first`, `making-room` (room is
-    /// made for a larger size), or why the host is closed (`paused`, `calming` and the like).
+    /// made for a larger size), `kept-for-deploys` (only the machines kept for deploys keep it out), or why the host
+    /// is closed (`paused`, `calming` and the like).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// For `memory`, and `full` for memory its own machines hold (not the cap): the memory the host must have available
@@ -424,6 +430,18 @@ pub struct SizeStatus {
     /// And how much of it it lacks now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_bytes: Option<u64>,
+}
+
+/// The machines of one deploy label a host keeps for deploy jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployReserve {
+    /// The deploy label, such as `cf-deploy-4g`.
+    pub size: String,
+    /// How many machines of it are kept.
+    pub kept: u32,
+    /// How many of them no deploy job holds now.
+    pub free: u32,
 }
 
 /// A power source reading.

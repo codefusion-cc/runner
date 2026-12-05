@@ -261,6 +261,23 @@ impl SettingsFile for ConfigFile {
     }
 }
 
+/// What this host serves, from its file.
+pub(crate) fn serve_policy(config: &Config) -> ServePolicy {
+    ServePolicy {
+        repos: config.repos.clone(),
+        public_repos: config.public_repos.clone(),
+        docker_repos: config.docker_repos.clone(),
+        docker_max_jobs: config.docker_max_jobs,
+        host_labels: config.labels.clone(),
+        only_labels: config.only_labels.clone(),
+        first_labels: config.first_labels.clone(),
+        deploy_sets: config.serves_deploys(),
+        trusted: config.trusted_policy(),
+        macos: config.macos.as_ref().map(crate::config::MacOsConfig::settings),
+        job_disks: config.job_disks(),
+    }
+}
+
 /// A name for one version of a file's bytes, within one Runner's life.
 fn version_of(bytes: &[u8]) -> String {
     use std::hash::{Hash as _, Hasher as _};
@@ -317,18 +334,7 @@ fn service(
         mode: config.mode(),
         sandbox: (config.sandbox, config.engine.clone()),
         limits: config.limits(),
-        policy: ServePolicy {
-            repos: config.repos.clone(),
-            public_repos: config.public_repos.clone(),
-            docker_repos: config.docker_repos.clone(),
-            docker_max_jobs: config.docker_max_jobs,
-            host_labels: config.labels.clone(),
-            only_labels: config.only_labels.clone(),
-            first_labels: config.first_labels.clone(),
-            trusted: config.trusted_policy(),
-            macos: config.macos.as_ref().map(crate::config::MacOsConfig::settings),
-            job_disks: config.job_disks(),
-        },
+        policy: serve_policy(config),
         console: console(config)?,
         stand_in: None,
         updates,
@@ -854,8 +860,19 @@ fn room_line(facts: HostFacts, settings: &Settings, whose: &str, when: &str) -> 
     } else {
         String::new()
     };
+    let kept: Vec<String> = Size::DEPLOY
+        .into_iter()
+        .zip(settings.deploy_reserve)
+        .filter(|(_, count)| *count > 0)
+        .map(|(size, count)| format!("{count} {}", size.label()))
+        .collect();
+    let kept = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("; kept for deploys: {}", kept.join(", "))
+    };
     format!(
-        "{} and {} cores, {whose}: {} and {} CPUs for machines{overcommit}{ci}{when}; {}; {} cf-4g side by side",
+        "{} and {} cores, {whose}: {} and {} CPUs for machines{overcommit}{ci}{when}; {}; {} cf-4g side by side{kept}",
         gib(facts.total_bytes),
         facts.cores,
         gib(settings.away.cap_bytes),

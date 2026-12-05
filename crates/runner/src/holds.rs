@@ -476,6 +476,7 @@ mod tests {
                 .collect(),
             coming,
             sizes: vec![],
+            kept_for_deploys: vec![],
         }
     }
 

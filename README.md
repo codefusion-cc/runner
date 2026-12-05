@@ -326,6 +326,38 @@ it offers macOS jobs.
 `uninstall` stops the agent and every machine, removes every scale set and registration at GitHub and says what it
 could not remove; `--leave` also tells the console the Mac is gone, `--purge` deletes the state folder with its images.
 
+### Deploy jobs
+
+Two size labels are for deploys: `cf-deploy` (a `cf-2g` machine) and `cf-deploy-4g` (a `cf-4g` machine, with a
+host's `vcpus` for `cf-4g`). A deploy job runs in a machine of its own, as any job does, and it goes first: before
+every job in line but those of `first_labels`, and a job of another size that waits never holds the host against a
+deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host as a
+job put first does. Its scale set offers room before the others' once the Runner has read that a deploy is queued.
+Until then its offer costs the other sets no room, so a repository whose queue is not read, or cannot be, is always
+offered up to one machine more than there is room for: a deploy and another job assigned at once leave one waiting.
+
+Every shared host whose jobs run in machines, and that `only_labels` keeps for no other labels, serves both labels for
+every private repository it serves, whether a workflow names them yet or not. A public repository gets neither: a
+fork's pull request could name them and go ahead of every job. Its workflows or queue naming one is a problem line in
+the report, and a fork's queued deploy job counts for nothing. A repository that turns public loses its deploy sets at
+the next look. A container host (`"sandbox": "container"`) and a trusted host serve neither, even when a workflow
+names one: a deploy job holds deploy tokens, so it never runs beside the host's kernel. An idle deploy set costs a
+host, per repository, two more scale sets, each with a session and a long poll held open, and no REST call: the queue
+is read once per repository.
+
+A workflow moves a job onto them through a repository variable that falls back to today's label, so nothing waits for
+a host while the fleet updates:
+
+```yaml
+runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'cf-2g' }}
+```
+
+Set `CI_RUNNER_DEPLOY` to `cf-deploy` only once every host runs a Runner that knows the labels. A job on a label no host
+serves waits at GitHub, and an older Runner reads `cf-deploy` as a host label it does not have.
+
+Jobs of the trusted runner group (production deploys, npm publish) stay where they are: these labels change nothing
+for them, and no host serves a runner group or trust level it does not serve today.
+
 ## Run it on Linux
 
 On Linux (arm64 or x86_64, KVM, systemd, cgroup v2; Debian 12 and Ubuntu 24.04 are known to work) the Runner is a unit of the
@@ -441,6 +473,22 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
   host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before
   going back to one.
+- `deploy_reserve` (`{"cf-deploy-4g": 1}`, off when empty or left out): machines kept for deploy jobs. Their memory
+  and vCPUs count as taken for every other job, which waits with `kept-for-deploys` when only they are in its way; a
+  size they always keep out is not offered at all. A running deploy books a kept machine first. A `cf-deploy` may use a
+  kept `cf-deploy-4g` machine, and the rest of it stays kept; a `cf-deploy-4g` never counts on a kept `cf-deploy`. Kept
+  vCPUs count as machines about to start on a host that overcommits its CPUs, and kept machines count against
+  `max_machines`. Counts go from 0 to 8. A reserve the host could never hold at once is refused at start with the
+  numbers, and so is one beside which a size the host runs would never fit, or that leaves no machine for other jobs.
+  A container host or a trusted host refuses it. The console's sizes and `status` name the kept machines and how many
+  are free. A full host whose only room is a kept machine reads GitHub's queue every 10 minutes, not every minute: a
+  deploy goes to its set's polls without a read, but one of labels no workflow on main names, or one GitHub holds
+  back, needs one. Still missing: the console's `settings` command does not set it.
+
+  The way back: an older Runner refuses a file that names `deploy_reserve`, and it cannot read a deploy machine's
+  record, so it would kill a deploy that runs. The console's `update-to` never installs a commit older than the running
+  one, and every update waits for all machines to end first, deploys too. To go back by hand: take `deploy_reserve`
+  out of the host file, pause the host and let its deploy jobs end, then install the older build.
 
 ## Build and try it
 

@@ -68,7 +68,12 @@ struct Rig {
     pump: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<()>, Arc<AtomicUsize>)>,
     /// The pump's pause between rounds: a loaded Mac's rounds are slower ([`Rig::slow_rounds`]).
     round_pause: Duration,
+    /// What the Runner's configuration holds beyond [`parts_with`]'s, for every start ([`Rig::configure`]).
+    tweak: Tweak,
 }
+
+/// A change to the Runner's configuration that each of its starts makes.
+type Tweak = Arc<dyn Fn(&mut ServiceConfig) + Send + Sync>;
 
 /// The rounds of the Runner within which [`Rig::settles`] wants what it waits for: on an idle Mac a round takes some
 /// 20 ms and the slowest wait some 30 rounds. A loaded Mac makes each round slower, not more of them needed.
@@ -236,9 +241,39 @@ impl Rig {
             update_limit,
             pump: None,
             round_pause: ROUND_PAUSE,
+            tweak: Arc::new(|_| {}),
         };
         rig.pump();
         rig
+    }
+
+    /// The Runner starts again at once with `tweak` on its configuration, as at every later start.
+    async fn configure(&mut self, tweak: impl Fn(&mut ServiceConfig) + Send + Sync + 'static) {
+        self.stop_pump().await;
+        self.tweak = Arc::new(tweak);
+        self.service = Arc::new(self.made_service());
+        self.pump();
+    }
+
+    /// The Runner's service as it starts now, with its configuration's [`Rig::tweak`].
+    fn made_service(&self) -> TestService {
+        let tweak = self.tweak.clone();
+        service_with(
+            &self.github,
+            &self.console,
+            &self.parts,
+            &self.machines,
+            &self.token,
+            &self.battery,
+            (
+                &self.outbox,
+                Some(&self.updates),
+                &self.settings,
+                self.folder.path(),
+                self.update_limit,
+            ),
+            move |config| tweak(config),
+        )
     }
 
     fn pump(&mut self) {
@@ -280,18 +315,37 @@ impl Rig {
                 last = (now, std::time::Instant::now());
             }
             let passed = now - first;
-            assert!(
-                passed < ROUNDS && last.1.elapsed() < ROUND_STALL,
+            if passed < ROUNDS && last.1.elapsed() < ROUND_STALL {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let status = self
+                .console
+                .reports()
+                .last()
+                .map_or(Value::Null, |report| report["status"].clone());
+            let sets: Vec<String> = self
+                .github
+                .scale_sets()
+                .into_iter()
+                .map(|set| {
+                    format!(
+                        "{:?} session {} capacity {:?} assigned {}",
+                        set.labels, set.has_session, set.capacity, set.assigned
+                    )
+                })
+                .collect();
+            panic!(
                 "gave up waiting for {what}: {passed} rounds of the Runner in {:.1?} went by without it, the last \
-                 {:.1?} ago; the console last heard the reason {}",
+                 {:.1?} ago; the console last heard the reason {}, the jobs waiting {}, the sizes {}; GitHub's scale \
+                 sets {sets:?}, its jobs {:?}",
                 began.elapsed(),
                 last.1.elapsed(),
-                self.console
-                    .reports()
-                    .last()
-                    .map_or(Value::Null, |report| report["status"]["reason"].clone()),
+                status["reason"],
+                status["waiting"],
+                status["sizes"],
+                self.github.jobs(),
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -371,21 +425,7 @@ impl Rig {
             OutboxReports(self.outbox.clone()),
         )));
         self.machines = self.parts.restored(host);
-        self.service = Arc::new(service(
-            &self.github,
-            &self.console,
-            &self.parts,
-            &self.machines,
-            &self.token,
-            &self.battery,
-            (
-                &self.outbox,
-                Some(&self.updates),
-                &self.settings,
-                self.folder.path(),
-                self.update_limit,
-            ),
-        ));
+        self.service = Arc::new(self.made_service());
         pass(&self.machines, 61);
     }
 
@@ -414,9 +454,14 @@ impl Rig {
 
     /// Queues a job once the Mac's last two polls offered room, so GitHub hands it over at once.
     async fn queue(&self) -> i64 {
-        self.settles("the Mac to offer room", || self.github.offers_room(REPO))
-            .await;
-        self.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build")
+        // GitHub hands a job out when it is queued, and then only at its own looks: the set it may go to must offer
+        // room first, not only another set of the repository, such as its deploy sets.
+        let labels = ["self-hosted", "cf-2g"];
+        self.settles("the Mac to offer room", || {
+            self.github.offers_room_to(REPO, &labels)
+        })
+        .await;
+        self.github.queue_job(REPO, &labels, "build")
     }
 
     /// The Actions runners whose machine stands.
@@ -2425,27 +2470,11 @@ async fn a_job_put_first_gets_a_machine_beside_a_full_host_while_the_repositorie
 /// A host with two slots and `cf-ops` put first, or no label when `first` is false, both slots taken by jobs that
 /// run, and a hosts workflow that asks for `[cf-2g, cf-ops]`. Says the two that run.
 async fn full_with_ops(rig: &mut Rig, first: bool) -> [String; 2] {
-    rig.stop_pump().await;
-    rig.service = Arc::new(service_with(
-        &rig.github,
-        &rig.console,
-        &rig.parts,
-        &rig.machines,
-        &rig.token,
-        &rig.battery,
-        (
-            &rig.outbox,
-            Some(&rig.updates),
-            &rig.settings,
-            rig.folder.path(),
-            rig.update_limit,
-        ),
-        |config| {
-            config.policy.host_labels = vec!["cf-macos".into(), "cf-ops".into()];
-            config.policy.first_labels = if first { vec!["cf-ops".into()] } else { vec![] };
-        },
-    ));
-    rig.pump();
+    rig.configure(move |config| {
+        config.policy.host_labels = vec!["cf-macos".into(), "cf-ops".into()];
+        config.policy.first_labels = if first { vec!["cf-ops".into()] } else { vec![] };
+    })
+    .await;
     rig.service.discover().await;
     let others = [rig.job_running().await, rig.job_running().await];
     rig.github.set_workflow(
@@ -2454,6 +2483,409 @@ async fn full_with_ops(rig: &mut Rig, first: bool) -> [String; 2] {
         "on: push\njobs:\n  plan:\n    runs-on: [cf-2g, cf-ops]\n    steps: []\n",
     );
     others
+}
+
+/// The name this host gives the scale set of [`REPO`] for `labels`.
+fn set_name(labels: &[&str]) -> String {
+    cf_daemon::names::scale_set_name(MACHINE, REPO, &cf_workflows::LabelSet::new(labels))
+}
+
+/// The scale sets GitHub has, as `(name, labels)`, by name.
+fn sets_at_github(rig: &Rig) -> Vec<(String, Vec<String>)> {
+    let mut sets: Vec<(String, Vec<String>)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|set| (set.name, set.labels))
+        .collect();
+    sets.sort();
+    sets
+}
+
+/// The scale sets the Runner serves, by name.
+fn served(rig: &Rig) -> Vec<String> {
+    let mut names: Vec<String> = rig.service.sets().into_iter().map(|set| set.name).collect();
+    names.sort();
+    names
+}
+
+/// The sets of [`REPO`] on a host that serves deploys, whose one workflow names no deploy label: `(name, labels)`.
+fn with_deploys() -> Vec<(String, Vec<String>)> {
+    let mut sets: Vec<(String, Vec<String>)> = [
+        vec!["cf-2g", "self-hosted"],
+        vec!["cf-deploy"],
+        vec!["cf-deploy-4g"],
+    ]
+    .into_iter()
+    .map(|labels| (set_name(&labels), labels.into_iter().map(String::from).collect()))
+    .collect();
+    sets.sort();
+    sets
+}
+
+async fn sessions_for(rig: &Rig, count: usize) {
+    rig.settles("a session for every scale set", || {
+        let sets = rig.github.scale_sets();
+        sets.len() == count && sets.iter().all(|set| set.has_session)
+    })
+    .await;
+}
+
+/// `deploy_sets` on: every served repository gets `[cf-deploy]` and `[cf-deploy-4g]` though no workflow names them,
+/// so that they stand before a workflow moves its deploys onto them. Off, the default, none is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_serves_deploys_gives_a_repository_both_deploy_sets_unasked_and_one_that_does_not_none() {
+    for deploy_sets in [true, false] {
+        let mut rig = Rig::new(2).await;
+        rig.configure(move |config| config.policy.deploy_sets = deploy_sets)
+            .await;
+        rig.service.discover().await;
+        let want = if deploy_sets {
+            with_deploys()
+        } else {
+            vec![(
+                set_name(&["cf-2g", "self-hosted"]),
+                vec!["cf-2g".into(), "self-hosted".into()],
+            )]
+        };
+        sessions_for(&rig, want.len()).await;
+        assert_eq!(sets_at_github(&rig), want, "deploy_sets={deploy_sets}");
+        assert_eq!(
+            served(&rig),
+            want.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+            "deploy_sets={deploy_sets}"
+        );
+        let sizes: Vec<Value> = rig.report()["status"]["sizes"]
+            .as_array()
+            .expect("sizes")
+            .iter()
+            .map(|size| size["size"].clone())
+            .collect();
+        let mut labels = vec!["cf-2g", "cf-4g", "cf-6g", "cf-8g"];
+        if deploy_sets {
+            labels.extend(["cf-deploy", "cf-deploy-4g"]);
+        }
+        assert_eq!(sizes, labels.into_iter().map(Value::from).collect::<Vec<_>>());
+    }
+}
+
+/// A container host (`deploy_sets` off, kept for `cf-container`) neither makes nor serves a deploy set, not even
+/// `[cf-deploy, cf-container]` that a workflow names and that its labels would otherwise take: a deploy job holds
+/// deploy tokens and runs in a machine of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_container_host_makes_and_serves_no_deploy_set_even_one_a_workflow_names_for_it() {
+    let mut rig = Rig::new(2).await;
+    rig.github.set_workflow(
+        REPO,
+        "deploy.yml",
+        "on: push\njobs:\n  deploy:\n    runs-on: [cf-deploy, cf-container]\n    steps: []\n  big:\n    runs-on: [cf-deploy-4g, cf-container]\n    steps: []\n  test:\n    runs-on: [cf-2g, cf-container]\n    steps: []\n",
+    );
+    rig.configure(|config| {
+        config.policy.deploy_sets = false;
+        config.policy.host_labels = vec!["cf-container".into()];
+        config.policy.only_labels = vec!["cf-container".into()];
+    })
+    .await;
+    let (survey, problems) = rig.service.survey().await;
+    assert_eq!(survey, ["org/app: [cf-2g, cf-container] as cf-2g"]);
+    assert_eq!(problems, Vec::<String>::new());
+    rig.service.discover().await;
+    sessions_for(&rig, 1).await;
+    let test = set_name(&["cf-2g", "cf-container"]);
+    assert_eq!(
+        sets_at_github(&rig),
+        [(test.clone(), vec!["cf-2g".into(), "cf-container".into()])]
+    );
+    assert_eq!(served(&rig), [test]);
+    // A deploy job queued all the same is left to the hosts that serve deploys.
+    let deploy = rig
+        .github
+        .queue_job(REPO, &["cf-deploy", "cf-container"], "deploy");
+    rig.service.discover().await;
+    let from = rig.rounds();
+    rig.settles("10 rounds", || rig.rounds() >= from + 10).await;
+    assert_eq!(rig.github.job_state(deploy), Some(JobState::Available));
+    assert_eq!(rig.github.scale_sets().len(), 1, "no set made for it");
+    assert_eq!(rig.standing(), Vec::<String>::new());
+}
+
+/// A Runner started again while the rate limit is used up serves the deploy sets GitHub has of it beside the others,
+/// though no workflow could be read; started so with `deploy_sets` off, it serves none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_while_the_limit_is_used_up_serves_its_deploy_sets_only_while_it_serves_deploys()
+ {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    let before: Vec<(i64, String)> = {
+        let mut sets: Vec<(i64, String)> = rig
+            .github
+            .scale_sets()
+            .into_iter()
+            .map(|set| (set.id, set.name))
+            .collect();
+        sets.sort();
+        sets
+    };
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    let names: Vec<String> = with_deploys().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(served(&rig), names);
+    sessions_for(&rig, 3).await;
+    let mut after: Vec<(i64, String)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|set| (set.id, set.name))
+        .collect();
+    after.sort();
+    assert_eq!(after, before, "the same scale sets, none made or deleted");
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|e| e.contains("org/app: its workflows could not be read")),
+        "still said"
+    );
+
+    // Started again so with deploy_sets off: the deploy sets GitHub has of it are not served.
+    rig.tweak = Arc::new(|config| config.policy.deploy_sets = false);
+    rig.restart().await;
+    rig.service.discover().await;
+    assert_eq!(served(&rig), [set_name(&["cf-2g", "self-hosted"])]);
+}
+
+/// The labels of each set the Runner serves of `repo`, sorted.
+fn labels_served(rig: &Rig, repo: &str) -> Vec<Vec<String>> {
+    let mut sets: Vec<Vec<String>> = rig
+        .service
+        .sets()
+        .into_iter()
+        .filter(|set| set.repo == repo)
+        .map(|set| set.labels)
+        .collect();
+    sets.sort();
+    sets
+}
+
+/// [`labels_served`] of a repository served without its deploy sets: the one set of [`WORKFLOW`].
+fn build_only() -> Vec<Vec<String>> {
+    vec![vec!["cf-2g".to_string(), "self-hosted".into()]]
+}
+
+const DEPLOY_WORKFLOW: &str = "on: push\njobs:\n  deploy:\n    runs-on: cf-deploy\n    steps: []\n";
+
+/// What the report says of a public repository that names a deploy label.
+const PUBLIC_DEPLOYS: &str = "org/open: deploy jobs run for private repositories only";
+
+/// A public repository gets no deploy set: a fork's pull request could name one and go before every other job.
+/// One whose workflows name a deploy label is told so in the report, and so is one with a deploy job queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_repository_gets_no_deploy_set_and_one_that_names_a_deploy_label_is_told() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, false);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.github.set_workflow(OPEN, "deploy.yml", DEPLOY_WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 4).await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    assert_eq!(labels_served(&rig, REPO).len(), 3, "the private one has both");
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_DEPLOYS).count(), 1, "{error}");
+
+    // No workflow names one now, but a deploy job is queued there by a branch of its own.
+    rig.github.set_workflow(OPEN, "deploy.yml", WORKFLOW);
+    under_way_elsewhere(&rig, OPEN, &["cf-deploy-4g"]);
+    rig.service.discover().await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_DEPLOYS).count(), 1, "{error}");
+}
+
+/// A fork's queued deploy job puts no deploy set first, not even on a private repository: only the repository's own
+/// deploys do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forks_queued_deploy_job_makes_no_demand() {
+    let mut rig = Rig::new(2).await;
+    // Queued before the sets stand, so GitHub hands them to none: they wait in the queue.
+    let fork = rig
+        .github
+        .queue_job_at(REPO, &["cf-deploy"], "deploy", "refs/pull/7/merge");
+    rig.github.from_fork(fork);
+    rig.github
+        .queue_job_at(REPO, &["cf-deploy-4g"], "deploy", "refs/pull/8/merge");
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    rig.service.look_at_queue().await;
+    let key = |label: &str| {
+        let set = rig
+            .github
+            .scale_sets()
+            .into_iter()
+            .find(|set| set.labels == [label])
+            .expect("the deploy set");
+        (REPO.to_string(), set.id)
+    };
+    assert_eq!(rig.machines.queued(&key("cf-deploy")), Some(false), "the fork's");
+    assert_eq!(
+        rig.machines.queued(&key("cf-deploy-4g")),
+        Some(true),
+        "the branch's"
+    );
+}
+
+/// A repository that turns public loses its deploy sets at the next look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_that_turns_public_loses_its_deploy_sets_at_the_next_look() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 6).await;
+    assert_eq!(labels_served(&rig, OPEN).len(), 3);
+    rig.github.set_private(OPEN, false);
+    rig.service.discover().await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+}
+
+/// Started again while a repository that turned public cannot be read, the Runner serves the deploy sets GitHub
+/// still has of it no more than a fresh look would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_serves_no_deploy_set_of_a_repository_that_turned_public() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 6).await;
+    rig.github.set_private(OPEN, false);
+    rig.tweak = Arc::new(|config| config.policy.deploy_sets = true);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/open/contents", rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|e| e.contains("org/open: its workflows could not be read")),
+        "the standing path"
+    );
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+}
+
+/// One machine kept for deploys leaves a cf-2g no room on a host of two beside one that runs: the report says
+/// `kept-for-deploys` for it and how many kept machines a deploy holds, to the console and to the commands on the
+/// machine alike; a deploy then takes the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machines_kept_for_deploys_keep_a_cf_2g_out_and_the_reports_say_so() {
+    use cf_daemon::holds::{StatusKept, StatusSize, read_status, status_file};
+    let mut settings = settings_for(2);
+    settings.deploy_reserve = [1, 0];
+    // A cf-4g would never fit beside the kept cf-deploy, a reserve refused at start: this host runs none.
+    settings.vcpus[1] = settings.away.cpus + 1;
+    let mut rig = Rig::with_settings(settings).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    // No [cf-deploy-4g]: the host runs no cf-4g machine.
+    sessions_for(&rig, 2).await;
+    assert_eq!(
+        served(&rig),
+        [set_name(&["cf-2g", "self-hosted"]), set_name(&["cf-deploy"])]
+    );
+    let build = rig.job_running().await;
+    let report = rig.report();
+    assert_eq!(
+        report["status"]["sizes"],
+        json!([
+            {"size": "cf-2g", "free": 0, "why": "kept-for-deploys"},
+            {"size": "cf-4g", "free": -1, "why": "never"},
+            {"size": "cf-6g", "free": -1, "why": "never"},
+            {"size": "cf-8g", "free": -1, "why": "never"},
+            {"size": "cf-deploy", "free": 1},
+            {"size": "cf-deploy-4g", "free": -1, "why": "never"},
+        ])
+    );
+    assert_eq!(
+        report["status"]["deployReserve"],
+        json!([{"size": "cf-deploy", "kept": 1, "free": 1}])
+    );
+    let local = || read_status(&status_file(rig.folder.path())).expect("the local status");
+    rig.settles("the local status with the cf-2g that runs", || {
+        local().machines.len() == 1
+    })
+    .await;
+    let status = local();
+    assert_eq!(
+        status.sizes[0],
+        StatusSize {
+            size: "cf-2g".into(),
+            free: Some(0),
+            why: Some("kept-for-deploys".into()),
+        }
+    );
+    assert_eq!(
+        status.sizes[4],
+        StatusSize {
+            size: "cf-deploy".into(),
+            free: Some(1),
+            why: None,
+        }
+    );
+    assert_eq!(
+        status.kept_for_deploys,
+        [StatusKept {
+            size: "cf-deploy".into(),
+            kept: 1,
+            free: 1,
+        }]
+    );
+
+    // The kept machine is room the deploy set alone offers: GitHub would hand a cf-2g job queued now to nobody.
+    rig.settles("room for deploys alone", || {
+        rig.github.offers_room(REPO) && !rig.github.offers_room_to(REPO, &["self-hosted", "cf-2g"])
+    })
+    .await;
+    // Full but for the kept machine: only a deploy could start, and GitHub hands one to the deploy set's polls, so the
+    // queue is not read.
+    assert_eq!(rig.machines.room_now(), Some(false));
+    let before = queue_reads(&rig);
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert_eq!(queue_reads(&rig), before);
+
+    // A deploy comes: it takes the kept machine, and nothing is left for anyone.
+    let deploy = rig.github.queue_job(REPO, &["cf-deploy"], "deploy");
+    // Its set offers the kept machine, so GitHub hands it over as it is queued.
+    assert!(matches!(
+        rig.github.job_state(deploy),
+        Some(JobState::Acquired(_))
+    ));
+    rig.settles("a machine for the deploy", || rig.standing().len() == 2)
+        .await;
+    let runner = rig
+        .standing()
+        .into_iter()
+        .find(|runner| *runner != build)
+        .expect("the deploy's runner");
+    rig.github.start_job(&runner);
+    assert_eq!(rig.github.job_state(deploy), Some(JobState::Running(runner)));
+    let report = rig.report();
+    assert_eq!(
+        report["status"]["deployReserve"],
+        json!([{"size": "cf-deploy", "kept": 1, "free": 0}])
+    );
+    assert_eq!(
+        report["status"]["sizes"][0],
+        json!({"size": "cf-2g", "free": 0, "why": "full"})
+    );
+    assert_eq!(
+        report["status"]["sizes"][4],
+        json!({"size": "cf-deploy", "free": 0, "why": "full"})
+    );
 }
 
 /// A `[cf-2g, cf-ops]` job GitHub holds back while its scale set offers the room beyond the counts of a full host
@@ -8504,6 +8936,101 @@ async fn an_open_host_with_room_reads_the_queue_every_minute_as_before() {
     let reads = look_each_second(&rig, 600).await;
     assert_eq!(reads, (1..=10).map(|k| k * 60).collect::<Vec<_>>());
     assert_eq!(queue_reads(&rig), 11);
+}
+
+/// [`look_each_second`] on a host whose only room is the kept machine: the seconds the service's clock moved between
+/// each read and the one before, as it stamped them. The clock is the wall's plus the time the test moved it, so a
+/// slow machine's looks take part of a second each, and a read may come at the 599th look; it never comes less than
+/// ten minutes after the last read by that clock.
+async fn kept_reads(rig: &Rig, seconds: u64) -> Vec<Duration> {
+    let mut last = rig.service.queue_read_at().expect("read before");
+    let mut gaps = Vec::new();
+    for _ in 0..seconds {
+        if look_each_second(rig, 1).await.is_empty() {
+            continue;
+        }
+        let at = rig.service.queue_read_at().expect("a read");
+        let gap = at.duration_since(last).expect("later");
+        assert!(gap >= Duration::from_secs(600), "{gap:?} after the last read");
+        gaps.push(gap);
+        last = at;
+    }
+    gaps
+}
+
+/// A host serving [`REPO`] with its deploy sets that keeps one cf-deploy and runs no cf-4g, with a cf-2g job
+/// running: full but for the kept machine, which the deploy set alone offers.
+async fn full_but_for_the_kept_machine() -> Rig {
+    let mut settings = settings_for(2);
+    settings.deploy_reserve = [1, 0];
+    settings.vcpus[1] = settings.away.cpus + 1;
+    let mut rig = Rig::with_settings(settings).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 2).await;
+    rig.job_running().await;
+    rig.settles("room for deploys alone", || {
+        rig.github.offers_room(REPO) && !rig.github.offers_room_to(REPO, &["self-hosted", "cf-2g"])
+    })
+    .await;
+    assert_eq!(rig.machines.room_now(), Some(false));
+    rig
+}
+
+// added: a full host whose only room is the kept machine reads the queue every ten minutes, not every minute: a
+// deploy of labels no workflow on main names gets its set from that read, and runs in the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_machine_alone_reads_the_queue_every_ten_minutes_and_a_branchs_deploy_gets_its_set() {
+    let rig = full_but_for_the_kept_machine().await;
+    let before = queue_reads(&rig);
+    let reads = kept_reads(&rig, 1200).await;
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert_eq!(queue_reads(&rig), before + 2);
+
+    rig.github.queue_job_at(
+        REPO,
+        &["self-hosted", "cf-deploy", PR_LABEL],
+        "deploy",
+        "refs/heads/release",
+    );
+    assert_eq!(
+        kept_reads(&rig, 600).await.len(),
+        1,
+        "the next read, ten minutes after the last"
+    );
+    serving(&rig, PR_LABEL).await;
+    rig.settles("a machine for the branch's deploy", || {
+        rig.github.github_looks();
+        rig.standing().len() == 2
+    })
+    .await;
+}
+
+// added: a deploy GitHub holds back from a full host whose only room is the kept machine gets an Actions runner of its
+// own from the next read, ten minutes after the last, and it starts in the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_github_holds_back_from_the_kept_machine_gets_one_of_its_own_at_the_ten_minute_read() {
+    let rig = full_but_for_the_kept_machine().await;
+    let job = hold(&rig, &[&["cf-deploy"]]).await[0];
+    let deploy_runners = || {
+        rig.github
+            .plain_runners()
+            .into_iter()
+            .filter(|(_, _, labels)| labels.iter().any(|label| label == "cf-deploy"))
+            .count()
+    };
+    assert_eq!(kept_reads(&rig, 600).await.len(), 1, "one read in ten minutes");
+    rig.settles("an Actions runner of its own for the deploy", || {
+        deploy_runners() == 1
+    })
+    .await;
+    rig.settles("its machine beside the cf-2g job's", || rig.standing().len() == 2)
+        .await;
+    assert_eq!(
+        rig.github.job_state(job),
+        Some(JobState::Available),
+        "still GitHub's to hand out"
+    );
 }
 
 // added: a paused host reads nothing of the queue, by its looks or by a discovery, and says no job is held back.
