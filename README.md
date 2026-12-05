@@ -107,6 +107,11 @@ A configuration file says what the Mac is:
 - Optional: `first_labels` (`["cf-ops"]`): host labels whose jobs go first. A job that asks for one starts before
   every job in line and, when the host's slots are full, on one machine beyond `max_machines` and the memory and CPU
   caps. It never stops a running job and never takes the memory the Mac keeps for itself. `[]` turns it off.
+- Optional: `hold_seconds` (120; 0 to 300): how long a job GitHub assigned that cannot start yet holds the host.
+  Until then nothing starts past it and room is made for it; after, other jobs start beside it while it keeps its
+  place in line and starts first once room comes. 0 holds nothing; above 300, GitHub takes the job back anyway.
+  `codefusion-runner status` and the console's report (`waitingJobs`) name each job in line: its size, since when it
+  waits, what it lacks, and whether it holds the host.
 - Optional, for a host with a small disk, in GB of 2^30 bytes at the file system of `state_dir`: `disk_hold_gb` (no
   job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped, and no job
   starts even when what the system would free meets the hold; 5, and never above `disk_hold_gb`, which lowers it when
@@ -432,9 +437,8 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   the CPUs CI may use: on 8 CPUs a 2-vCPU machine starts up to 77% busy and a 4-vCPU one up to 65%. Otherwise it
   waits, and the console's sizes say `cpus-busy`. On such a host a job GitHub assigned that waits only for CPUs, its
   memory there, does not stop other sizes from starting, as long as they leave it that memory; it starts the moment
-  the cores let it, before anything newer. A job that waits for memory holds the host as on any other, but for 2
-  minutes at most: then other sizes start beside it, while it keeps its place in line and starts here once room comes,
-  unless GitHub hands it elsewhere first. No running job is ever stopped for CPU. The cost: jobs
+  the cores let it, before anything newer. A job that waits for memory holds the host as on any other, for
+  `hold_seconds` at most. No running job is ever stopped for CPU. The cost: jobs
   on a fuller host run slower, and timing-sensitive tests may fail; setting 100 brings back the behavior before the
   overcommit. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
   and a trusted host refuse it. The report carries the value in force as `cpuOvercommitPercent` (100 where it is off).
