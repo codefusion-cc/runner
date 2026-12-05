@@ -430,9 +430,10 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   vCPU of that machine and of the machines started in those 10 seconds counted busy, stay within 75% of the CPUs CI
   may use; otherwise it waits, and the console's sizes say `cpus-busy`. No running job is ever stopped for
   CPU. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
-  and a trusted host refuse it. Still missing: the console's `settings` command does not set it, heimforge's host
-  inventory does not carry it, and it has not been measured on real hosts. An older Runner refuses a file that names
-  it, so take it out before going back to one.
+  and a trusted host refuse it. Still missing: the console's `settings` command does not set it and its pages show
+  `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
+  host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before
+  going back to one.
 
 ## Build and try it
 
