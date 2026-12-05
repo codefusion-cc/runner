@@ -519,16 +519,26 @@ impl GitHubApp {
 
     /// Lists the repositories an installation gives the App.
     pub async fn repositories(&self, installation: i64) -> Result<Vec<Repo>, Error> {
+        Ok(self.repositories_dated(installation).await?.0)
+    }
+
+    /// [`GitHubApp::repositories`], with GitHub's clock when it answered the first page (its `Date`, seconds since
+    /// 1970), when the answer had one.
+    pub async fn repositories_dated(&self, installation: i64) -> Result<(Vec<Repo>, Option<i64>), Error> {
         #[derive(Deserialize)]
         struct Page {
             repositories: Vec<Repo>,
         }
         let mut all = vec![];
         let first = "/installation/repositories?per_page=100";
-        for page in self.pages(installation, None, first, (first, 0)).await? {
+        let pages = self.pages(installation, None, first, (first, 0)).await?;
+        let dated = pages
+            .first()
+            .and_then(|page| crate::http::server_time(&page.headers));
+        for page in pages {
             all.extend(decode::<Page>("repositories", &page)?.repositories);
         }
-        Ok(all)
+        Ok((all, dated))
     }
 
     /// The workflow files on the repository's default branch by file name; none when it has no `.github/workflows`

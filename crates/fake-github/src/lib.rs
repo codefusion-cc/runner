@@ -14,5 +14,7 @@ mod github;
 pub mod httpd;
 mod keys;
 
-pub use github::{CONSOLE_MARK, FakeGithub, JobState, Logged, Options, ScaleSetInfo, TAKE_BACK_AFTER};
+pub use github::{
+    CONSOLE_MARK, FakeGithub, JobState, Logged, Options, ScaleSetInfo, TAKE_BACK_AFTER, http_date,
+};
 pub use keys::{TestKey, test_key};

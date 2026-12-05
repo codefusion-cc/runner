@@ -101,6 +101,10 @@ pub struct LocalStatus {
     pub coming: usize,
     /// How many more machines of each size fit now; none for a size the host never runs.
     pub sizes: Vec<StatusSize>,
+    /// What keeps the repositories served from being GitHub's word of now, when something does: a list kept from
+    /// before the start, while GitHub's rate limit is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
 }
 
 impl LocalStatus {

@@ -52,10 +52,106 @@ pub fn replace_private_as(path: &Path, bytes: &[u8], mode: u32) -> std::io::Resu
     written
 }
 
+/// Reads back a file [`replace_private`] wrote: none when there is none, and an error (`InvalidData`, saying why)
+/// for anything this user alone could not have put there. The file is opened once and checked through that handle:
+/// a link is not followed, and it must be a plain file this user owns that nobody else may read or change (no bit of
+/// 0077), of at most `max` bytes.
+pub fn read_private(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let refused = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        // No wait on a FIFO in its place: it is opened at once, and refused as no plain file.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(refused("not a plain file".into()));
+    }
+    // SAFETY: geteuid takes nothing and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != me {
+        return Err(refused(format!(
+            "owned by user {}, not by this user ({me})",
+            meta.uid()
+        )));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(refused(format!(
+            "mode {:o}: others may read or change it",
+            meta.mode() & 0o777
+        )));
+    }
+    if meta.len() > max {
+        return Err(refused(format!("{} bytes, more than {max}", meta.len())));
+    }
+    let mut bytes = Vec::new();
+    // Bounded again as it is read: the file may grow after its size was looked at.
+    std::io::Read::by_ref(&mut file)
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(refused(format!("more than {max} bytes")));
+    }
+    Ok(Some(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn read_private_reads_back_what_replace_private_wrote_and_nothing_looser() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("state.json");
+        assert_eq!(read_private(&path, 16).expect("none"), None, "no file");
+        replace_private(&path, b"0123456789").expect("write");
+        assert_eq!(
+            read_private(&path, 10).expect("read").as_deref(),
+            Some(&b"0123456789"[..])
+        );
+        let kind = |path: &Path, max| read_private(path, max).map_err(|e| e.kind());
+        assert_eq!(
+            kind(&path, 9),
+            Err(std::io::ErrorKind::InvalidData),
+            "over the bound"
+        );
+        for mode in [0o644, 0o640, 0o604, 0o620, 0o602] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            assert_eq!(kind(&path, 16), Err(std::io::ErrorKind::InvalidData), "{mode:o}");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link).expect("link");
+        assert!(read_private(&link, 16).is_err(), "a link is not followed");
+        assert!(read_private(dir.path(), 16).is_err(), "a folder");
+    }
+
+    #[test]
+    fn a_fifo_in_its_place_is_refused_not_waited_on() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("fifo.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_private(&p, 16).map_err(|e| e.kind()));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        assert!(got.is_ok(), "read_private blocked on a FIFO");
+        assert_eq!(got.expect("answered"), Err(std::io::ErrorKind::InvalidData));
+    }
 
     #[test]
     fn the_file_is_this_users_alone_and_replaces_the_old_one_whole() {

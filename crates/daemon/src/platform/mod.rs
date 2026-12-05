@@ -324,6 +324,7 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
         status: Some(crate::holds::status_file(state)),
         settings: setup.settings,
         held_key: setup.held_key,
+        github_cache: Some(state.join(crate::github_cache::FILE)),
     });
     Ok((machines, service))
 }

@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
 use crate::first::{self, First};
+use crate::github_cache::Kept;
 use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
 use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
@@ -273,6 +274,9 @@ struct Read {
     problems: Vec<String>,
     /// The repositories this Mac serves, with the installation that gives each.
     repos: Vec<(Repo, i64)>,
+    /// The installations whose repositories come from the list kept on disk ([`crate::github_cache`]), with when it
+    /// was read: no later look stands on them as on a list it read.
+    kept: BTreeMap<i64, SystemTime>,
 }
 
 /// One look's reading of the jobs GitHub has queued: the sets this host would serve for them that main does not
@@ -364,6 +368,9 @@ pub struct ServiceParts<H, V> {
     /// The Runners App's key the host still holds, until the console's scale set calls answered it; none on a host
     /// that goes through the console alone. `app` signs with it too.
     pub held_key: Option<HeldKey>,
+    /// Where the installations' lists of repositories are kept across starts ([`crate::github_cache`]); none to
+    /// keep them in memory only.
+    pub github_cache: Option<PathBuf>,
 }
 
 struct Shared<H, V> {
@@ -392,6 +399,15 @@ struct Shared<H, V> {
     queue_looks: Mutex<QueueLooks>,
     /// The installations GitHub refused for its rate limit, whose calls wait for its reset.
     limits: Mutex<Limits>,
+    /// The installations' lists of repositories as last read, kept across starts.
+    kept: Kept,
+    /// What GitHub answered about the repositories of a kept list when asked with no token.
+    strangers: Mutex<Strangers>,
+    /// GitHub's clock less this host's, in seconds, by the last answer that carried a `Date`: the age of a kept list
+    /// is measured on GitHub's clock also when a refusal has none (a dropped connection, the console out of reach).
+    github_offset: Mutex<Option<i64>>,
+    /// What the last look said of the kept lists it served from, for the status on the machine.
+    kept_said: Mutex<Option<String>>,
     results: Mutex<Vec<CommandResult>>,
     /// Registrations GitHub would not remove, and when each is tried again.
     refused: Mutex<BTreeMap<String, Instant>>,
@@ -678,6 +694,61 @@ fn held_back(what: &str, limit: &Limit) -> String {
     )
 }
 
+/// GitHub's clock at `now`: the `Date` of its `refusal`, which came at `at` by this host's clock, moved on by the time
+/// since. When the refusal had none, this host's clock moved by `offset`, GitHub's clock less this host's by the last
+/// answer that had one; this host's clock alone when none had.
+fn github_now(refusal: &cf_ghapp::Error, at: SystemTime, now: SystemTime, offset: Option<i64>) -> SystemTime {
+    match refusal.server_time() {
+        Some(then) => crate::time_of(then.saturating_add(secs(now).saturating_sub(secs(at)))),
+        None => crate::time_of(secs(now).saturating_add(offset.unwrap_or(0))),
+    }
+}
+
+/// Why a kept list read at `read_at` no longer starts anything at GitHub's `now`: its age, or a date after `now`.
+fn past_its_age(read_at: SystemTime, now: SystemTime) -> String {
+    if now < read_at {
+        "is dated after GitHub's now".into()
+    } else {
+        format!(
+            "is older than {} minutes",
+            crate::github_cache::KEPT_FOR.as_secs() / 60
+        )
+    }
+}
+
+/// A moment as a person reads it within the hour: `17:02Z`.
+pub fn clock_time(seconds: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(seconds)
+        .map(|at| format!("{:02}:{:02}Z", at.hour(), at.minute()))
+        .unwrap_or_else(|_| "00:00Z".to_string())
+}
+
+/// What GitHub answered when asked with no token ([`Service::still_private`]).
+#[derive(Debug, Default)]
+struct Strangers {
+    /// Whether each repository of a kept list was public when last asked, and when.
+    answers: BTreeMap<String, (bool, SystemTime)>,
+    /// Until when the address's limit for such calls holds further questions back, once it refused one.
+    until: Option<SystemTime>,
+    /// Until when each repository whose question failed otherwise is not asked again.
+    failed: BTreeMap<String, SystemTime>,
+}
+
+/// How long a repository's visibility, asked of GitHub with no token, stands for a kept list
+/// ([`Service::still_private`]).
+const VISIBILITY_KEEP: Duration = Duration::from_secs(30 * 60);
+
+/// The most repositories one look asks the visibility of: GitHub allows an address 60 calls an hour with no token,
+/// and the Runner's updates ask for releases on the same allowance.
+const VISIBILITY_ASKS: usize = 10;
+
+/// How long a repository whose visibility question failed, for anything but the limit, waits to be asked again when
+/// GitHub named no wait: its repository is not served meanwhile.
+const VISIBILITY_FAILED_HOLD: Duration = Duration::from_secs(5 * 60);
+
+/// How long one such question may take.
+const VISIBILITY_WAIT: Duration = Duration::from_secs(10);
+
 /// A moment as the console reads it.
 pub fn iso(seconds: i64) -> String {
     OffsetDateTime::from_unix_timestamp(seconds)
@@ -825,6 +896,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         // Before any listener opens: a host the console paused, or held on the machine, stays closed.
         parts.machines.pause(paused || !holds.is_empty());
         let app_key_said = parts.config.app_key_said.clone();
+        let kept = Kept::open(parts.github_cache, parts.app.api());
         Service {
             shared: Arc::new(Shared {
                 app: parts.app,
@@ -844,6 +916,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 queue_cursor: AtomicUsize::new(0),
                 queue_looks: Mutex::new(QueueLooks::default()),
                 limits: Mutex::new(Limits::default()),
+                kept,
+                strangers: Mutex::new(Strangers::default()),
+                github_offset: Mutex::new(None),
+                kept_said: Mutex::new(None),
                 refused: Mutex::new(BTreeMap::new()),
                 sweeping: AsyncMutex::new(()),
                 console_paused: Mutex::new(paused),
@@ -997,6 +1073,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 })
                 .collect(),
             coming: shared.machines.coming(),
+            github: shared.kept_said.lock().expect("kept said").clone(),
             sizes: snapshot
                 .rooms
                 .iter()
@@ -1845,6 +1922,190 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         Ok(size)
     }
 
+    /// The repositories of a kept list as they may be served now, and the names of those whose sets close. Every one
+    /// that was private when the list was read and that this host serves is asked of GitHub with no token, on no
+    /// installation's rate limit, since more than whether it is served hangs on that (Docker is for private
+    /// repositories alone). One public now is left out of this look, and its sets close: the host's rules judge it
+    /// once a look reads its list again. One GitHub does not say of is left out of this look, and said; sets it has
+    /// already keep running, as GitHub last said it was private.
+    ///
+    /// A list older than [`KEPT_FOR`](crate::github_cache::KEPT_FOR) (`stale`, which says why in words) confirms
+    /// nothing by itself: every repository of it the host serves, public ones too, is served only while an answer of
+    /// GitHub's from the last [`VISIBILITY_KEEP`] says what the list says, and one GitHub does not answer about has
+    /// its sets closed. One not asked in this look for the bound alone keeps its sets while GitHub's last answer about
+    /// it is at most [`VISIBILITY_KEEP`] and one look (`discover_every`) old.
+    ///
+    /// Each answer stands for [`VISIBILITY_KEEP`]; one look asks [`VISIBILITY_ASKS`] at most across its
+    /// installations (`asked`), those with the oldest answer (or none) first, so the questions go round every
+    /// repository over the looks. A failed question is held for the wait GitHub named, else
+    /// [`VISIBILITY_FAILED_HOLD`]; once GitHub refused one for its limit, none is asked until that limit resets.
+    async fn still_private(
+        &self,
+        repos: Vec<Repo>,
+        stale: Option<&str>,
+        asked: &mut usize,
+        problems: &mut Vec<String>,
+    ) -> (Vec<Repo>, Vec<String>) {
+        let shared = &self.shared;
+        let policy = &shared.config.policy;
+        let now = shared.clock.now();
+        // What is known of each repository asked about, and of those to ask, when GitHub last answered.
+        let mut known: Vec<Option<Result<bool, String>>> = Vec::with_capacity(repos.len());
+        let mut to_ask: Vec<(Option<SystemTime>, usize)> = Vec::new();
+        let mut answered_at: Vec<Option<SystemTime>> = Vec::with_capacity(repos.len());
+        {
+            let strangers = shared.strangers.lock().expect("strangers");
+            let held = strangers.until.filter(|until| *until > now);
+            for (at, repo) in repos.iter().enumerate() {
+                if !(policy.serves(repo) && (repo.private || stale.is_some())) {
+                    known.push(Some(Ok(!repo.private)));
+                    answered_at.push(None);
+                    continue;
+                }
+                let answer = strangers.answers.get(&repo.full_name);
+                answered_at.push(answer.map(|(_, at)| *at));
+                let fresh = answer
+                    .filter(|(_, at)| now.duration_since(*at).is_ok_and(|age| age < VISIBILITY_KEEP))
+                    .map(|(public, _)| *public);
+                let failed = strangers
+                    .failed
+                    .get(&repo.full_name)
+                    .filter(|until| **until > now);
+                known.push(match (fresh, held, failed) {
+                    (Some(public), _, _) => Some(Ok(public)),
+                    (None, Some(until), _) => Some(Err(format!(
+                        "GitHub's limit for calls with no token holds until {}",
+                        clock_time(secs(until))
+                    ))),
+                    (None, None, Some(until)) => Some(Err(format!(
+                        "GitHub did not answer the last question; asked again after {}",
+                        clock_time(secs(*until))
+                    ))),
+                    (None, None, None) => {
+                        to_ask.push((answer.map(|(_, at)| *at), at));
+                        None
+                    }
+                });
+            }
+        }
+        to_ask.sort();
+        for (_, at) in to_ask {
+            if *asked >= VISIBILITY_ASKS {
+                break;
+            }
+            *asked += 1;
+            known[at] = Some(self.ask_visibility(&repos[at].full_name, now).await);
+        }
+
+        let mut kept = Vec::with_capacity(repos.len());
+        let mut closing = Vec::new();
+        // Past the list's age, one the bound kept from being asked keeps its sets only while GitHub's last answer is
+        // at most one look past its time: the bound defers a question, never the close.
+        let unasked_until = VISIBILITY_KEEP + shared.config.discover_every;
+        for ((repo, known), answered_at) in repos.into_iter().zip(known).zip(answered_at) {
+            let name = repo.full_name.clone();
+            match (known, stale) {
+                (Some(Ok(public)), _) if public != repo.private => kept.push(repo),
+                (Some(Ok(true)), _) => {
+                    let said = format!(
+                        "{name}: private in the kept list and public now, not served until a list is read"
+                    );
+                    tracing::warn!(repo = %name, "{said}");
+                    problems.push(said);
+                    closing.push(name);
+                }
+                (Some(Ok(false)), _) => {
+                    problems.push(format!(
+                        "{name}: public in the kept list and not shown public now, not served until a list is read"
+                    ));
+                    closing.push(name);
+                }
+                (Some(Err(why)), Some(stale)) => {
+                    let said = format!(
+                        "{name}: its scale sets are closed: {stale}, and GitHub did not say it is still private ({why})"
+                    );
+                    tracing::warn!(repo = %name, "{said}");
+                    problems.push(said);
+                    closing.push(name);
+                }
+                (Some(Err(why)), None) => problems.push(format!(
+                    "{name}: not served until GitHub shows it is still private ({why})"
+                )),
+                (None, Some(stale))
+                    if answered_at
+                        .is_none_or(|at| now.duration_since(at).is_ok_and(|age| age > unasked_until)) =>
+                {
+                    let said = format!(
+                        "{name}: its scale sets are closed: {stale}, and GitHub was not asked in time whether it is \
+                         still private"
+                    );
+                    tracing::warn!(repo = %name, "{said}");
+                    problems.push(said);
+                    closing.push(name);
+                }
+                (None, _) => problems.push(format!(
+                    "{name}: not served until GitHub shows it is still private (not asked in this look)"
+                )),
+            }
+        }
+        (kept, closing)
+    }
+
+    /// Asks GitHub with no token whether `repo` is public, and keeps the answer, or holds the question back after a
+    /// failure ([`Service::still_private`]).
+    async fn ask_visibility(&self, repo: &str, now: SystemTime) -> Result<bool, String> {
+        let shared = &self.shared;
+        let asking = async {
+            cf_ghapp::Releases::new(
+                shared.app.api(),
+                repo,
+                cf_ghapp::RetryPolicy {
+                    retries: 0,
+                    ..Default::default()
+                },
+            )?
+            .is_public()
+            .await
+        };
+        let answer = match tokio::time::timeout(VISIBILITY_WAIT, asking).await {
+            Ok(Err(error)) if error.is_rate_limited() => {
+                // The address's allowance for strangers, which the Runner's updates share: no more questions until
+                // it resets.
+                let until = crate::retry_at(
+                    now,
+                    error.retry_after(),
+                    shared.config.discover_every,
+                    (shared.config.jitter)(),
+                );
+                shared.strangers.lock().expect("strangers").until = Some(until);
+                Err(error.to_string())
+            }
+            Ok(Ok(public)) => Ok(public),
+            failed => {
+                // Not asked again for a while, so failures do not spend the allowance at every look: the wait GitHub
+                // named, else `VISIBILITY_FAILED_HOLD`.
+                let (named, why) = match failed {
+                    Ok(Err(error)) => (error.retry_after(), error.to_string()),
+                    _ => (None, "GitHub did not answer".to_string()),
+                };
+                let until = crate::retry_at(now, named, VISIBILITY_FAILED_HOLD, (shared.config.jitter)());
+                shared
+                    .strangers
+                    .lock()
+                    .expect("strangers")
+                    .failed
+                    .insert(repo.to_string(), until);
+                Err(why)
+            }
+        };
+        if let Ok(public) = answer {
+            let mut strangers = shared.strangers.lock().expect("strangers");
+            strangers.failed.remove(repo);
+            strangers.answers.insert(repo.to_string(), (public, now));
+        }
+        answer
+    }
+
     /// What GitHub shows of the repositories this Mac serves: the scale sets their workflows ask for (none when
     /// the Mac wants none), the repositories that could not be read, and what went wrong. It only reads. An
     /// error: GitHub did not even list the App's installations.
@@ -1857,28 +2118,82 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut problems: Vec<String> = Vec::new();
         let mut served: Vec<(Repo, i64)> = Vec::new();
         shared.limits.lock().expect("limits").expire(shared.clock.now());
-        if let Some(limit) = self.limit_of(None) {
-            return Err(limit.error);
-        }
-        let installations = match shared.app.installations().await {
-            Ok(installations) => installations,
-            Err(error) => {
+        let listing = match self.limit_of(None) {
+            Some(limit) => Err((limit.error, limit.at)),
+            None => shared.app.installations().await.map_err(|error| {
                 self.note_limit(None, &error);
-                return Err(error);
+                (error, shared.clock.now())
+            }),
+        };
+        // The App's installations refused: nothing is known and everything stays as it is, but for the sets served
+        // from a kept list, which are judged by its age as when their own list is refused. The installations of the
+        // last look are looked at again, with that refusal for each.
+        let (installations, refused_all) = match listing {
+            Ok(installations) => (installations, None),
+            Err((error, at)) => {
+                let last_installations: BTreeSet<i64> = match shared.main.lock().expect("main").as_ref() {
+                    Some(last) if !last.kept.is_empty() => last
+                        .kept
+                        .keys()
+                        .copied()
+                        .chain(last.repos.iter().map(|(_, of)| *of))
+                        .collect(),
+                    _ => return Err(error),
+                };
+                let installations = last_installations
+                    .into_iter()
+                    .map(|id| cf_ghapp::Installation { id })
+                    .collect();
+                (installations, Some((error, at)))
             }
         };
+        let listed_ids: BTreeSet<i64> = installations.iter().map(|i| i.id).collect();
+        let mut kept: BTreeMap<i64, SystemTime> = BTreeMap::new();
+        let mut kept_said: Vec<String> = Vec::new();
+        let mut visibility_asked = 0;
+        // Repositories of kept lists whose sets close: public now, or unconfirmed past the list's age. Taken out of the unread ones once every installation was
+        // looked at: a later installation's refusal puts every repository with a set being served back in.
+        let mut closing: BTreeSet<String> = BTreeSet::new();
         for installation in installations {
-            let listed = match self.limit_of(Some(installation.id)) {
-                Some(limit) => Err(held_back(&format!("installation {}", installation.id), &limit)),
-                None => shared.app.repositories(installation.id).await.map_err(|error| {
-                    self.note_limit(Some(installation.id), &error);
-                    format!("installation {}: {error}", installation.id)
-                }),
+            // With GitHub's refusal and when it came: only its rate-limit signature lets a kept list stand in, and its
+            // `Date` says how old that list is by GitHub's clock.
+            let listed = match (&refused_all, self.limit_of(Some(installation.id))) {
+                (Some((error, at)), _) => Err((
+                    format!("installation {}: GitHub: {error}", installation.id),
+                    error.clone(),
+                    *at,
+                )),
+                (None, Some(limit)) => Err((
+                    held_back(&format!("installation {}", installation.id), &limit),
+                    limit.error,
+                    limit.at,
+                )),
+                (None, None) => shared
+                    .app
+                    .repositories_dated(installation.id)
+                    .await
+                    .map_err(|error| {
+                        self.note_limit(Some(installation.id), &error);
+                        (
+                            format!("installation {}: {error}", installation.id),
+                            error,
+                            shared.clock.now(),
+                        )
+                    }),
             };
             let repos = match listed {
-                Ok(repos) => repos,
-                Err(problem) => {
-                    problems.push(problem);
+                Ok((repos, dated)) => {
+                    // Kept as read at GitHub's clock (its `Date`), as its age is measured, so a host whose clock
+                    // runs ahead does not make it look fresher; at this host's when the answer had no `Date`.
+                    let read_at = dated.map_or_else(|| shared.clock.now(), crate::time_of);
+                    if let Some(dated) = dated {
+                        *shared.github_offset.lock().expect("offset") =
+                            Some(dated.saturating_sub(secs(shared.clock.now())));
+                    }
+                    shared.kept.keep(installation.id, &repos, read_at, &listed_ids);
+                    repos
+                }
+                Err((problem, refusal, refused_at)) => {
                     // Whichever repositories it has keep their scale sets, and those the last look found keep
                     // their place.
                     unread.extend(
@@ -1889,13 +2204,114 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             .values()
                             .map(|s| s.state.lock().expect("set").repo.clone()),
                     );
+                    let mut read_before = false;
+                    let mut was_kept = false;
                     if let Some(last) = shared.main.lock().expect("main").as_ref() {
-                        for (repo, of) in last.repos.iter().filter(|(_, of)| *of == installation.id) {
+                        was_kept = last.kept.contains_key(&installation.id);
+                        for (repo, of) in last
+                            .repos
+                            .iter()
+                            .filter(|(_, of)| *of == installation.id && !was_kept)
+                        {
                             unread.insert(repo.full_name.clone());
                             served.push((repo.clone(), *of));
+                            read_before = true;
                         }
                     }
-                    continue;
+                    // With no list of this run, the list kept on disk, for GitHub's rate-limit signature alone: any
+                    // other refusal says nothing of when GitHub answers, or that the repositories are still the
+                    // App's, and one that refuses access on the call that used the last unit is no rate limit. Once
+                    // the last look served it from the kept list, though, any refusal goes on with it, so its age
+                    // and GitHub's answers bound the sets it keeps whatever GitHub answers for the list: it then
+                    // starts nothing and only keeps or closes the sets served.
+                    let signature = refusal.is_rate_limit_signature();
+                    let offset = {
+                        let mut offset = shared.github_offset.lock().expect("offset");
+                        if let Some(then) = refusal.server_time() {
+                            *offset = Some(then.saturating_sub(secs(refused_at)));
+                        }
+                        *offset
+                    };
+                    let github_now = github_now(&refusal, refused_at, shared.clock.now(), offset);
+                    let from_disk = if read_before || !(signature || was_kept) {
+                        Err(None)
+                    } else {
+                        shared.kept.list(installation.id, github_now)
+                    };
+                    let until = self.limit_of(Some(installation.id)).map(|limit| limit.until);
+                    let resets = until.map_or_else(|| "its next look".into(), |at| clock_time(secs(at)));
+                    // Too old to start anything, a kept list still names the repositories whose sets close unless
+                    // GitHub confirms them: a set it started is not served on it for ever.
+                    let (repos, read_at, stale) = match from_disk {
+                        Ok((repos, read_at)) => (repos, read_at, None),
+                        Err(why) => match shared
+                            .kept
+                            .too_old(installation.id, github_now, was_kept)
+                            .filter(|_| why.is_some())
+                        {
+                            Some((repos, read_at)) => {
+                                problems.push(format!("{problem}; {}", why.unwrap_or_default()));
+                                let stale = format!(
+                                    "its last confirmation, the list read at {}, {}; GitHub's limit resets at {resets}",
+                                    clock_time(secs(read_at)),
+                                    past_its_age(read_at, github_now),
+                                );
+                                (repos, read_at, Some(stale))
+                            }
+                            None => {
+                                problems.push(match why {
+                                    Some(why) => format!("{problem}; {why}"),
+                                    None => problem,
+                                });
+                                continue;
+                            }
+                        },
+                    };
+                    let said = match &stale {
+                        None => format!(
+                            "installation {}: serving from a list read at {}; GitHub's limit resets at {resets}",
+                            installation.id,
+                            clock_time(secs(read_at)),
+                        ),
+                        Some(_) => format!(
+                            "installation {}: the list read at {} {}, so it starts nothing and keeps only the sets \
+                             of what GitHub showed still private in the last {} minutes; GitHub's limit resets at \
+                             {resets}",
+                            installation.id,
+                            clock_time(secs(read_at)),
+                            past_its_age(read_at, github_now),
+                            VISIBILITY_KEEP.as_secs() / 60,
+                        ),
+                    };
+                    tracing::warn!(installation = installation.id, "{said}");
+                    problems.push(said.clone());
+                    kept_said.push(said);
+                    kept.insert(installation.id, read_at);
+                    // Past its age, or once a refusal other than the rate limit came, a kept list starts nothing: it
+                    // only keeps the sets GitHub confirms, and asks about no other repository.
+                    let keeps_only = stale.is_some() || !signature;
+                    let repos = match keeps_only {
+                        false => repos,
+                        true => {
+                            let serving: BTreeSet<String> = shared
+                                .serving
+                                .lock()
+                                .expect("serving")
+                                .values()
+                                .map(|s| s.state.lock().expect("set").repo.clone())
+                                .collect();
+                            repos
+                                .into_iter()
+                                .filter(|repo| serving.contains(&repo.full_name))
+                                .collect()
+                        }
+                    };
+                    let (repos, closed) = self
+                        .still_private(repos, stale.as_deref(), &mut visibility_asked, &mut problems)
+                        .await;
+                    closing.extend(closed);
+                    // Those it keeps stay unread with the sets they have: none is read or started here.
+                    if keeps_only { Vec::new() } else { repos }
                 }
             };
             for repo in repos {
@@ -1979,11 +2395,17 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 }
             }
         }
+        // No longer standing as unread, so the sets they have close in this look.
+        for name in &closing {
+            unread.remove(name);
+        }
+        *shared.kept_said.lock().expect("kept said") = (!kept_said.is_empty()).then(|| kept_said.join("; "));
         Ok(Read {
             wanted,
             unread,
             problems,
             repos: served,
+            kept,
         })
     }
 

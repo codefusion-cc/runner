@@ -344,6 +344,9 @@ fn status(state: &Path, json: bool) -> Result<(), String> {
             if status.console_paused {
                 println!("paused from the console");
             }
+            if let Some(github) = &status.github {
+                println!("{github}");
+            }
             if status.idle() {
                 println!("no job runs");
             } else {
@@ -475,6 +478,7 @@ mod tests {
                 })
                 .collect(),
             coming,
+            github: None,
             sizes: vec![],
         }
     }
