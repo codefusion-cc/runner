@@ -9051,10 +9051,11 @@ async fn a_recorded_session_the_start_cannot_end_does_not_keep_it_from_going_on(
     }
 }
 
-/// A record that is no record (cut short, empty, not JSON, of a newer shape) is set aside, and the start goes on as
-/// a Runner that found none: it waits for GitHub to drop the old session, then opens its own.
+/// A record that is no record (cut short, empty, not JSON, of a newer shape) is passed over and left as it is, and the
+/// start goes on as a Runner that found none: it waits for GitHub to drop the old session, then opens its own, whose
+/// record replaces the damaged one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_record_that_is_no_record_is_set_aside_and_never_keeps_the_runner_from_starting() {
+async fn a_record_that_is_no_record_is_passed_over_and_never_keeps_the_runner_from_starting() {
     type Damage = Box<dyn Fn(&str) -> Vec<u8>>;
     let rows: Vec<(&str, Damage)> = vec![
         ("empty", Box::new(|_| vec![])),
@@ -9072,13 +9073,10 @@ async fn a_record_that_is_no_record_is_set_aside_and_never_keeps_the_runner_from
         let mut rig = Rig::with_session().await;
         let set = rig.github.scale_sets()[0].clone();
         let old = recorded_session(&rig, &set.name).expect("recorded");
-        rig.restart_after(|rig| {
-            let path =
-                cf_daemon::sessions::sessions_dir(rig.folder.path()).join(format!("{}.json", set.name));
-            let whole = std::fs::read_to_string(&path).expect("record");
-            std::fs::write(&path, bad(&whole)).expect("damaged");
-        })
-        .await;
+        let path = cf_daemon::sessions::sessions_dir(rig.folder.path()).join(format!("{}.json", set.name));
+        let damaged = bad(&std::fs::read_to_string(&path).expect("record"));
+        rig.restart_after(|_| std::fs::write(&path, &damaged).expect("damaged"))
+            .await;
         rig.service.discover().await;
         until("the page says a session of before is still open", || {
             rig.service.sets()[0]
@@ -9090,6 +9088,11 @@ async fn a_record_that_is_no_record_is_set_aside_and_never_keeps_the_runner_from
         assert!(
             session_deletes(&rig, set.id).is_empty(),
             "{what}: nothing named a session to end"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("kept"),
+            damaged,
+            "{what}: left as it is for a build that can read it"
         );
         rig.github.lose_session(set.id);
         until("a session of the new Runner's own", || {

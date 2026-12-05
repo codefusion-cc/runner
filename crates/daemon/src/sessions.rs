@@ -10,8 +10,9 @@
 //! folder only the Runner's user can open. Only the process that holds the state folder's lock
 //! (`<state>/runner.lock`) runs a service, so only it reads or ends a recorded session.
 //!
-//! A file that cannot be read (cut short, empty, not JSON, of a newer shape) is set aside with a line in the log and
-//! never keeps the Runner from starting: the session it may have named expires by itself, as before.
+//! A file that cannot be read (cut short, empty, not JSON, of a newer shape) is passed over with a line in the log,
+//! left as it is until the next session's record replaces it, and never keeps the Runner from starting: the session
+//! it may have named expires by itself, as before.
 
 use std::path::{Path, PathBuf};
 
@@ -142,6 +143,15 @@ impl SessionBook {
         }
     }
 
+    /// Forgets the scale set `name`'s record of the session `session_id`, and only of that one: a record a newer
+    /// session of the same scale set wrote since stays. One that is not there is forgotten already.
+    pub fn remove_session(&self, name: &str, session_id: &str) -> std::io::Result<()> {
+        match self.read(name) {
+            Recorded::Session(record) if record.session_id != session_id => Ok(()),
+            _ => self.remove(name),
+        }
+    }
+
     /// Forgets the scale set `name`'s record. One that is not there is forgotten already.
     pub fn remove(&self, name: &str) -> std::io::Result<()> {
         let Some(path) = self.path(name) else {
@@ -246,6 +256,24 @@ mod tests {
             assert_eq!(book.read(name), Recorded::Nothing, "{name:?}");
         }
         assert!(!sessions_dir(dir.path()).exists(), "nothing was written anywhere");
+    }
+
+    #[test]
+    fn the_end_of_an_older_session_leaves_the_record_of_a_newer_one() {
+        let (_dir, book) = book();
+        let older = "5e550001-0000-4000-8000-000000000001";
+        let newer = SessionRecord::new("acme/app", 10, "5e550001-0000-4000-8000-000000000002");
+        book.write(SET, &newer).expect("written");
+        book.remove_session(SET, older).expect("nothing removed");
+        assert_eq!(
+            book.read(SET),
+            Recorded::Session(newer.clone()),
+            "the newer session stays recorded"
+        );
+        book.remove_session(SET, &newer.session_id).expect("removed");
+        assert_eq!(book.read(SET), Recorded::Nothing);
+        book.remove_session(SET, older)
+            .expect("a record that is gone is forgotten already");
     }
 
     #[test]

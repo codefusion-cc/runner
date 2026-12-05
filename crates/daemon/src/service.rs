@@ -3657,7 +3657,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// session open, and GitHub refuses the next Runner's for some 25 minutes. Every end is given
     /// [`SESSIONS_END_WITHIN`] in all, however slow GitHub or the console is, so a stop with 30 s to go (a spot VM's
     /// notice) always gets that far; a session not ended by then stays recorded, and the Runner that starts next
-    /// ends it. The listeners get [`LISTENERS_END_WITHIN`] to finish a message in hand; none is cut short.
+    /// ends it. The listeners are then given [`LISTENERS_END_WITHIN`] to end; one in the middle of a message finds
+    /// its session gone, and the jobs it had not yet acquired stay queued at GitHub for the next session.
     async fn end_sessions(&self) {
         let serving = std::mem::take(&mut *self.shared.serving.lock().expect("serving"));
         for serving in serving.values() {
@@ -3667,11 +3668,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let began = tokio::time::Instant::now();
         let ends: Vec<_> = open
             .into_iter()
-            .map(|(name, session)| (name, tokio::spawn(async move { session.close().await })))
+            .map(|(name, session)| {
+                let id = session.session_id();
+                (name, id, tokio::spawn(async move { session.close().await }))
+            })
             .collect();
-        for (name, mut end) in ends {
+        for (name, id, mut end) in ends {
             match tokio::time::timeout_at(began + SESSIONS_END_WITHIN, &mut end).await {
-                Ok(Ok(result)) => self.ended(&name, result),
+                Ok(Ok(result)) => forget_ended(&self.shared.sessions, &name, &id, result),
                 Ok(Err(error)) => {
                     tracing::warn!(set = %name, %error, "the session's end failed; the Runner that starts next ends it");
                 }
@@ -3692,12 +3696,6 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 tracing::warn!(set = %name, "a listener did not end in time");
             }
         }
-    }
-
-    /// What became of the end of the session of the scale set `name`: once GitHub ended it, or had it no more, its
-    /// record goes; else it stays for the Runner that starts next.
-    fn ended(&self, name: &str, result: Result<(), cf_scaleset::Error>) {
-        forget_ended(&self.shared.sessions, name, result);
     }
 
     /// Stops taking jobs, ends every session at GitHub and tells the console once more. Machines are left as
@@ -3726,7 +3724,7 @@ pub const RECORDED_END_WITHIN: Duration = Duration::from_secs(10);
 
 /// Forgets the record of the session of the scale set `name` once GitHub ended it or had it no more; else keeps it,
 /// so that the next try, or the Runner that starts next, ends it.
-fn forget_ended(book: &SessionBook, name: &str, result: Result<(), cf_scaleset::Error>) {
+fn forget_ended(book: &SessionBook, name: &str, session_id: &str, result: Result<(), cf_scaleset::Error>) {
     match result {
         Ok(()) => tracing::info!(set = %name, "the session is closed"),
         Err(error) if error.is_not_found() => {
@@ -3737,7 +3735,7 @@ fn forget_ended(book: &SessionBook, name: &str, result: Result<(), cf_scaleset::
             return;
         }
     }
-    if let Err(error) = book.remove(name) {
+    if let Err(error) = book.remove_session(name, session_id) {
         tracing::warn!(set = %name, %error, "the closed session's record stays");
     }
 }
@@ -3749,23 +3747,22 @@ async fn end_recorded(
     book: &SessionBook,
     client: &ScaleSetClient,
     name: &str,
+    repo: &str,
     set_id: i64,
 ) -> Option<String> {
     let record = match book.read(name) {
         Recorded::Nothing => return None,
         Recorded::Unusable(why) => {
-            tracing::warn!(set = %name, %why, "a session record that is no record is set aside");
-            if let Err(error) = book.remove(name) {
-                tracing::warn!(set = %name, %error, "the session record that is no record stays");
-            }
+            // Left as it is, for a newer build that may read it after a step back; the next session's replaces it.
+            tracing::warn!(set = %name, %why, "a session record this Runner cannot use is passed over");
             return None;
         }
         Recorded::Session(record) => record,
     };
-    if record.scale_set_id != set_id {
+    if record.scale_set_id != set_id || record.repo != repo {
         // The scale set was made anew: its sessions went with the one before.
         tracing::info!(set = %name, "a session recorded of a scale set GitHub has no more is forgotten");
-        forget_ended(book, name, Ok(()));
+        forget_ended(book, name, &record.session_id, Ok(()));
         return None;
     }
     tracing::info!(set = %name, "a session a Runner before left open is ended before a new one opens");
@@ -3786,7 +3783,7 @@ async fn end_recorded(
         )),
     };
     match ended {
-        Ok(result) => forget_ended(book, name, result),
+        Ok(result) => forget_ended(book, name, &record.session_id, result),
         Err(_) => tracing::info!(set = %name, "the recorded session stays recorded"),
     }
     why
@@ -3851,7 +3848,9 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                     machines.answered(runner, answer);
                 })
                 .await;
-                let unended = end_recorded(&shared.sessions, &client, &name, set.id).await;
+                let tried = secs(shared.clock.now());
+                waiting.lock().expect("waiting").0.get_or_insert(tried);
+                let unended = end_recorded(&shared.sessions, &client, &name, &repo, set.id).await;
                 waiting.lock().expect("waiting").1 = unended;
                 let session = client.open_session(set.id).await?;
                 *waiting.lock().expect("waiting") = (None, None);
@@ -3934,7 +3933,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                     }
                 };
                 if ours.is_some() {
-                    forget_ended(&shared.sessions, &name, session.close().await);
+                    forget_ended(&shared.sessions, &name, &session_id, session.close().await);
                 }
                 listened
             }
@@ -3944,6 +3943,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
             let now = secs(shared.clock.now());
             let mut waiting = waiting.lock().expect("waiting");
             let said = if matches!(error, cf_scaleset::Error::SessionExists) {
+                // Counted from the first try to open one, the end of a recorded session included.
                 let since = *waiting.0.get_or_insert(now);
                 let mut said = format!("{error} (waited {} so far)", waited_words(now - since));
                 if let Some(why) = &waiting.1 {
