@@ -557,13 +557,8 @@ impl World {
                         // The jobs that hold the host: on any host, each one that waited the hold only while it
                         // fits, to start in turn. A refusal for jobs in line comes from them, or on a
                         // host that overcommits from one that lacks only CPUs and keeps the memory it needs.
-                        let holding: Vec<_> = self
-                            .budget
-                            .status(self.now)
-                            .waiting
-                            .into_iter()
-                            .filter(|waiter| waiter.holds)
-                            .collect();
+                        let waiting = self.budget.status(self.now).waiting;
+                        let holding: Vec<_> = waiting.iter().filter(|waiter| waiter.holds).collect();
                         for waiter in &holding {
                             let since = self
                                 .waiting
@@ -590,8 +585,9 @@ impl World {
                         // On a host that overcommits, one that lacks only CPUs keeps the memory it needs from the
                         // claim for the hold, and `HOLD_WAIT` at least.
                         let keeps_memory = self.settings.overcommits()
-                            && self.waiting.iter().any(|&(.., since)| {
-                                self.waited(since) < self.settings.hold_wait.max(HOLD_WAIT).0
+                            && waiting.iter().any(|waiter| {
+                                matches!(waiter.why, Some(Refusal::Cpus { .. } | Refusal::CpusBusy { .. }))
+                                    && waiter.waited < self.settings.hold_wait.max(HOLD_WAIT)
                             });
                         prop_assert!(
                             !matches!(refusal, Refusal::AssignedFirst { .. })
