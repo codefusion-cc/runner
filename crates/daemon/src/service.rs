@@ -691,6 +691,15 @@ fn held_back(what: &str, limit: &Limit) -> String {
     )
 }
 
+/// GitHub's clock at `now`: the `Date` of its `refusal`, which came at `at` by this host's clock, moved on by the time
+/// since. This host's clock when the refusal had none.
+fn github_now(refusal: &cf_ghapp::Error, at: SystemTime, now: SystemTime) -> SystemTime {
+    match refusal.server_time() {
+        Some(then) => crate::time_of(then.saturating_add(secs(now).saturating_sub(secs(at)))),
+        None => now,
+    }
+}
+
 /// A moment as a person reads it within the hour: `17:02Z`.
 pub fn clock_time(seconds: i64) -> String {
     OffsetDateTime::from_unix_timestamp(seconds)
@@ -1890,29 +1899,26 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         Ok(size)
     }
 
-    /// The repositories of a kept list as they may be served now. One that was private when the list was read and
-    /// whose being served hangs on it (a host serves a public repository only when `public_repos` names it) is
-    /// asked of GitHub with no token, on no installation's rate limit: one public now goes on as public, for the
-    /// host's rules to refuse; one GitHub does not say of is left out of this look, and said. Each answer stands for
-    /// [`VISIBILITY_KEEP`], and one look asks [`VISIBILITY_ASKS`] at most across its installations (`asked`). Once
-    /// GitHub refused such a question for its limit, none is asked until that limit resets.
+    /// The repositories of a kept list as they may be served now, and the names of those public now. Every one that
+    /// was private when the list was read and that this host serves is asked of GitHub with no token, on no
+    /// installation's rate limit, since more than whether it is served hangs on that (Docker is for private
+    /// repositories alone). One public now is left out of this look, and its sets close: the host's rules judge it
+    /// once a look reads its list again. One GitHub does not say of is left out of this look, and said; sets it has
+    /// already keep running, as GitHub last said it was private. Each answer stands for [`VISIBILITY_KEEP`], and one
+    /// look asks [`VISIBILITY_ASKS`] at most across its installations (`asked`). Once GitHub refused such a question
+    /// for its limit, none is asked until that limit resets.
     async fn still_private(
         &self,
         repos: Vec<Repo>,
         asked: &mut usize,
         problems: &mut Vec<String>,
-    ) -> Vec<Repo> {
+    ) -> (Vec<Repo>, Vec<String>) {
         let shared = &self.shared;
         let policy = &shared.config.policy;
         let mut kept = Vec::with_capacity(repos.len());
-        for mut repo in repos {
-            let hangs_on_it = repo.private
-                && policy.serves(&repo)
-                && !policy.serves(&Repo {
-                    private: false,
-                    ..repo.clone()
-                });
-            if !hangs_on_it {
+        let mut public_now = Vec::new();
+        for repo in repos {
+            if !(repo.private && policy.serves(&repo)) {
                 kept.push(repo);
                 continue;
             }
@@ -1977,9 +1983,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             match public {
                 Ok(false) => kept.push(repo),
                 Ok(true) => {
-                    tracing::warn!(repo = %repo.full_name, "private in the kept list and public now: judged as public");
-                    repo.private = false;
-                    kept.push(repo);
+                    let said = format!(
+                        "{}: private in the kept list and public now, not served until a list is read",
+                        repo.full_name
+                    );
+                    tracing::warn!(repo = %repo.full_name, "{said}");
+                    problems.push(said);
+                    public_now.push(repo.full_name);
                 }
                 Err(why) => problems.push(format!(
                     "{}: not served until GitHub shows it is still private ({why})",
@@ -1987,7 +1997,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 )),
             }
         }
-        kept
+        (kept, public_now)
     }
 
     /// What GitHub shows of the repositories this Mac serves: the scale sets their workflows ask for (none when
@@ -2017,17 +2027,20 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut kept_said: Vec<String> = Vec::new();
         let mut visibility_asked = 0;
         for installation in installations {
-            // The error says whether it was GitHub's rate limit: only then may a kept list stand in.
+            // With GitHub's refusal and when it came: only its rate-limit signature lets a kept list stand in, and its
+            // `Date` says how old that list is by GitHub's clock.
             let listed = match self.limit_of(Some(installation.id)) {
                 Some(limit) => Err((
                     held_back(&format!("installation {}", installation.id), &limit),
-                    true,
+                    limit.error,
+                    limit.at,
                 )),
                 None => shared.app.repositories(installation.id).await.map_err(|error| {
                     self.note_limit(Some(installation.id), &error);
                     (
                         format!("installation {}: {error}", installation.id),
-                        error.is_rate_limited(),
+                        error,
+                        shared.clock.now(),
                     )
                 }),
             };
@@ -2038,7 +2051,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         .keep(installation.id, &repos, shared.clock.now(), &listed_ids);
                     repos
                 }
-                Err((problem, limited)) => {
+                Err((problem, refusal, refused_at)) => {
                     // Whichever repositories it has keep their scale sets, and those the last look found keep
                     // their place.
                     unread.extend(
@@ -2059,12 +2072,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             read_before = true;
                         }
                     }
-                    // With no list of this run, the list kept on disk, for a rate limit alone: any other refusal
-                    // says nothing of when GitHub answers, or that the repositories are still the App's.
-                    let from_disk = if read_before || !limited {
+                    // With no list of this run, the list kept on disk, for GitHub's rate-limit signature alone: any
+                    // other refusal says nothing of when GitHub answers, or that the repositories are still the
+                    // App's, and one that refuses access on the call that used the last unit is no rate limit.
+                    let from_disk = if read_before || !refusal.is_rate_limit_signature() {
                         Err(None)
                     } else {
-                        shared.kept.list(installation.id, shared.clock.now())
+                        let now = shared.clock.now();
+                        shared
+                            .kept
+                            .list(installation.id, github_now(&refusal, refused_at, now))
                     };
                     match from_disk {
                         Ok((repos, read_at)) => {
@@ -2079,8 +2096,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             problems.push(said.clone());
                             kept_said.push(said);
                             kept.insert(installation.id, read_at);
-                            self.still_private(repos, &mut visibility_asked, &mut problems)
-                                .await
+                            let (repos, public_now) = self
+                                .still_private(repos, &mut visibility_asked, &mut problems)
+                                .await;
+                            // Public now: no longer standing as unread, so the sets it has close in this look.
+                            for name in &public_now {
+                                unread.remove(name);
+                            }
+                            repos
                         }
                         Err(why) => {
                             problems.push(match why {

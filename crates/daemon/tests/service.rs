@@ -1428,6 +1428,42 @@ async fn a_list_refused_for_anything_but_the_rate_limit_never_uses_the_kept_one(
         assert!(!error.contains("serving from"), "{case}: {error}");
         assert_eq!(rig.service.next_retry(), None, "{case}");
     }
+
+    // A refusal of access on the call that used the installation's last unit has `x-ratelimit-remaining: 0`, and is
+    // no rate limit all the same: the kept list does not stand in for it.
+    let access_on_the_last_unit =
+        Reply::status_json(403, &json!({"message": "Resource not accessible by integration"}))
+            .with_header("x-ratelimit-remaining", "0")
+            .with_header("x-ratelimit-reset", &reset_in(61));
+    let (rig, _) = started_again(access_on_the_last_unit, |_| {}).await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(!error.contains("serving from"), "{error}");
+}
+
+/// A kept list's age is measured on GitHub's clock, the `Date` of its rate-limit refusal, when it has one: a list
+/// written while this host's clock ran ahead looks fresher by this host's clock than it is, and one dated after
+/// GitHub's now is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_lists_age_is_measured_on_githubs_clock() {
+    let cases: [(&str, i64, i64, &str); 2] = [
+        // Read an hour ago by this host's clock, which is 35 minutes behind GitHub's: 95 minutes old.
+        ("this host behind", 60 * 60, 35 * 60, "older than 90 minutes"),
+        // Read a minute ago by this host's clock, which is 5 minutes ahead of GitHub's: after GitHub's now.
+        ("this host ahead", 60, -5 * 60, "is from the future"),
+    ];
+    for (case, ago, github_ahead, why) in cases {
+        let github_now = epoch(std::time::SystemTime::now()) + github_ahead;
+        let refusal = rate_limited(Some(&(github_now + 61).to_string()))
+            .with_header("date", &cf_fake_github::http_date(github_now));
+        let (rig, _) = started_again(refusal, |rig| read_ago(rig, ago)).await;
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains(why) && !error.contains("serving from"),
+            "{case}: {error}"
+        );
+    }
 }
 
 /// With no kept list, a Runner started again under a rate-limited list serves what it did before kept lists:
@@ -1468,19 +1504,79 @@ async fn a_kept_list_goes_through_the_hosts_rules_and_the_scale_sets_github_has(
         assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
     }
 
-    // One in the list that GitHub's scale set service has nothing of for this host: nothing is made for it.
-    let (rig, before) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+    // One in the list whose workflows ask for a scale set that GitHub's scale set service has under another host's
+    // name only: nothing is served or made for it, and its workflows are not read.
+    let extra = "org/extra";
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.github.add_repo(extra, true);
+    rig.github.set_workflow(extra, "ci.yml", WORKFLOW);
+    // Another host serves it, and its scale set stands at GitHub under that host's name: the console lists it to
+    // that host alone. And one under this host's name that it does not give these labels, as a Runner before it
+    // could have left: listed to this host, and still not its set for the repository.
+    let this_host = Client::new(
+        &rig.console.url(),
+        Secret::new(rig.token.expose().clone()),
+        http(),
+    );
+    let other_host = enrolled(&rig.console, "mac-c", http()).await;
+    for (machine, client, name) in [
+        ("mac-c", other_host, "mac-c--cf-2g"),
+        (MACHINE, this_host, "mac-b--cf-2g-00000000"),
+    ] {
+        let sets = ScaleSetClient::new(
+            app_on(
+                &rig.github,
+                &client,
+                machine,
+                http(),
+                rig.parts.clock.clone(),
+                Arc::new(Ticks(rig.parts.clock.clone())),
+            ),
+            client,
+            machine,
+            1,
+            extra,
+            &format!("https://github.com/{extra}"),
+            Duration::from_secs(5),
+        );
+        let labels = ["self-hosted".to_string(), "cf-2g".to_string()];
+        sets.ensure_scale_set(name, &labels).await.expect("a scale set");
+    }
+    assert_eq!(
+        rig.github
+            .scale_sets()
+            .iter()
+            .filter(|set| set.repo == extra)
+            .count(),
+        2
+    );
+    rig.restart_after(|rig| {
         edit_kept(rig, |file| {
             let repos = &mut file.installations.get_mut(&1).expect("one").repositories;
-            let mut extra = repos[0].clone();
-            extra.full_name = "org/extra".into();
-            extra.html_url = "https://github.com/org/extra".into();
-            repos.push(extra);
+            let mut kept = repos[0].clone();
+            kept.full_name = extra.into();
+            kept.html_url = format!("https://github.com/{extra}");
+            repos.push(kept);
         });
     })
     .await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(61))));
+    let read = rig.github.count("GET /repos/org/extra/contents");
+    rig.service.discover().await;
     assert_eq!(served_sets(&rig), before);
-    assert_eq!(repos_with_sets(&rig), BTreeSet::from([REPO.to_string()]));
+    assert!(
+        rig.service.sets().iter().all(|set| set.repo != extra),
+        "{:?}",
+        served_sets(&rig)
+    );
+    assert_eq!(rig.github.count("GET /repos/org/extra/contents"), read);
 }
 
 /// A repository private when the list was kept and public now could run a stranger's pull request on this host:
@@ -1502,6 +1598,109 @@ async fn a_repository_private_in_the_kept_list_and_public_now_is_not_served() {
     let error = rig.service.discovery_error().expect("said");
     assert!(
         error.contains("org/app: not served until GitHub shows it is still private"),
+        "{error}"
+    );
+}
+
+/// The host's rules do not say all that hangs on a repository being private: a host that lists one in both
+/// `public_repos` and `docker_repos` gives its `cf-docker` jobs a Docker daemon only while it is private. Private in
+/// the kept list and public now, it is asked of GitHub all the same, and its `cf-docker` set is not served, so a
+/// fork's pull request gets no Docker daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_docker_set_of_a_repository_private_in_the_kept_list_and_public_now_is_not_served() {
+    let mut rig = Rig::new(3).await;
+    rig.stop_pump().await;
+    rig.github.set_workflow(
+        REPO,
+        "docker.yml",
+        "on: push\njobs:\n  image:\n    runs-on: [self-hosted, cf-2g, cf-docker]\n    steps: []\n",
+    );
+    let runner = || {
+        service_with(
+            &rig.github,
+            &rig.console,
+            &rig.parts,
+            &rig.machines,
+            &rig.token,
+            &rig.battery,
+            (
+                &rig.outbox,
+                None,
+                &rig.settings,
+                rig.folder.path(),
+                rig.update_limit,
+            ),
+            |config| {
+                config.policy.public_repos = vec![REPO.into()];
+                config.policy.docker_repos = vec![REPO.into()];
+            },
+        )
+    };
+    let first = runner();
+    first.discover().await;
+    assert!(serves_docker(&first), "{:?}", first.sets());
+    until("the cf-docker set at GitHub", || {
+        rig.github
+            .scale_sets()
+            .iter()
+            .any(|set| set.labels.iter().any(|label| label == "cf-docker"))
+    })
+    .await;
+    first.kill();
+
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(61))));
+    rig.github.set_private(REPO, false);
+    let again = runner();
+    again.discover().await;
+    assert!(!serves_docker(&again), "{:?}", again.sets());
+    let asked = rig
+        .github
+        .requests()
+        .iter()
+        .filter(|l| l.line == "GET /repos/org/app")
+        .count();
+    assert_eq!(asked, 1, "GitHub asked whether it is still private");
+    again.kill();
+}
+
+/// A repository served from the kept list that GitHub then shows public has its scale sets closed at that look. One
+/// GitHub gives no answer about keeps the sets it has, as GitHub last said it was private, and gets no new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_served_from_the_kept_list_that_turns_public_is_closed_at_once() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3600))));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    // Past the 30 minutes an answer stands, GitHub does not answer: what is served goes on.
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "kept while GitHub does not answer");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/app: not served until GitHub shows it is still private"),
+        "{error}"
+    );
+
+    // GitHub shows it public: its sets close in this look, long before the limit resets.
+    rig.github.recover("GET /repos/org/app");
+    rig.github.set_private(REPO, false);
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/app: private in the kept list and public now"),
         "{error}"
     );
 }
