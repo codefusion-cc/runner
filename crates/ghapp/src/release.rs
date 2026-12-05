@@ -143,11 +143,11 @@ impl Releases {
     }
 
     fn url(&self, path: &str) -> String {
-        format!(
-            "{}/repos/{}/{path}",
-            self.api.as_str().trim_end_matches('/'),
-            self.repo
-        )
+        let api = self.api.as_str().trim_end_matches('/');
+        match path {
+            "" => format!("{api}/repos/{}", self.repo),
+            path => format!("{api}/repos/{}/{path}", self.repo),
+        }
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, what: &str, path: &str) -> Result<T, Error> {
@@ -162,6 +162,22 @@ impl Releases {
             })
             .await?;
         serde_json::from_slice(&response.body).map_err(|error| Error::not_the_json(what, &error))
+    }
+
+    /// Whether GitHub shows the repository to anyone, asked with no token, so on the address's own limit for
+    /// strangers and not on an installation's: true when it answers with a repository that is not private, false
+    /// when it shows none (404: a private repository, or one that is gone). Anything else is an error, which says
+    /// nothing of either.
+    pub async fn is_public(&self) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Shown {
+            private: bool,
+        }
+        match self.get::<Shown>("the repository", "").await {
+            Ok(shown) => Ok(!shown.private),
+            Err(error) if error.status() == Some(404) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The release of `tag`, or `None` when there is none (GitHub answers 404).
