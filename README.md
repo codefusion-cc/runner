@@ -109,8 +109,11 @@ A configuration file says what the Mac is:
   caps. It never stops a running job and never takes the memory the Mac keeps for itself. `[]` turns it off.
 - Optional: `hold_seconds` (120; 0 to 300): how long a job GitHub assigned that cannot start yet holds the host.
   Until then nothing starts past it and room is made for it; after, other jobs start beside it while it keeps its
-  place in line and starts first once room comes. 0 holds nothing; above 300, GitHub takes the job back anyway.
-  `codefusion-runner status` and the console's report (`waitingJobs`) name each job in line: its size, since when it
+  place in line and starts first once room comes. 0 holds nothing; above 300, GitHub takes the job back anyway. A
+  job put first (`first_labels`) holds a host that does not overcommit its CPUs until it fits. Once jobs of one size
+  have been passed for 10 minutes, room is made for that size again until one starts, for 30 minutes at most. A
+  Runner older than this one refuses a configuration file that names `hold_seconds`: set it only once the host runs
+  this version, and take it out before going back. `codefusion-runner status` and the console's report (`waitingJobs`) name each job in line: its size, since when it
   waits, what it lacks, and whether it holds the host.
 - Optional, for a host with a small disk, in GB of 2^30 bytes at the file system of `state_dir`: `disk_hold_gb` (no
   job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped, and no job
