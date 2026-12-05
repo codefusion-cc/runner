@@ -886,6 +886,14 @@ impl crate::update::SettingsFile for FakeSettings {
         Ok(file.applies.clone())
     }
 
+    /// The files say other settings, as after a change that applies at the next start.
+    fn not_taken_live(&self) {
+        let mut file = self.0.lock().expect("settings");
+        file.look = crate::update::SettingsLook::Changed {
+            id: format!("not-live-{}", file.changes.len()),
+        };
+    }
+
     fn said(&self) -> crate::update::SettingsSaid {
         self.0.lock().expect("settings").said.clone()
     }

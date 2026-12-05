@@ -284,6 +284,8 @@ struct InForce {
     bytes: Option<Vec<u8>>,
     overrides: console_settings::Overrides,
     not_applied: Option<String>,
+    /// Settings taken that only a start applies, though they said they apply at once: the budget refused them.
+    owed: bool,
 }
 
 impl ConfigFile {
@@ -322,8 +324,14 @@ impl SettingsFile for ConfigFile {
                 };
             }
         };
-        let console = std::fs::read(console_settings::path(self.state())).ok();
-        if host == self.read && console == self.console.lock().expect("console").bytes {
+        // Read under the lock `change` writes under: never its new file beside the bytes in force before it.
+        let (console, same) = {
+            let force = self.console.lock().expect("console");
+            let console = std::fs::read(console_settings::path(self.state())).ok();
+            let same = console == force.bytes && !force.owed;
+            (console, same)
+        };
+        if host == self.read && same {
             return SettingsLook::Same;
         }
         match self.starts_on() {
@@ -347,26 +355,41 @@ impl SettingsFile for ConfigFile {
         };
         let next = console_settings::changed(&now, change);
         if next == now && bytes.is_some() == !next.is_empty() {
-            return Ok(Changed::Unchanged);
+            // The files say this already; a start may still be waited for to run with it.
+            return Ok(if self.console.lock().expect("console").bytes == bytes {
+                Changed::Unchanged
+            } else {
+                Changed::AtStart
+            });
         }
         let (_, settings) = startable_with(&self.path, &next)?;
         let live = SETTINGS
             .iter()
             .filter(|setting| now.get(setting.file) != next.get(setting.file))
             .all(|setting| setting.live);
-        console_settings::write(self.state(), &next)?;
+        // Held across the write, so that `look` never sees the new file beside the bytes in force before it.
         let mut force = self.console.lock().expect("console");
+        console_settings::write(self.state(), &next)?;
         force.not_applied = None;
         // A change that waits for a start is still under way, the console's or one in the host's file: the files stay
         // other than what runs until then, and the budget's numbers come from them only at that start.
         let host_as_started = std::fs::read(&self.path).is_ok_and(|host| host == self.read);
-        if live && host_as_started && force.bytes == bytes {
-            force.bytes = (!next.is_empty()).then(|| console_settings::text(&next));
+        let written = (!next.is_empty()).then(|| console_settings::text(&next));
+        if host_as_started && force.bytes == written {
+            // Back to what runs: a start that was waited for is no longer needed.
+            return Ok(Changed::Unchanged);
+        }
+        if live && host_as_started && !force.owed && force.bytes == bytes {
+            force.bytes = written;
             force.overrides = next;
             Ok(Changed::Live(Box::new(settings)))
         } else {
             Ok(Changed::AtStart)
         }
+    }
+
+    fn not_taken_live(&self) {
+        self.console.lock().expect("console").owed = true;
     }
 
     fn said(&self) -> SettingsSaid {
@@ -378,8 +401,10 @@ impl SettingsFile for ConfigFile {
         for setting in SETTINGS {
             let host = self.host.get(setting.file);
             let source = if force.overrides.contains_key(setting.file) {
-                said.host_values
-                    .insert(setting.console.into(), host.cloned().unwrap_or_default());
+                said.host_values.insert(
+                    setting.console.into(),
+                    host.map(|value| setting.as_console(value)).unwrap_or_default(),
+                );
                 "console"
             } else if host.is_some() {
                 "host"
@@ -778,19 +803,24 @@ fn start_on(path: &Path) -> Result<Starting, String> {
         ));
     }
     let state = host.state_dir.clone();
-    let console = console_settings::read(&state).and_then(|read| match read {
-        None => Ok(None),
-        Some((overrides, bytes)) => {
-            startable_with(path, &overrides).map(|(config, _)| Some((config, overrides, bytes)))
-        }
-    });
+    // A file that cannot be read now says nothing of what it holds: it stays where it is, and the Runner runs without
+    // it. One whose settings no Runner could start on is kept aside.
+    let console = match console_settings::load(&state) {
+        Err(why) => Err((why, false)),
+        Ok(None) => Ok(None),
+        Ok(Some(bytes)) => console_settings::settings_in(&state, &bytes)
+            .and_then(|overrides| {
+                startable_with(path, &overrides).map(|(config, _)| Some((config, overrides, bytes)))
+            })
+            .map_err(|why| (why, true)),
+    };
     let (config, force, console_said) = match console {
         Ok(Some((config, overrides, bytes))) => (
             config,
             InForce {
                 bytes: Some(bytes),
                 overrides,
-                not_applied: None,
+                ..InForce::default()
             },
             None,
         ),
@@ -802,16 +832,22 @@ fn start_on(path: &Path) -> Result<Starting, String> {
             },
             None,
         ),
-        Err(why) => {
-            let failed = console_settings::set_aside(&state, &why);
-            let said = format!(
-                "the console's settings are not applied and are kept as {}: {why}{}",
-                console_settings::SET_ASIDE,
-                failed.map_or(String::new(), |failed| format!(" ({failed})"))
-            );
+        Err((why, unusable)) => {
+            let said = if unusable {
+                let failed = console_settings::set_aside(&state, &why);
+                format!(
+                    "the console's settings are not applied and are kept as {}: {why}{}",
+                    console_settings::SET_ASIDE,
+                    failed.map_or(String::new(), |failed| format!(" ({failed})"))
+                )
+            } else {
+                format!("the console's settings are not applied this time: {why}")
+            };
             (
                 host,
                 InForce {
+                    // A file that could not be kept aside is the one this Runner runs beside: no start on it again.
+                    bytes: std::fs::read(console_settings::path(&state)).ok(),
                     not_applied: Some(console_settings::why_said(&why)),
                     ..InForce::default()
                 },
@@ -1967,6 +2003,67 @@ mod tests {
         assert_eq!(
             (config.max_jobs, config.repos),
             (Some(2), vec!["org/app".to_string()])
+        );
+    }
+
+    /// Settings the budget refused to take at once are owed a start: the files say other settings from then on, and a
+    /// later change of the budget's waits for that start too.
+    #[test]
+    fn settings_the_budget_did_not_take_at_once_are_owed_a_start() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", ""));
+        let file = here.file();
+        assert!(matches!(
+            file.change(&change(&[("max_jobs", 2.into())])),
+            Ok(Changed::Live(_))
+        ));
+        assert_eq!(file.look(), SettingsLook::Same);
+        file.not_taken_live();
+        assert!(
+            matches!(file.look(), SettingsLook::Changed { .. }),
+            "{:?}",
+            file.look()
+        );
+        assert_eq!(
+            file.change(&change(&[("max_jobs", 3.into())])),
+            Ok(Changed::AtStart)
+        );
+        assert_eq!(here.start().expect("starts").config.max_jobs, Some(3));
+    }
+
+    /// A console's file the Runner cannot read now says nothing of what it holds: the Runner starts on the host's file
+    /// alone, says why, and leaves the file where it is.
+    #[test]
+    fn a_consoles_file_that_cannot_be_read_stays_where_it_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
+        let path = console_settings::path(&here.state);
+        std::fs::write(&path, br#"{"max_jobs": 2}"#).expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("closed");
+        if std::fs::read(&path).is_ok() {
+            return; // root reads it anyway
+        }
+        let started = here.start().expect("starts");
+        assert_eq!(started.config.max_jobs, Some(3));
+        let said = started.console_said.clone().expect("said");
+        assert!(
+            said.starts_with("the console's settings are not applied this time: "),
+            "{said}"
+        );
+        assert!(started.settings.said().not_applied.is_some());
+        assert_eq!(
+            started.settings.look(),
+            SettingsLook::Same,
+            "no start again for it"
+        );
+        drop(started);
+        assert!(!here.state.join(console_settings::SET_ASIDE).exists());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("open");
+        assert_eq!(
+            here.start().expect("starts").config.max_jobs,
+            Some(2),
+            "used once it can be read"
         );
     }
 

@@ -29,6 +29,15 @@ pub type Overrides = Map<String, Value>;
 /// The console's settings in the state folder `state`, as they are now: `None` when there is no file, else the
 /// settings and the file's bytes, or why no Runner may use them.
 pub fn read(state: &Path) -> Result<Option<(Overrides, Vec<u8>)>, String> {
+    let Some(bytes) = load(state)? else {
+        return Ok(None);
+    };
+    Ok(Some((settings_in(state, &bytes)?, bytes)))
+}
+
+/// The console's file's bytes, up to one past the most it may hold: `None` when there is no file, or why it could not
+/// be read, which says nothing of what it holds.
+pub fn load(state: &Path) -> Result<Option<Vec<u8>>, String> {
     let path = state.join(FILE);
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -40,11 +49,16 @@ pub fn read(state: &Path) -> Result<Option<(Overrides, Vec<u8>)>, String> {
     file.take(MOST_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+/// The console's settings in its file's `bytes`, or why no Runner may use them.
+pub fn settings_in(state: &Path, bytes: &[u8]) -> Result<Overrides, String> {
+    let path = state.join(FILE);
     if bytes.len() as u64 > MOST_BYTES {
         return Err(format!("{}: more than {} KiB", path.display(), MOST_BYTES / 1024));
     }
-    let overrides = parse(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
-    Ok(Some((overrides, bytes)))
+    parse(bytes).map_err(|why| format!("{}: {why}", path.display()))
 }
 
 /// The console's settings in a file's bytes: one object of the settings it may set, none `null`.

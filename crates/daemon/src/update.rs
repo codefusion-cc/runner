@@ -113,6 +113,10 @@ pub trait SettingsFile: Send + Sync {
     /// on top, and says how it applies; else changes nothing and says why. Quick, but not async.
     fn change(&self, change: &SettingsChange) -> Result<Changed, String>;
 
+    /// The budget refused settings [`SettingsFile::change`] said apply at once: from now on the files say other
+    /// settings than the Runner runs with, so it starts again on them.
+    fn not_taken_live(&self) {}
+
     /// Where each setting the console can set comes from, for the report. Nothing by default.
     fn said(&self) -> SettingsSaid {
         SettingsSaid::default()
@@ -151,6 +155,16 @@ pub struct Setting {
     /// Taken up at once: a number of the budget. Otherwise the Runner starts again on it.
     pub live: bool,
     read: fn(&serde_json::Value) -> Result<serde_json::Value, String>,
+}
+
+impl Setting {
+    /// A value of the settings files as the console says it: the longest job in hours, not the file's minutes.
+    pub fn as_console(&self, value: &serde_json::Value) -> serde_json::Value {
+        match (self.file, value.as_f64()) {
+            ("deadline_minutes", Some(minutes)) => (minutes / 60.0).into(),
+            _ => value.clone(),
+        }
+    }
 }
 
 /// Every setting the console can set. A new one is a line here and, when it is a new kind of value, a reader.
@@ -501,6 +515,21 @@ impl UpdateFile {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// The report says the host's longest job in the console's hours; every other value as the file has it.
+    #[test]
+    fn a_files_value_is_said_in_the_consoles_unit() {
+        let hours = setting("maxJobHours").expect("a setting");
+        assert_eq!(hours.as_console(&serde_json::json!(90)), serde_json::json!(1.5));
+        assert_eq!(hours.as_console(&serde_json::json!(360)), serde_json::json!(6.0));
+        let jobs = setting("maxJobs").expect("a setting");
+        assert_eq!(jobs.as_console(&serde_json::json!(90)), serde_json::json!(90));
+        let vcpus = setting("vcpus").expect("a setting");
+        assert_eq!(
+            vcpus.as_console(&serde_json::json!({"cf-4g": 3})),
+            serde_json::json!({"cf-4g": 3})
+        );
+    }
 
     fn pending(from: &str, to: &str, starts: u32) -> Pending {
         Pending {

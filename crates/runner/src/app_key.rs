@@ -20,9 +20,9 @@ pub const KEY_FILE: &str = "app.pem";
 /// file a link in its place named.
 const REMEMBERED: &str = "app-key-file";
 
-/// Held while a settings file is read, changed and put back, by the key's take-out and by the console's settings
-/// (`ConfigFile::change`): each on a thread of its own, one would undo the other's change. A Runner started beside
-/// it waits for the state folder's lock (`only_runner`) before it changes the file.
+/// Held while a settings file is read, changed and put back by the key's take-out, and while the console's settings
+/// are read, checked against it and written (`ConfigFile::change`): one change at a time in this program. A Runner
+/// started beside it waits for the state folder's lock (`only_runner`) before it changes the file.
 static CHANGING: Mutex<()> = Mutex::new(());
 
 /// One change of the settings file at a time in this program: held from the read to the write.

@@ -8103,7 +8103,8 @@ async fn a_live_settings_change_applies_at_once_and_stops_nothing() {
     );
 }
 
-/// What the files took but the budget refuses is said, and the budget keeps its numbers.
+/// What the files took but the budget refuses is said, the budget keeps its numbers, and the Runner starts again on
+/// the files, which now say other settings than run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_the_budget_refuses_are_said_and_the_budget_keeps_its_own() {
     let rig = Rig::new(2).await;
@@ -8113,14 +8114,16 @@ async fn settings_the_budget_refuses_are_said_and_the_budget_keeps_its_own() {
     wrong.cpu_overcommit_percent = 150;
     rig.settings.applies(Changed::Live(Box::new(wrong)));
     let (ok, message) = settings_command(&rig, json!({"cpuOvercommitPercent": 150})).await;
-    assert_eq!(ok, json!(false));
+    assert_eq!(ok, json!(true));
     assert_eq!(
         message,
         json!(
-            "kept, and they apply when the Runner starts again: a CPU overcommit of 150% on a host that books vCPUs 1:1 (a Mac, or a trusted host)"
+            "the new settings are kept; the Runner starts again on them once no machine stands, as they could not apply at once: a CPU overcommit of 150% on a host that books vCPUs 1:1 (a Mac, or a trusted host)"
         )
     );
     assert_eq!(rig.machines.settings(), before);
+    rig.settles("the restart", || rig.service.restart_requested())
+        .await;
 }
 
 /// The same settings again change nothing and say so.

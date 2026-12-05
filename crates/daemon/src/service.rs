@@ -2973,11 +2973,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     )
                 }
                 Err(error) => {
-                    // The files took them, so the next start does too.
-                    tracing::warn!(%error, "the console's new settings are kept and apply when the Runner starts again");
+                    // The files took them, so the next start does: they now say other settings than run.
+                    tracing::warn!(%error, "the budget refused the console's new settings; the Runner starts again on them");
+                    file.not_taken_live();
+                    self.look_at_settings();
                     (
-                        false,
-                        format!("kept, and they apply when the Runner starts again: {error}"),
+                        true,
+                        format!(
+                            "the new settings are kept; the Runner starts again on them once no machine stands, as they could not apply at once: {error}"
+                        ),
                     )
                 }
             },
