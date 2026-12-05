@@ -40,6 +40,22 @@ impl StatusError {
             || (self.status == 403 && (self.retry_after.is_some() || self.body.contains("rate limit")))
     }
 
+    /// Whether the refusal carries GitHub's documented rate-limit signature, and nothing that says otherwise: a 403
+    /// or a 429 whose message names a rate limit ("API rate limit exceeded", "You have exceeded a secondary rate
+    /// limit"), with no call left (`x-ratelimit-remaining: 0`) or a wait asked for (`Retry-After`), and no word of a
+    /// refused access ("Resource not accessible", suspended, not installed). Stricter than
+    /// [`StatusError::is_rate_limited`], which takes a 403 on the call that used the last unit for a limit whatever
+    /// its message: for decisions where a refusal of access read as a limit would serve what GitHub refused.
+    pub fn is_rate_limit_signature(&self) -> bool {
+        let body = self.body.to_ascii_lowercase();
+        let refused = ["not accessible", "suspended", "not installed"]
+            .iter()
+            .any(|words| body.contains(words));
+        let used_up =
+            self.rate.as_ref().is_some_and(|rate| rate.remaining == 0) || self.retry_after.is_some();
+        matches!(self.status, 403 | 429) && body.contains("rate limit") && used_up && !refused
+    }
+
     /// Whether GitHub refused for a permission the App lacks or something it does not show: a 403 or a 404 that is
     /// no rate limit.
     pub fn is_refused_access(&self) -> bool {
@@ -119,9 +135,22 @@ impl Error {
         }
     }
 
+    /// GitHub's clock when it answered (its `Date`), in seconds since 1970, when it answered with a status that had one.
+    pub fn server_time(&self) -> Option<i64> {
+        match self {
+            Error::Status(s) => s.server_time,
+            _ => None,
+        }
+    }
+
     /// Whether GitHub refused the call for its rate limits ([`StatusError::is_rate_limited`]).
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, Error::Status(s) if s.is_rate_limited())
+    }
+
+    /// Whether GitHub's refusal carries its rate-limit signature ([`StatusError::is_rate_limit_signature`]).
+    pub fn is_rate_limit_signature(&self) -> bool {
+        matches!(self, Error::Status(s) if s.is_rate_limit_signature())
     }
 
     /// Whether trying the same call again later can work: network trouble, rate limits and server errors do; a
@@ -134,5 +163,68 @@ impl Error {
             }
             Error::Decode { .. } | Error::Key(_) | Error::Refused(_) | Error::Local(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(status: u16, body: &str, remaining: Option<u64>, retry_after: Option<u64>) -> StatusError {
+        StatusError {
+            method: "GET".into(),
+            path: "/installation/repositories".into(),
+            status,
+            body: body.into(),
+            retry_after: retry_after.map(Duration::from_secs),
+            server_time: None,
+            rate: remaining.map(|remaining| {
+                Box::new(RateBudget {
+                    remaining,
+                    limit: Some(5000),
+                    reset: 1_800_000_000,
+                })
+            }),
+        }
+    }
+
+    #[test]
+    fn only_githubs_rate_limit_signature_is_one_and_never_a_refused_access() {
+        let primary = r#"{"message":"API rate limit exceeded for installation ID 1."}"#;
+        let secondary = r#"{"message":"You have exceeded a secondary rate limit. Please wait."}"#;
+        let access = r#"{"message":"Resource not accessible by integration"}"#;
+        for (case, error, signature) in [
+            ("primary 403", refusal(403, primary, Some(0), Some(61)), true),
+            ("primary 429", refusal(429, primary, Some(0), None), true),
+            ("secondary", refusal(403, secondary, None, Some(60)), true),
+            (
+                "access on the last unit",
+                refusal(403, access, Some(0), Some(61)),
+                false,
+            ),
+            ("access", refusal(403, access, Some(12), None), false),
+            (
+                "suspended",
+                refusal(
+                    403,
+                    "This installation has been suspended; rate limit",
+                    Some(0),
+                    None,
+                ),
+                false,
+            ),
+            ("message alone", refusal(403, primary, Some(3), None), false),
+            (
+                "used up, no message",
+                refusal(403, "Forbidden", Some(0), Some(61)),
+                false,
+            ),
+            ("404", refusal(404, primary, Some(0), Some(61)), false),
+            ("500", refusal(500, primary, Some(0), Some(61)), false),
+        ] {
+            assert_eq!(error.is_rate_limit_signature(), signature, "{case}");
+        }
+        // The looser rule takes the access refusal on the last unit for a limit, as #119's callers read it.
+        assert!(refusal(403, access, Some(0), Some(61)).is_rate_limited());
     }
 }
