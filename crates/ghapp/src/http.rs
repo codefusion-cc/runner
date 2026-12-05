@@ -5,7 +5,7 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{RequestBuilder, StatusCode, Url};
 
-use crate::error::{Error, StatusError};
+use crate::error::{Error, RateBudget, StatusError};
 
 /// The largest response body that is read. GitHub's answers to these calls are a few kilobytes, a workflow file at
 /// most 512 KiB before its encoding; anything longer is refused instead of held in memory.
@@ -244,36 +244,67 @@ impl Http {
         let text = String::from_utf8_lossy(&body[..body.len().min(512)])
             .trim()
             .to_string();
-        Err(Error::Status(StatusError {
+        Err(Error::Status(status_error(
             method,
             path,
-            status: status.as_u16(),
-            body: text,
-            retry_after: retry_after(&headers),
-            server_time: server_time(&headers),
-        }))
+            status.as_u16(),
+            text,
+            &headers,
+        )))
     }
 }
 
+/// An answer's refusal, with what its headers say of waits, GitHub's clock and its rate limit.
+pub(crate) fn status_error(
+    method: String,
+    path: String,
+    status: u16,
+    body: String,
+    headers: &HeaderMap,
+) -> StatusError {
+    let rate = rate_budget(headers);
+    StatusError {
+        method,
+        path,
+        status,
+        body,
+        retry_after: retry_after(headers, rate),
+        server_time: server_time(headers),
+        rate: rate.map(Box::new),
+    }
+}
+
+/// What an answer says of the rate limit its call counts against: `x-ratelimit-remaining`, `x-ratelimit-limit` and
+/// `x-ratelimit-reset`. None unless the calls left and the reset are both whole numbers that fit; a limit that is
+/// none is left out.
+pub fn rate_budget(headers: &HeaderMap) -> Option<RateBudget> {
+    Some(RateBudget {
+        remaining: header_number(headers, "x-ratelimit-remaining")?,
+        limit: header_number(headers, "x-ratelimit-limit"),
+        reset: i64::try_from(header_number(headers, "x-ratelimit-reset")?).ok()?,
+    })
+}
+
+/// A header that holds a whole number, read as one; none when it is missing or holds anything else.
+fn header_number(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok()
+}
+
 /// The wait an answer asks for: `Retry-After` in whole seconds (GitHub sends seconds; a date is not read), else, for
-/// a rate limit used up (`x-ratelimit-remaining: 0`), until `x-ratelimit-reset` by the answer's own clock (`Date`),
-/// at least a second.
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
-    if let Some(seconds) = number(RETRY_AFTER.as_str()) {
+/// a rate limit used up (`rate`, read from the same headers, with no call left), until its reset by the answer's own
+/// clock (`Date`), at least a second.
+fn retry_after(headers: &HeaderMap, rate: Option<RateBudget>) -> Option<Duration> {
+    if let Some(seconds) = header_number(headers, RETRY_AFTER.as_str()) {
         return Some(Duration::from_secs(seconds));
     }
-    if number("x-ratelimit-remaining")? != 0 {
-        return None;
-    }
-    let reset = i64::try_from(number("x-ratelimit-reset")?).ok()?;
+    let rate = rate.filter(|rate| rate.remaining == 0)?;
     let now = server_time(headers).unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
     });
     Some(Duration::from_secs(
-        u64::try_from(reset.saturating_sub(now)).unwrap_or(0).max(1),
+        u64::try_from(rate.reset.saturating_sub(now)).unwrap_or(0).max(1),
     ))
 }
 

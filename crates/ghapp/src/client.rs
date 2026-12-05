@@ -11,8 +11,8 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::error::Error;
-use crate::http::{Http, Response};
+use crate::error::{Error, RateBudget};
+use crate::http::{Http, Response, rate_budget};
 use crate::rest::{Installed, MAX_PAGES, Rest, decode};
 use crate::source::TokenSource;
 
@@ -293,6 +293,8 @@ struct Inner {
     variables: Mutex<HashMap<(String, String), Tagged<VariablesPage>>>,
     /// What each repository's queue last read as.
     queue: Mutex<HashMap<String, QueueCache>>,
+    /// What GitHub's latest answer to a call of each installation said of its rate limit.
+    budgets: Mutex<BTreeMap<i64, RateBudget>>,
 }
 
 /// A GitHub App's REST client. Cheap to clone; safe to share. Its tokens come from a [`TokenSource`]: the CodeFusion
@@ -321,7 +323,50 @@ impl GitHubApp {
                 workflows: Mutex::new(HashMap::new()),
                 variables: Mutex::new(HashMap::new()),
                 queue: Mutex::new(HashMap::new()),
+                budgets: Mutex::new(BTreeMap::new()),
             }),
+        }
+    }
+
+    /// What GitHub's latest answer to a call of each installation said of its rate limit: the calls left, the limit,
+    /// and when it resets. An installation no answer said it of is not named. A refusal for the rate limit leaves no
+    /// call, whatever its headers count, until the wait it names is over.
+    pub fn rate_budgets(&self) -> BTreeMap<i64, RateBudget> {
+        self.inner.budgets.lock().expect("budgets").clone()
+    }
+
+    /// Keeps what an answer to a call of `installation` said of its rate limit; an answer that said nothing of it
+    /// changes nothing.
+    fn heard(&self, installation: i64, answer: &Result<Response, Error>) {
+        let told = match answer {
+            Ok(response) => rate_budget(&response.headers),
+            Err(Error::Status(refused)) if refused.is_rate_limited() => {
+                // Calls work again once the wait GitHub named is over: a secondary limit's comes before the hour's
+                // reset its headers name.
+                let reset = match refused.retry_after {
+                    Some(wait) => Some(
+                        refused
+                            .server_time
+                            .unwrap_or_else(|| self.now_epoch())
+                            .saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX)),
+                    ),
+                    None => refused.rate.as_ref().map(|rate| rate.reset),
+                };
+                reset.map(|reset| RateBudget {
+                    remaining: 0,
+                    limit: refused.rate.as_ref().and_then(|rate| rate.limit),
+                    reset,
+                })
+            }
+            Err(Error::Status(refused)) => refused.rate.as_deref().copied(),
+            Err(_) => None,
+        };
+        if let Some(told) = told {
+            self.inner
+                .budgets
+                .lock()
+                .expect("budgets")
+                .insert(installation, told);
         }
     }
 
@@ -367,7 +412,8 @@ impl GitHubApp {
         path: &str,
         etag: Option<&str>,
     ) -> Result<Response, Error> {
-        self.inner
+        let answer = self
+            .inner
             .rest
             .as_installation(
                 Installed {
@@ -380,7 +426,9 @@ impl GitHubApp {
                 etag,
                 None,
             )
-            .await
+            .await;
+        self.heard(installation, &answer);
+        answer
     }
 
     /// Every page of an installation's listing `first` from page `from` on, `read` of its pages read already. A

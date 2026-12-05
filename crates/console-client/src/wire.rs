@@ -152,6 +152,26 @@ pub struct HeldJobs {
     pub oldest_wait_seconds: u64,
 }
 
+/// The most installations [`Status::github_rate_limits`] names.
+pub const MAX_RATE_LIMITS: usize = 16;
+
+/// What GitHub's latest answer to a REST call of one installation of the App said of the installation's rate limit,
+/// which every host of the installation and the console spend together: `x-ratelimit-remaining`, `x-ratelimit-limit`
+/// and `x-ratelimit-reset`. An answer refused for the rate limit leaves no call until the wait it names is over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubRateLimit {
+    /// The installation's ID.
+    pub installation: i64,
+    /// The calls left until the reset.
+    pub remaining: u64,
+    /// The calls the limit allows until the reset; left out when GitHub did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// When the limit resets, or a refusal's wait is over (ISO 8601, by GitHub's clock).
+    pub reset_at: String,
+}
+
 /// The most entries of [`Status::holds`].
 pub const MAX_HOLDS: usize = 8;
 
@@ -358,6 +378,11 @@ pub struct Status {
     /// before it said them; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_jobs: Vec<HeldJobs>,
+    /// Each installation's REST rate limit as GitHub's latest answer to a call of this Runner said it, at most
+    /// [`MAX_RATE_LIMITS`]. Left out before any answer said it, and by a Runner from before it said it; a console from
+    /// before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub github_rate_limits: Vec<GithubRateLimit>,
     /// Whether a Docker daemon starts in this host's job machines, as the Runner's own check found: while it does
     /// not, the host serves no `cf-docker` label set and answers a test run with Docker `never:`. Left out until the
     /// first check ended, and by a Runner from before it checked; a console from before ignores it.

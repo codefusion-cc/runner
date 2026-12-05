@@ -1327,3 +1327,95 @@ async fn a_queued_run_is_read_before_runs_under_way() {
         )]
     );
 }
+
+// added: what GitHub's latest answer to a call of an installation said of its rate limit is kept by installation:
+// nothing before any answer said it, each later answer's word in place of the one before (a 304's too), a header that
+// is no number never read as one, and a refusal for the rate limit as no call left until its wait is over.
+#[tokio::test]
+async fn each_installations_rate_limit_is_kept_as_githubs_latest_answer_said_it() {
+    use cf_ghapp::RateBudget;
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    h.app.repositories(1).await.unwrap();
+    assert!(h.app.rate_budgets().is_empty(), "no answer said it");
+
+    let budget = |remaining, limit, reset| RateBudget {
+        remaining,
+        limit,
+        reset,
+    };
+    h.fake.set_rate_headers(Some(["4999", "5000", "1800000000"]));
+    h.app.repositories(1).await.unwrap();
+    assert_eq!(
+        h.app.rate_budgets().into_iter().collect::<Vec<_>>(),
+        vec![(1, budget(4999, Some(5000), 1_800_000_000))]
+    );
+    h.fake.set_rate_headers(Some(["4990", "5000", "1800000000"]));
+    h.app.variables(1, "org/app").await.unwrap();
+    h.fake.set_rate_headers(Some(["4989", "5000", "1800000000"]));
+    let before = h.fake.not_modified();
+    h.app.variables(1, "org/app").await.unwrap();
+    assert!(h.fake.not_modified() > before, "answered 304");
+    assert_eq!(h.app.rate_budgets()[&1], budget(4989, Some(5000), 1_800_000_000));
+
+    // Headers that are no numbers: the call goes on, and they say nothing.
+    for bad in [
+        ["many", "5000", "1800000000"],
+        ["-1", "5000", "1800000000"],
+        ["10", "5000", "soon"],
+        ["", "", ""],
+        ["99999999999999999999999", "5000", "1800000000"],
+        ["10", "5000", "18446744073709551615"],
+    ] {
+        h.fake.set_rate_headers(Some(bad));
+        h.app.repositories(1).await.unwrap();
+        assert_eq!(
+            h.app.rate_budgets()[&1],
+            budget(4989, Some(5000), 1_800_000_000),
+            "{bad:?}"
+        );
+    }
+    // A limit that is none is left out.
+    h.fake.set_rate_headers(Some(["12", "lots", "1800000100"]));
+    h.app.repositories(1).await.unwrap();
+    assert_eq!(h.app.rate_budgets()[&1], budget(12, None, 1_800_000_100));
+    h.fake.set_rate_headers(None);
+
+    // The hour's limit used up: no call left until its reset.
+    h.fake.fail(
+        "GET /installation/repositories",
+        Reply::status_json(403, &serde_json::json!({"message": "API rate limit exceeded"}))
+            .with_header("x-ratelimit-remaining", "0")
+            .with_header("x-ratelimit-limit", "5000")
+            .with_header("x-ratelimit-reset", "1800003600"),
+        1,
+    );
+    assert!(h.app.repositories(1).await.is_err());
+    assert_eq!(h.app.rate_budgets()[&1], budget(0, Some(5000), 1_800_003_600));
+
+    // A secondary limit: none left until its wait is over, though its headers count calls left.
+    h.fake.fail(
+        "GET /installation/repositories",
+        Reply::status_json(403, &serde_json::json!({"message": "secondary rate limit"}))
+            .with_header("retry-after", "600")
+            .with_header("x-ratelimit-remaining", "4000")
+            .with_header("x-ratelimit-limit", "5000")
+            .with_header("x-ratelimit-reset", "1800003600"),
+        1,
+    );
+    assert!(h.app.repositories(1).await.is_err());
+    let secondary = h.app.rate_budgets()[&1];
+    let now = h.app.now_epoch();
+    assert_eq!((secondary.remaining, secondary.limit), (0, Some(5000)));
+    assert!(
+        (now + 590..=now + 600).contains(&secondary.reset),
+        "{secondary:?} at {now}"
+    );
+
+    // Another installation is kept apart; a refusal that is no rate limit and says nothing changes nothing.
+    h.fake
+        .fail("GET /installation/repositories", Reply::text(404, "no"), 1);
+    assert!(h.app.repositories(1).await.is_err());
+    assert_eq!(h.app.rate_budgets()[&1], secondary);
+    assert_eq!(h.app.rate_budgets().len(), 1);
+}

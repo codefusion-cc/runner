@@ -16,6 +16,20 @@ pub struct StatusError {
     pub retry_after: Option<Duration>,
     /// GitHub's clock when it answered, from the `Date` header, in seconds since the epoch.
     pub server_time: Option<i64>,
+    /// What the answer said of the rate limit the call counts against, when it said it. Boxed: every call's error
+    /// carries this type, and it stays small.
+    pub rate: Option<Box<RateBudget>>,
+}
+
+/// What GitHub said of a rate limit in one answer (`x-ratelimit-remaining`, `x-ratelimit-limit`, `x-ratelimit-reset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateBudget {
+    /// The calls left until the reset.
+    pub remaining: u64,
+    /// The calls the limit allows until the reset; none when the answer did not say.
+    pub limit: Option<u64>,
+    /// When the limit resets, in seconds since 1970 by GitHub's clock.
+    pub reset: i64,
 }
 
 impl StatusError {
