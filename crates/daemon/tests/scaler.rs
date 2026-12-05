@@ -1585,14 +1585,18 @@ async fn on_a_host_that_overcommits_a_job_in_line_past_two_minutes_keeps_its_pla
         .unwrap();
     assert_eq!(h.machines.snapshot().waiting, 1, "the second waits for cores");
     assert_eq!(capacity, 2, "the running job and the one in line");
+    // Two minutes pass for GitHub's side and for the host's budget alike.
     h.clock
         .advance(Duration::from_millis(cf_budget::OVERCOMMIT_WAIT.0));
+    pass(&h.machines, cf_budget::OVERCOMMIT_WAIT.0 / 1000);
+    assert_eq!(h.machines.snapshot().waiting, 1, "2 min: it still waits here");
     assert_eq!(
         h.scaler.scale(None).await.unwrap(),
         2,
         "2 min: the place still counts, and the offer stands"
     );
     h.clock.advance(Duration::from_secs(30));
+    pass(&h.machines, 30);
     assert_eq!(h.scaler.scale(None).await.unwrap(), 2, "2 min 30 s");
     finish(&h.hosts, &mut h.scaler, &running, pull_job(REPO, 1), 1).await;
     h.scaler.scale(None).await.unwrap();
