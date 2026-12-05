@@ -108,6 +108,15 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   stranger's code, and runs only on the default branch's sets. Without the permission, or when GitHub does not
   answer, only the default branch's sets are served, the console hears why, and no set a queued job had is closed
   for it for up to 24 hours, the longest GitHub lets a job wait.
+- The workflows' listing and both listings of variables are asked for with their ETag too. GitHub's rate limit (a 403
+  with `x-ratelimit-remaining: 0`, a 403 with `Retry-After` for a secondary limit, or a 429) holds back every other
+  call of that installation until the reset it names, at least 10 seconds and at most an hour away, plus up to 30
+  seconds at random, so hosts that share an installation do not ask again in one second; the next look comes then,
+  not at the next discovery. What was read before the limit is served at once, and the console hears which
+  repositories were not read and when they will be. A rate-limited 403 is never read as a missing permission:
+  variables refused so keep the sets they made, and a repository is never served with empty ones. A Runner started
+  again while the limit holds serves the scale sets GitHub still has under its name for the repositories it could
+  not read, until a look reads them.
 - Which job goes first is the Runner's to choose only among the jobs it holds: those that wait for room on the Mac,
   across its scale sets, and the offers of one message. Within one scale set, GitHub chooses which assigned job each
   Actions runner gets. A job message names its repository, its name, its run, the run's event and its workflow file at
