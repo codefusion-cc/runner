@@ -240,12 +240,7 @@ fn the_defaults_are_never_refused_for_a_small_disk() {
 
 /// A budget that has seen a minute of readings with this much free disk.
 fn watched_with_free(settings: Settings, free: u64) -> cf_budget::Budget {
-    let mut budget = cf_budget::Budget::new(settings).unwrap();
-    watch(&mut budget, 0, 60, |r| {
-        r.available_bytes = 10 * GIB;
-        r.disk_free_bytes = free;
-    });
-    budget
+    watched_with(settings, free, 0)
 }
 
 #[test]

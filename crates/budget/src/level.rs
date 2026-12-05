@@ -274,7 +274,6 @@ impl Watch {
     }
 }
 
-/// The limits in force for a reading. Without one, a workstation counts as in use.
 /// Whether the disk takes no job whose disk may grow by `growth`: less free than the hold and that growth with what
 /// the system frees as soon as it is needed, or less free than the stop, under which a job is being stopped for disk
 /// whatever the system would free. A host under its stop is closed even when what it would free meets the hold.
@@ -283,9 +282,16 @@ pub(crate) fn disk_low(settings: &Settings, reading: &HostReading, growth: u64) 
         .disk_free_bytes
         .saturating_add(reading.disk_reclaimable_bytes)
         < settings.disk_hold_bytes.saturating_add(growth)
-        || reading.disk_free_bytes < settings.disk_evict_bytes
+        || under_stop(settings, reading)
 }
 
+/// Whether the disk has less free than the stop ([`Settings::disk_evict_bytes`]), not counting what the system would
+/// free: a job is stopped for disk.
+pub(crate) fn under_stop(settings: &Settings, reading: &HostReading) -> bool {
+    reading.disk_free_bytes < settings.disk_evict_bytes
+}
+
+/// The limits in force for a reading. Without one, a workstation counts as in use.
 pub(crate) fn profile_for<'a>(settings: &'a Settings, reading: Option<&HostReading>) -> &'a Profile {
     if person_there(settings, reading) {
         &settings.in_use

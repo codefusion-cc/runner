@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use thiserror::Error;
 
-use crate::level::{Watch, disk_low, person_there, profile_for};
+use crate::level::{Watch, disk_low, person_there, profile_for, under_stop};
 use crate::{
     CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, OVERCOMMIT_WAIT, Profile, Settings,
     SettingsError, Size, Trouble,
@@ -1413,7 +1413,7 @@ impl Budget {
         let reading = self.watch.fresh(&self.settings, now)?;
         if self.watch.memory_emergency(&self.settings, now) {
             Some(EvictionCause::Memory)
-        } else if reading.disk_free_bytes < self.settings.disk_evict_bytes {
+        } else if under_stop(&self.settings, reading) {
             Some(EvictionCause::Disk)
         } else {
             None
