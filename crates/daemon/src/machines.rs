@@ -756,6 +756,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         }
     }
 
+    /// Whether the queue's last read found jobs for this scale set ([`Machines::set_demand`]); `None` when it named
+    /// none.
+    pub fn queued(&self, set: &SetKey) -> Option<bool> {
+        self.lock().demand.get(set).copied()
+    }
+
     /// Takes new jobs or not, as the console or the person asks. The polls in flight are told, since each still
     /// offers GitHub the slot the Mac had when it began.
     pub fn pause(&self, paused: bool) {

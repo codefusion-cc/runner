@@ -331,14 +331,17 @@ could not remove; `--leave` also tells the console the Mac is gone, `--purge` de
 Two size labels are for deploys: `cf-deploy` (a `cf-2g` machine) and `cf-deploy-4g` (a `cf-4g` machine, with a
 host's `vcpus` for `cf-4g`). A deploy job runs in a machine of its own, as any job does, and it goes first: before
 every job in line but those of `first_labels`, and a job of another size that waits never holds the host against a
-deploy that fits. A deploy that does not fit holds the host as a job put first does. Its scale set offers room before
-the others' once the Runner has read that a deploy is queued.
+deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host as a
+job put first does. Its scale set offers room before the others' once the Runner has read that a deploy is queued.
 
 Every shared host whose jobs run in machines, and that `only_labels` keeps for no other labels, serves both labels for
-every repository it serves, whether a workflow names them yet or not. A container host (`"sandbox": "container"`) and a trusted host serve neither, even when a
-workflow names one: a deploy job holds deploy tokens, so it never runs beside the host's kernel. An idle deploy set
-costs a host, per repository, two more scale sets, each with a session and a long poll held open, and no REST call:
-the queue is read once per repository.
+every private repository it serves, whether a workflow names them yet or not. A public repository gets neither: a
+fork's pull request could name them and go ahead of every job. Its workflows or queue naming one is a problem line in
+the report, and a fork's queued deploy job counts for nothing. A repository that turns public loses its deploy sets at
+the next look. A container host (`"sandbox": "container"`) and a trusted host serve neither, even when a workflow
+names one: a deploy job holds deploy tokens, so it never runs beside the host's kernel. An idle deploy set costs a
+host, per repository, two more scale sets, each with a session and a long poll held open, and no REST call: the queue
+is read once per repository.
 
 A workflow moves a job onto them through a repository variable that falls back to today's label, so nothing waits for
 a host while the fleet updates:
@@ -473,10 +476,16 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   size they always keep out is not offered at all. A running deploy books a kept machine first. A `cf-deploy` may use a
   kept `cf-deploy-4g` machine, and the rest of it stays kept; a `cf-deploy-4g` never counts on a kept `cf-deploy`. Kept
   vCPUs count as machines about to start on a host that overcommits its CPUs, and kept machines count against
-  `max_machines`. Counts go from 0 to 8, and a reserve the host could never hold at once is refused at start with the
-  numbers. A container host or a trusted host refuses it. The console's sizes and `status` name the kept machines and
-  how many are free. Still missing: the console's `settings` command does not set it, and an older Runner refuses a
-  file that names it, so take it out before going back to one.
+  `max_machines`. Counts go from 0 to 8. A reserve the host could never hold at once is refused at start with the
+  numbers, and so is one beside which a size the host runs would never fit, or that leaves no machine for other jobs.
+  A container host or a trusted host refuses it. The console's sizes and `status` name the kept machines and how many
+  are free. A free kept machine alone does not make a full host read GitHub's queue: a deploy goes to its set's polls
+  without it. Still missing: the console's `settings` command does not set it.
+
+  The way back: an older Runner refuses a file that names `deploy_reserve`, and it cannot read a deploy machine's
+  record, so it would kill a deploy that runs. The console's `update-to` never installs a commit older than the running
+  one, and every update waits for all machines to end first, deploys too. To go back by hand: take `deploy_reserve`
+  out of the host file, pause the host and let its deploy jobs end, then install the older build.
 
 ## Build and try it
 

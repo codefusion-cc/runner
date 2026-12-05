@@ -1394,12 +1394,11 @@ impl Budget {
     /// take the memory a job that waits for CPUs alone needs ([`Budget::holds_up`]).
     fn in_turn_beside(&self, now: Now, size: Size, beside: &[Size]) -> Result<(), Refusal> {
         if size.is_deploy() {
-            // A deploy takes the first turn: only the jobs put first and the deploys that wait go before it, and a job
-            // that waits for CPUs alone, which holds up nobody, still keeps the memory it needs from it.
+            // A deploy takes the first turn: only the jobs put first and the deploys that wait go before it. A job
+            // behind it that waits for CPUs alone keeps none of its memory from it: once the CPUs come, the deploy,
+            // ahead in line, would start first and take that memory anyway, so holding it back gains that job nothing.
             return self
-                .held_up_by(now, beside, |waiter| {
-                    waiter.turn.first || waiter.size.is_deploy() || !self.holds_up(now, waiter, &[])
-                })
+                .held_up_by(now, beside, |waiter| waiter.turn.first || waiter.size.is_deploy())
                 .map_or(Ok(()), Err);
         }
         self.made_for(size)?;
@@ -1407,15 +1406,12 @@ impl Budget {
     }
 
     /// Whether one of the waiting jobs `passed`, which the host keeps out for now, keeps out a slot of `size` that would
-    /// take the memory it needs ([`Budget::holds_up`]): what [`Budget::observe`] and the status both ask. A deploy
-    /// goes before the line, so it leaves its memory also to such a job behind it ([`Budget::in_turn_beside`]).
+    /// take the memory it needs ([`Budget::holds_up`]): what [`Budget::observe`] and the status both ask.
     fn kept_out_by_passed(&self, now: Now, size: Size, passed: &[SlotId]) -> Option<Refusal> {
-        if passed.is_empty() && !size.is_deploy() {
+        if passed.is_empty() {
             return None;
         }
-        self.held_up_by(now, &[size], |waiter| {
-            passed.contains(&waiter.slot) || (size.is_deploy() && !self.holds_up(now, waiter, &[]))
-        })
+        self.held_up_by(now, &[size], |waiter| passed.contains(&waiter.slot))
     }
 
     /// How long the assigned job that waits under `slot` has waited, or `None` when none waits under it.

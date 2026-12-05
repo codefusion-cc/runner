@@ -495,34 +495,20 @@ fn room_offered_together_leaves_a_job_that_waits_for_cpus_its_memory() {
 }
 
 #[test]
-fn a_deploy_passes_a_job_that_waits_for_cpus_only_if_it_leaves_it_its_memory() {
+fn a_deploy_that_fits_starts_before_a_job_behind_it_that_waits_for_cpus() {
+    // The deploy is ahead of the cf-8g in line: held back, it would start first the moment the CPUs come and take the
+    // memory then, so it waits for nothing and the cf-8g gains nothing. It starts now.
     let (mut budget, cf8g) = cpu_waiter_on_a_small_host();
-    // A cf-deploy-4g is a cf-4g machine: beside the cf-2g it would leave the cf-8g short of memory.
+    assert_eq!(budget.fits(secs(60), Size::Deploy4), Ok(()));
+    assert_eq!(budget.free_of(secs(60), Size::Deploy4), 1);
+    let Assigned::Start(_) = budget.assign(secs(60), Size::Deploy4) else {
+        panic!("the cf-deploy-4g should start");
+    };
+    // Now our machines hold the memory the cf-8g needs: it holds up those behind it until they end.
     assert_eq!(
-        budget.fits(secs(60), Size::Deploy4),
+        budget.fits(secs(60), G2),
         Err(Refusal::AssignedFirst { waiting: 1 })
     );
-    assert_eq!(budget.free_of(secs(60), Size::Deploy4), 0);
-    let Assigned::Waits { slot: deploy, .. } = budget.assign(secs(60), Size::Deploy4) else {
-        panic!("the cf-deploy-4g should wait");
-    };
-    let total = budget.settings().total_bytes;
-    let started: Vec<SlotId> = watch(&mut budget, 61, 61, |reading| {
-        reading.available_bytes = total;
-        reading.cpu_busy_percent = None;
-    })
-    .into_iter()
-    .map(|(_, grant)| grant.slot)
-    .collect();
-    assert!(
-        started.is_empty(),
-        "the deploy goes first in line, but not into the cf-8g's memory"
-    );
-    assert_eq!(budget.withdraw(deploy), Ok(Size::Deploy4));
-    // A cf-deploy leaves it room, and passes; the host stays open.
-    assert_eq!(budget.free_of(secs(61), Size::Deploy2), 1);
-    assert!(budget.claim(secs(61), Size::Deploy2).is_ok());
-    assert_eq!(budget.level(secs(61)), Level::Open);
     assert_eq!(budget.withdraw(cf8g), Ok(G8));
 }
 

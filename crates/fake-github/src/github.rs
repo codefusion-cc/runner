@@ -624,6 +624,13 @@ impl FakeGithub {
         );
     }
 
+    /// Makes a repository private or public, as its owner does in its settings.
+    pub fn set_private(&self, full_name: &str, private: bool) {
+        if let Some(repo) = self.lock().repos.get_mut(full_name) {
+            repo.private = private;
+        }
+    }
+
     /// Sets a workflow file of a repository.
     pub fn set_workflow(&self, repo: &str, file: &str, content: &str) {
         if let Some(r) = self.lock().repos.get_mut(repo) {

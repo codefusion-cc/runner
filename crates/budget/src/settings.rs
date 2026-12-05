@@ -287,6 +287,21 @@ pub enum SettingsError {
         cap_bytes: u64,
         cpus: u32,
     },
+    /// Machines kept for deploys that leave a size this host runs without them no room, even with nothing else
+    /// running: its sets would go without a word, or no machine would be left for other jobs.
+    #[error(
+        "deploy_reserve keeps {machines} machines with {kept_bytes} bytes and {kept_cpus} vCPUs, which leave no room \
+         for a {size} beside them ({why}): CI may use {cap_bytes} bytes and {cpus} CPUs here"
+    )]
+    DeployReserveShutsOut {
+        machines: u32,
+        kept_bytes: u64,
+        kept_cpus: u32,
+        size: &'static str,
+        why: &'static str,
+        cap_bytes: u64,
+        cpus: u32,
+    },
 }
 
 /// What a container host's disk settings leave short of, though the Runner starts on them: the file system of the
@@ -1008,6 +1023,13 @@ impl Settings {
     /// Whether the machines kept for deploys fit the host together, with nothing else running.
     fn check_reserve(&self) -> Result<(), SettingsError> {
         let kept = self.kept_left([]);
+        let machines = kept.len() as u32;
+        let kept_bytes = kept.iter().map(|size| self.host_bytes(*size)).sum();
+        let kept_cpus = kept.iter().map(|size| self.vcpus_of(*size)).sum();
+        let cap_bytes = self
+            .ci_bytes
+            .map_or(self.away.cap_bytes, |ci| ci.min(self.away.cap_bytes));
+        let cpus = self.away.cpus;
         let mut charges = Vec::with_capacity(kept.len());
         for size in kept.iter().copied() {
             if let Err(why) = crate::budget::admit_idle(
@@ -1019,17 +1041,33 @@ impl Settings {
                 size,
             ) {
                 return Err(SettingsError::DeployReserve {
-                    machines: kept.len() as u32,
-                    kept_bytes: kept.iter().map(|size| self.host_bytes(*size)).sum(),
-                    kept_cpus: kept.iter().map(|size| self.vcpus_of(*size)).sum(),
+                    machines,
+                    kept_bytes,
+                    kept_cpus,
                     why: why.name(),
-                    cap_bytes: self
-                        .ci_bytes
-                        .map_or(self.away.cap_bytes, |ci| ci.min(self.away.cap_bytes)),
-                    cpus: self.away.cpus,
+                    cap_bytes,
+                    cpus,
                 });
             }
             charges.push(self.unstarted(size));
+        }
+        // Every size the host runs without the reserve must still fit beside it: one that no longer does would lose
+        // its scale sets without a word, and a reserve of every machine leaves none for other jobs.
+        for size in Size::ALL {
+            if admit(self, &self.away, self.total_bytes, &[], size).is_err() {
+                continue;
+            }
+            if let Err(why) = self.can_run(size) {
+                return Err(SettingsError::DeployReserveShutsOut {
+                    machines,
+                    kept_bytes,
+                    kept_cpus,
+                    size: size.label(),
+                    why: why.name(),
+                    cap_bytes,
+                    cpus,
+                });
+            }
         }
         Ok(())
     }

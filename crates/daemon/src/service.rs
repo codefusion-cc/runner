@@ -326,7 +326,11 @@ struct Serving {
     state: Arc<Mutex<SetState>>,
 }
 
-/// The label sets of the deploy sizes, which every served repository has: `[cf-deploy]` and `[cf-deploy-4g]`.
+/// Why a public repository gets no deploy set, and the report's line for one whose workflows or queue name one.
+const PUBLIC_DEPLOYS: &str = "deploy jobs run for private repositories only";
+
+/// The label sets of the deploy sizes, which every served private repository has: `[cf-deploy]` and
+/// `[cf-deploy-4g]`.
 fn deploy_sets() -> impl Iterator<Item = LabelSet> {
     Size::DEPLOY.into_iter().map(|size| LabelSet::new([size.label()]))
 }
@@ -1299,12 +1303,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let has_room = match shared.machines.room_now() {
             None => false,
             Some(true) => true,
-            Some(false) => shared
-                .serving
-                .lock()
-                .expect("serving")
-                .values()
-                .any(|serving| serving.state.lock().expect("set").room_since.is_some()),
+            Some(false) => shared.serving.lock().expect("serving").values().any(|serving| {
+                // A deploy set whose room is a kept machine alone needs no read: a deploy GitHub holds goes
+                // to its polls, and no other job could start beside it.
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && !state.size.is_deploy()
+            }),
         };
         has_room || {
             let repos: BTreeSet<String> = shared
@@ -1763,8 +1767,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             for job in waiting.jobs {
                 let set = job.set;
                 let set_name = scale_set_name(machine, name, &set);
-                // A fork's job too: it runs on main's sets.
-                if !job.queued.is_empty() {
+                // A fork's job too: it runs on main's sets. But it never puts a deploy set first: a deploy holds the
+                // repository's deploy tokens, and no stranger's job may go before every other one for them.
+                let fork_deploy = job.from_fork
+                    && set
+                        .labels()
+                        .iter()
+                        .any(|label| cf_workflows::is_deploy_label(label));
+                if !job.queued.is_empty() && !fork_deploy {
                     let queued = queue
                         .queued
                         .jobs
@@ -1796,6 +1806,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             newest: (job.created, job.id),
                         },
                     )),
+                    Err(Some(PUBLIC_DEPLOYS)) => {
+                        let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                        if !queue.problems.contains(&line) {
+                            queue.problems.push(line);
+                        }
+                    }
                     Err(why) => {
                         tracing::debug!(repo = %name, labels = %set.key(), why = why.unwrap_or("no size"), "a queued job's set is not served")
                     }
@@ -1850,6 +1866,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             // Pinned to hosts of another kind, or this host is kept for others: left to them, as a size this host
             // never runs.
             return Err(Some(why));
+        }
+        if !repo.private
+            && set
+                .labels()
+                .iter()
+                .any(|label| cf_workflows::is_deploy_label(label))
+        {
+            // A public repository's deploy set would take a fork's pull request too, ahead of every other job.
+            return Err(Some(PUBLIC_DEPLOYS));
         }
         // `cf-docker` alone is a machine of the size `self-hosted` means.
         let size = Size::of_labels(set.labels().iter().map(String::as_str))
@@ -1974,8 +1999,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     continue;
                 }
                 let asked = self_hosted_with(&files, &variables);
-                // Every served repository has its deploy sets, whether its workflows name them yet or not: they
-                // must stand before a workflow moves its deploys onto them, or those would wait for no host.
+                // Every served private repository has its deploy sets, whether its workflows name them yet or not:
+                // they must stand before a workflow moves its deploys onto them, or those would wait for no host.
+                // A public one has none ([`Service::size_here`]).
                 let deploys: Vec<LabelSet> = deploy_sets()
                     .filter(|set| shared.config.policy.deploy_sets && !asked.contains(set))
                     .collect();
@@ -1983,6 +2009,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 for (set, named) in asked.into_iter().map(|set| (set, true)).chain(deploys) {
                     let size = match self.size_here(&repo, &set, &settings) {
                         Ok(size) => size,
+                        Err(Some(PUBLIC_DEPLOYS)) if named => {
+                            let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                            if !problems.contains(&line) {
+                                problems.push(line);
+                            }
+                            continue;
+                        }
                         Err(Some(why)) if named => {
                             tracing::info!(repo = %name, labels = %set.key(), %why, "a label set is not served");
                             continue;

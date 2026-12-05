@@ -2657,6 +2657,127 @@ async fn a_runner_started_again_while_the_limit_is_used_up_serves_its_deploy_set
     assert_eq!(served(&rig), [set_name(&["cf-2g", "self-hosted"])]);
 }
 
+/// The labels of each set the Runner serves of `repo`, sorted.
+fn labels_served(rig: &Rig, repo: &str) -> Vec<Vec<String>> {
+    let mut sets: Vec<Vec<String>> = rig
+        .service
+        .sets()
+        .into_iter()
+        .filter(|set| set.repo == repo)
+        .map(|set| set.labels)
+        .collect();
+    sets.sort();
+    sets
+}
+
+/// [`labels_served`] of a repository served without its deploy sets: the one set of [`WORKFLOW`].
+fn build_only() -> Vec<Vec<String>> {
+    vec![vec!["cf-2g".to_string(), "self-hosted".into()]]
+}
+
+const DEPLOY_WORKFLOW: &str = "on: push\njobs:\n  deploy:\n    runs-on: cf-deploy\n    steps: []\n";
+
+/// What the report says of a public repository that names a deploy label.
+const PUBLIC_DEPLOYS: &str = "org/open: deploy jobs run for private repositories only";
+
+/// A public repository gets no deploy set: a fork's pull request could name one and go before every other job.
+/// One whose workflows name a deploy label is told so in the report, and so is one with a deploy job queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_repository_gets_no_deploy_set_and_one_that_names_a_deploy_label_is_told() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, false);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.github.set_workflow(OPEN, "deploy.yml", DEPLOY_WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 4).await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    assert_eq!(labels_served(&rig, REPO).len(), 3, "the private one has both");
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_DEPLOYS).count(), 1, "{error}");
+
+    // No workflow names one now, but a deploy job is queued there by a branch of its own.
+    rig.github.set_workflow(OPEN, "deploy.yml", WORKFLOW);
+    under_way_elsewhere(&rig, OPEN, &["cf-deploy-4g"]);
+    rig.service.discover().await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_DEPLOYS).count(), 1, "{error}");
+}
+
+/// A fork's queued deploy job puts no deploy set first, not even on a private repository: only the repository's own
+/// deploys do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forks_queued_deploy_job_makes_no_demand() {
+    let mut rig = Rig::new(2).await;
+    // Queued before the sets stand, so GitHub hands them to none: they wait in the queue.
+    let fork = rig
+        .github
+        .queue_job_at(REPO, &["cf-deploy"], "deploy", "refs/pull/7/merge");
+    rig.github.from_fork(fork);
+    rig.github
+        .queue_job_at(REPO, &["cf-deploy-4g"], "deploy", "refs/pull/8/merge");
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    rig.service.look_at_queue().await;
+    let key = |label: &str| {
+        let set = rig
+            .github
+            .scale_sets()
+            .into_iter()
+            .find(|set| set.labels == [label])
+            .expect("the deploy set");
+        (REPO.to_string(), set.id)
+    };
+    assert_eq!(rig.machines.queued(&key("cf-deploy")), Some(false), "the fork's");
+    assert_eq!(
+        rig.machines.queued(&key("cf-deploy-4g")),
+        Some(true),
+        "the branch's"
+    );
+}
+
+/// A repository that turns public loses its deploy sets at the next look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_that_turns_public_loses_its_deploy_sets_at_the_next_look() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 6).await;
+    assert_eq!(labels_served(&rig, OPEN).len(), 3);
+    rig.github.set_private(OPEN, false);
+    rig.service.discover().await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+}
+
+/// Started again while a repository that turned public cannot be read, the Runner serves the deploy sets GitHub
+/// still has of it no more than a fresh look would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_serves_no_deploy_set_of_a_repository_that_turned_public() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 6).await;
+    rig.github.set_private(OPEN, false);
+    rig.tweak = Arc::new(|config| config.policy.deploy_sets = true);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/open/contents", rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|e| e.contains("org/open: its workflows could not be read")),
+        "the standing path"
+    );
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+}
+
 /// One machine kept for deploys leaves a cf-2g no room on a host of two beside one that runs: the report says
 /// `kept-for-deploys` for it and how many kept machines a deploy holds, to the console and to the commands on the
 /// machine alike; a deploy then takes the kept machine.
@@ -2665,10 +2786,12 @@ async fn machines_kept_for_deploys_keep_a_cf_2g_out_and_the_reports_say_so() {
     use cf_daemon::holds::{StatusKept, StatusSize, read_status, status_file};
     let mut settings = settings_for(2);
     settings.deploy_reserve = [1, 0];
+    // A cf-4g would never fit beside the kept cf-deploy, a reserve refused at start: this host runs none.
+    settings.vcpus[1] = settings.away.cpus + 1;
     let mut rig = Rig::with_settings(settings).await;
     rig.configure(|config| config.policy.deploy_sets = true).await;
     rig.service.discover().await;
-    // No [cf-deploy-4g]: beside the kept cf-deploy a cf-4g machine never fits, and the report says the reserve is why.
+    // No [cf-deploy-4g]: the host runs no cf-4g machine.
     sessions_for(&rig, 2).await;
     assert_eq!(
         served(&rig),
@@ -2680,11 +2803,11 @@ async fn machines_kept_for_deploys_keep_a_cf_2g_out_and_the_reports_say_so() {
         report["status"]["sizes"],
         json!([
             {"size": "cf-2g", "free": 0, "why": "kept-for-deploys"},
-            {"size": "cf-4g", "free": -1, "why": "kept-for-deploys"},
+            {"size": "cf-4g", "free": -1, "why": "never"},
             {"size": "cf-6g", "free": -1, "why": "never"},
             {"size": "cf-8g", "free": -1, "why": "never"},
             {"size": "cf-deploy", "free": 1},
-            {"size": "cf-deploy-4g", "free": -1, "why": "kept-for-deploys"},
+            {"size": "cf-deploy-4g", "free": -1, "why": "never"},
         ])
     );
     assert_eq!(
@@ -2727,6 +2850,12 @@ async fn machines_kept_for_deploys_keep_a_cf_2g_out_and_the_reports_say_so() {
         rig.github.offers_room(REPO) && !rig.github.offers_room_to(REPO, &["self-hosted", "cf-2g"])
     })
     .await;
+    // Full but for the kept machine: only a deploy could start, and GitHub hands one to the deploy set's polls, so the
+    // queue is not read.
+    assert_eq!(rig.machines.room_now(), Some(false));
+    let before = queue_reads(&rig);
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert_eq!(queue_reads(&rig), before);
 
     // A deploy comes: it takes the kept machine, and nothing is left for anyone.
     let deploy = rig.github.queue_job(REPO, &["cf-deploy"], "deploy");
