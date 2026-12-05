@@ -33,11 +33,6 @@ pub fn retry_at(now: SystemTime, asked: Option<Duration>, every: Duration, unit:
     now + wait + RETRY_SPREAD.mul_f64(unit)
 }
 
-/// Whether GitHub refused a call for its rate limit, primary or secondary, rather than for a permission.
-pub fn is_rate_limit(error: &cf_ghapp::Error) -> bool {
-    matches!(error, cf_ghapp::Error::Status(refused) if refused.is_rate_limited())
-}
-
 /// Calls held back until a rate limit resets: those of one installation (`Some(id)`), or the listing of the App's
 /// installations (`None`).
 #[derive(Debug, Default)]
@@ -64,7 +59,8 @@ impl Limits {
     }
 
     /// Holds the calls of `of` back when `error` is a rate limit, until [`retry_at`], or later when a limit already
-    /// holds them so. Says whether it was one.
+    /// holds them so. Says until when, when that is new: not for an error that is no rate limit, nor for one that
+    /// would end a limit sooner.
     pub(crate) fn note(
         &mut self,
         of: Option<i64>,
@@ -72,22 +68,17 @@ impl Limits {
         now: SystemTime,
         every: Duration,
         unit: f64,
-    ) -> bool {
-        if !is_rate_limit(error) {
-            return false;
+    ) -> Option<SystemTime> {
+        if !error.is_rate_limited() {
+            return None;
         }
         let until = retry_at(now, error.retry_after(), every, unit);
-        let limit = self.0.entry(of).or_insert_with(|| Limit {
-            until,
-            error: error.clone(),
-        });
-        if until > limit.until {
-            *limit = Limit {
-                until,
-                error: error.clone(),
-            };
+        if self.holding(of, now).is_some_and(|limit| limit.until >= until) {
+            return None;
         }
-        true
+        let error = error.clone();
+        self.0.insert(of, Limit { until, error });
+        Some(until)
     }
 
     /// When the soonest limit resets: when the next look comes.
@@ -157,13 +148,19 @@ mod tests {
     fn only_a_rate_limit_holds_calls_back() {
         let mut limits = Limits::default();
         let permission = refused(403, "Resource not accessible by integration", None);
-        assert!(!limits.note(Some(1), &permission, at(0), EVERY, 0.0));
-        assert!(!limits.note(Some(1), &refused(500, "boom", None), at(0), EVERY, 0.0));
-        assert!(!limits.note(Some(1), &refused(404, "Not Found", None), at(0), EVERY, 0.0));
+        assert_eq!(limits.note(Some(1), &permission, at(0), EVERY, 0.0), None);
+        assert_eq!(
+            limits.note(Some(1), &refused(500, "boom", None), at(0), EVERY, 0.0),
+            None
+        );
+        assert_eq!(
+            limits.note(Some(1), &refused(404, "Not Found", None), at(0), EVERY, 0.0),
+            None
+        );
         assert_eq!(limits.next(), None);
 
         let primary = refused(403, "API rate limit exceeded for installation ID 1.", Some(61));
-        assert!(limits.note(Some(1), &primary, at(0), EVERY, 0.0));
+        assert_eq!(limits.note(Some(1), &primary, at(0), EVERY, 0.0), Some(at(61)));
         assert_eq!(limits.next(), Some(at(61)));
         assert!(limits.holding(Some(1), at(60)).is_some());
         assert!(limits.holding(Some(2), at(60)).is_none(), "another installation");
@@ -172,14 +169,22 @@ mod tests {
 
         // A secondary limit: Retry-After on a 403 whose body does not say so. A 429.
         let secondary = refused(403, "You have exceeded a secondary rate limit", Some(120));
-        assert!(limits.note(Some(2), &secondary, at(0), EVERY, 0.0));
-        assert!(limits.note(None, &refused(429, "slow down", Some(5)), at(0), EVERY, 0.0));
+        assert_eq!(limits.note(Some(2), &secondary, at(0), EVERY, 0.0), Some(at(120)));
+        assert_eq!(
+            limits.note(None, &refused(429, "slow down", Some(5)), at(0), EVERY, 0.0),
+            Some(at(10))
+        );
         assert_eq!(limits.next(), Some(at(10)), "the floor");
 
-        // A later limit of the same installation moves it later; an earlier one does not move it back.
-        assert!(limits.note(Some(1), &primary, at(30), EVERY, 0.0));
+        // A later limit of the same installation moves it later; an earlier one, or the same again, does not move it
+        // back and is not new.
+        assert_eq!(limits.note(Some(1), &primary, at(30), EVERY, 0.0), Some(at(91)));
         assert_eq!(limits.holding(Some(1), at(0)).map(|l| l.until), Some(at(91)));
-        assert!(limits.note(Some(1), &refused(429, "x", Some(1)), at(30), EVERY, 0.0));
+        assert_eq!(
+            limits.note(Some(1), &refused(429, "x", Some(1)), at(30), EVERY, 0.0),
+            None
+        );
+        assert_eq!(limits.note(Some(1), &primary, at(0), EVERY, 0.0), None);
         assert_eq!(limits.holding(Some(1), at(0)).map(|l| l.until), Some(at(91)));
 
         limits.expire(at(91));

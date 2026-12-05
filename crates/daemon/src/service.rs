@@ -1087,14 +1087,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let shared = &self.shared;
         let now = shared.clock.now();
         let unit = (shared.config.jitter)();
-        let mut limits = shared.limits.lock().expect("limits");
-        let before = limits.holding(of, now).map(|limit| limit.until);
+        let noted =
+            shared
+                .limits
+                .lock()
+                .expect("limits")
+                .note(of, error, now, shared.config.discover_every, unit);
         // Said once for each limit, not for every read that met it, and again when it moved later.
-        if limits.note(of, error, now, shared.config.discover_every, unit)
-            && let Some(limit) = limits.holding(of, now)
-            && before != Some(limit.until)
-        {
-            tracing::warn!(installation = ?of, until = %iso(secs(limit.until)), %error, "GitHub's rate limit: no call until it resets");
+        if let Some(until) = noted {
+            tracing::warn!(installation = ?of, until = %iso(secs(until)), %error, "GitHub's rate limit: no call until it resets");
         }
     }
 
@@ -1609,10 +1610,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             }
             let waiting = match answer {
                 Some(Ok(waiting)) => waiting,
-                // Refused, not limited: a rate limit is no missing permission.
-                Some(Err(cf_ghapp::Error::Status(refused)))
-                    if matches!(refused.status, 403 | 404) && !refused.is_rate_limited() =>
-                {
+                Some(Err(cf_ghapp::Error::Status(refused))) if refused.is_refused_access() => {
                     queue.problems.push(format!(
                         "{name}: its queued jobs could not be read ({refused}); only the label sets of the \
                          workflows on its default branch are served (the App needs \"Actions: read\")"
@@ -1830,11 +1828,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 // is not known and stands for the pool's label, as any value does that names no size.
                 let variables = match shared.app.variables(installation.id, &name).await {
                     Ok(variables) => variables,
-                    // Refused, not limited: a rate limit is no missing permission, and empty variables would serve
-                    // the wrong labels.
-                    Err(cf_ghapp::Error::Status(refused))
-                        if matches!(refused.status, 403 | 404) && !refused.is_rate_limited() =>
-                    {
+                    // Refused, not limited: empty variables for a rate limit would serve the wrong labels.
+                    Err(cf_ghapp::Error::Status(refused)) if refused.is_refused_access() => {
                         problems.push(format!(
                             "{name}: its variables could not be read ({refused}); a `runs-on` that takes its \
                              label from a variable counts as `self-hosted`"

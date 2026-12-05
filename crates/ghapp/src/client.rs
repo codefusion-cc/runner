@@ -249,11 +249,14 @@ struct Entry {
     size: u64,
 }
 
+/// An answer kept with its ETag.
+type Tagged<T> = (String, Arc<T>);
+
 /// What a repository's workflows last read as: the listing of its folder with the ETag to ask for it again (none when
 /// GitHub sent no tag), and each file's content by blob hash.
 #[derive(Clone, Default)]
 struct Workflows {
-    listing: Option<(String, Arc<Vec<Entry>>)>,
+    listing: Option<Tagged<Vec<Entry>>>,
     blobs: Blobs,
 }
 
@@ -267,7 +270,7 @@ struct VariablesPage {
 #[derive(Default)]
 struct QueueCache {
     /// Each listing's last page by path, with its ETag.
-    listings: HashMap<String, (String, Arc<Listing>)>,
+    listings: HashMap<String, Tagged<Listing>>,
     /// Each run's jobs by run ID, with the ETag to ask for them again.
     runs: HashMap<i64, RunJobs>,
 }
@@ -280,9 +283,6 @@ struct RunJobs {
     etag: String,
     read: Arc<RunRead>,
 }
-
-/// An answer kept with its ETag.
-type Tagged<T> = (String, Arc<T>);
 
 struct Inner {
     rest: Rest,
@@ -576,11 +576,7 @@ impl GitHubApp {
         ] {
             let listed = match self.variables_at(installation, repo, &path).await {
                 Ok(listed) => listed,
-                Err(Error::Status(s))
-                    if !required && (s.status == 403 || s.status == 404) && !s.is_rate_limited() =>
-                {
-                    continue;
-                }
+                Err(Error::Status(s)) if !required && s.is_refused_access() => continue,
                 Err(e) => return Err(e),
             };
             vars.extend(listed);
@@ -623,7 +619,7 @@ impl GitHubApp {
             })
             .await?;
         let mut all = first.variables.clone();
-        let cache = |kept: Option<(String, Arc<VariablesPage>)>| {
+        let cache = |kept: Option<Tagged<VariablesPage>>| {
             let mut variables = self.inner.variables.lock().expect("variables");
             match kept {
                 Some(kept) => variables.insert(key.clone(), kept),
@@ -757,7 +753,7 @@ impl GitHubApp {
         repo: &str,
         path: &str,
         last: &QueueCache,
-    ) -> Result<(String, Arc<Listing>), Error> {
+    ) -> Result<Tagged<Listing>, Error> {
         self.read_if(installation, repo, path, last.listings.get(path), |response| {
             read_runs(repo, response)
         })
@@ -771,9 +767,9 @@ impl GitHubApp {
         installation: i64,
         repo: &str,
         path: &str,
-        known: Option<&(String, Arc<T>)>,
+        known: Option<&Tagged<T>>,
         read: impl FnOnce(&Response) -> Result<T, Error>,
-    ) -> Result<(String, Arc<T>), Error> {
+    ) -> Result<Tagged<T>, Error> {
         let etag = known.map(|(tag, _)| tag.as_str()).filter(|tag| !tag.is_empty());
         match self.get_if(installation, repo, path, etag).await? {
             Some(response) => Ok((etag_of(&response), Arc::new(read(&response)?))),
