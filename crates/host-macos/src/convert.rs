@@ -144,6 +144,8 @@ pub fn reading(facts: HostFacts, at: Now, raw: &Raw) -> Result<HostReading, Host
         disk_reclaimable_bytes: raw
             .disk_important_bytes
             .map_or(0, |important| important.saturating_sub(raw.disk_free_bytes)),
+        // A Mac books vCPUs 1:1 and never reads it.
+        cpu_busy_percent: None,
     })
 }
 

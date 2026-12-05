@@ -107,6 +107,11 @@ pub struct Config {
     /// defaults (all but two on a host of its own). The sizes' vCPUs follow it unless `vcpus` names them.
     #[serde(default)]
     pub ci_cpus: Option<u32>,
+    /// How far all machines' vCPUs may add up past the CPUs CI may use, in percent of them, a whole number from 100
+    /// (none, the default) to 200; a machine past them starts only while the cores have room to spare. A Linux host
+    /// nobody works at only, and never a trusted one. Experimental: README's "Experimental settings".
+    #[serde(default)]
+    pub cpu_overcommit_percent: Option<u32>,
     /// The free disk under which no job starts, in GB of 2^30 bytes (`3`), at the file system of the state folder
     /// and at that of `job_disk_dir` when it is set: at least 1 and under each file system's size. Left out for 25.
     /// Set alone, it also lowers `disk_stop_gb` to itself when that is higher.
@@ -424,6 +429,16 @@ impl Config {
         {
             return Err(format!("ci_cpus: between 1 and {CI_CPUS_MAX}"));
         }
+        if self
+            .cpu_overcommit_percent
+            .is_some_and(|percent| !Settings::CPU_OVERCOMMIT.contains(&percent))
+        {
+            return Err(format!(
+                "cpu_overcommit_percent: a whole number from {} (none) to {}",
+                Settings::CPU_OVERCOMMIT.start(),
+                Settings::CPU_OVERCOMMIT.end()
+            ));
+        }
         for (key, gb, most) in [
             ("ci_memory_gb", &self.ci_memory_gb, CI_MEMORY_GB_MAX),
             ("disk_hold_gb", &self.disk_hold_gb, DISK_GB_MAX),
@@ -609,6 +624,11 @@ impl Config {
         if self.max_jobs.is_some_and(|jobs| jobs != 1) {
             return Err("max_jobs: a trusted host runs one job at a time; say 1 or leave it out".into());
         }
+        if self.cpu_overcommit_percent.is_some_and(|percent| percent != 100) {
+            return Err(
+                "cpu_overcommit_percent: a trusted host runs one machine on its CPUs; say 100 or leave it out".into(),
+            );
+        }
         if !self.docker_repos.is_empty() {
             return Err("docker_repos: a trusted host gives no job Docker".into());
         }
@@ -659,6 +679,7 @@ impl Config {
             vcpus: Size::ALL.map(|size| self.vcpus.get(size.label()).copied()),
             ci_bytes: gb_bytes(self.ci_memory_gb.as_ref()),
             ci_cpus: self.ci_cpus,
+            cpu_overcommit_percent: self.cpu_overcommit_percent,
             disk_hold_bytes: gb_bytes(self.disk_hold_gb.as_ref()),
             disk_evict_bytes: gb_bytes(self.disk_stop_gb.as_ref()),
             job_disk_bytes: gb_bytes(self.job_disk_gb.as_ref()),
@@ -909,6 +930,14 @@ mod tests {
             (
                 |v| v["docker_repos"] = serde_json::json!(["codefusion-cc/codefusion"]),
                 "docker_repos",
+            ),
+            (
+                |v| v["cpu_overcommit_percent"] = 150.into(),
+                "cpu_overcommit_percent",
+            ),
+            (
+                |v| v["cpu_overcommit_percent"] = 101.into(),
+                "cpu_overcommit_percent",
             ),
             (
                 |v| v["public_repos"] = serde_json::json!(["codefusion-cc/codefusion"]),
@@ -1722,6 +1751,51 @@ mod tests {
         ] {
             assert!(with(|v| v["ci_cpus"] = cpus.clone()).is_err(), "{cpus}");
         }
+    }
+
+    #[test]
+    fn the_cpu_overcommit_is_a_whole_percent_from_100_to_200() {
+        assert_eq!(
+            Config::parse(WHOLE)
+                .expect("config")
+                .limits()
+                .cpu_overcommit_percent,
+            None,
+            "off unless set"
+        );
+        for percent in [100, 101, 150, 200] {
+            assert_eq!(
+                with(|v| v["cpu_overcommit_percent"] = percent.into())
+                    .map(|c| c.limits().cpu_overcommit_percent),
+                Ok(Some(percent)),
+            );
+        }
+        for percent in [0, 1, 99, 201, 300] {
+            let error = with(|v| v["cpu_overcommit_percent"] = percent.into()).expect_err("refused");
+            assert_eq!(
+                error, "cpu_overcommit_percent: a whole number from 100 (none) to 200",
+                "{percent}"
+            );
+        }
+        for percent in [
+            serde_json::json!(-1),
+            serde_json::json!(150.5),
+            serde_json::json!("150"),
+            serde_json::json!(true),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert!(
+                with(|v| v["cpu_overcommit_percent"] = percent.clone()).is_err(),
+                "{percent}"
+            );
+        }
+        assert_eq!(
+            with(|v| v["cpu_overcommit_percent"] = serde_json::Value::Null)
+                .map(|c| c.limits().cpu_overcommit_percent),
+            Ok(None)
+        );
+        // A trusted host saying 100 says nothing.
+        assert!(trusted_with(|v| v["cpu_overcommit_percent"] = 100.into()).is_ok());
     }
 
     #[test]

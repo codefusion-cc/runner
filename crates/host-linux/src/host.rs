@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use cf_budget::{Host, HostError, HostFacts, HostReading, Now};
 
 use crate::parse::CpuTicks;
-use crate::{Raw, read, reading};
+use crate::{CpuWindow, Raw, read, reading};
 
 /// A Linux host. It only reads: nothing it does changes a setting, a file or another process.
 #[derive(Debug)]
 pub struct LinuxHost {
     root: PathBuf,
     disk: CString,
+    /// How busy the cores were over the last readings.
+    cpu: CpuWindow,
 }
 
 impl LinuxHost {
@@ -30,6 +32,7 @@ impl LinuxHost {
         let host = LinuxHost {
             root: root.to_path_buf(),
             disk,
+            cpu: CpuWindow::default(),
         };
         host.statvfs()?;
         Ok(host)
@@ -108,6 +111,10 @@ impl Host for LinuxHost {
     fn read(&mut self) -> Result<HostReading, HostError> {
         let at = self.now();
         let raw = self.raw()?;
-        reading(at, &raw)
+        let cpu_busy_percent = self.cpu.see(at.elapsed, self.cpu_ticks());
+        Ok(HostReading {
+            cpu_busy_percent,
+            ..reading(at, &raw)?
+        })
     }
 }

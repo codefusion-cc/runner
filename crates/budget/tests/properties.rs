@@ -423,6 +423,7 @@ impl World {
                     on_battery: reading.on_battery,
                     disk_free_bytes: reading.disk_gib * GIB,
                     disk_reclaimable_bytes: reading.disk_reclaimable_gib * GIB,
+                    cpu_busy_percent: None,
                 };
                 self.observe(Some(handed))?;
             }
@@ -849,6 +850,7 @@ proptest! {
             on_battery: shape.on_battery,
             disk_free_bytes: shape.disk_gib * GIB,
             disk_reclaimable_bytes: shape.disk_reclaimable_gib * GIB,
+            cpu_busy_percent: None,
         };
         let mut bad = base.clone();
         bad.available_mib = bad.available_mib.saturating_sub(less_mib);
@@ -901,6 +903,192 @@ proptest! {
             prop_assert!(budget.committed_bytes() <= settings.away.cap_bytes);
             prop_assert!(budget.committed_bytes() + settings.away.floor_bytes <= settings.total_bytes);
             prop_assert!(budget.cpus_committed() <= settings.cores);
+        }
+    }
+}
+
+/// Admission as it was before the CPU overcommit, kept as the oracle that the overcommit's default changes nothing:
+/// every vCPU booked 1:1 against `limits.cpus`.
+fn admit_before_overcommit(
+    settings: &Settings,
+    limits: &Profile,
+    available_bytes: u64,
+    charges: &[Charge],
+    size: Size,
+) -> Result<(), cf_budget::Refusal> {
+    use cf_budget::Refusal;
+    let cpus = settings.vcpus_of(size);
+    let mut committed_bytes = 0u64;
+    let mut committed_cpus = 0u32;
+    let mut to_come = 0u64;
+    let mut held_bytes = 0u64;
+    if let Some(cap) = settings.max_machines
+        && charges.len() >= cap as usize
+    {
+        return Err(Refusal::Machines { cap });
+    }
+    for charge in charges {
+        committed_bytes = committed_bytes.saturating_add(charge.vm_bytes);
+        committed_cpus = committed_cpus.saturating_add(charge.cpus);
+        to_come = to_come.saturating_add(charge.host_bytes.saturating_sub(charge.resident_bytes));
+        held_bytes = held_bytes.saturating_add(charge.host_bytes);
+    }
+    if committed_bytes.saturating_add(size.vm_bytes()) > limits.cap_bytes {
+        return Err(Refusal::Full {
+            cap_bytes: limits.cap_bytes,
+            committed_bytes,
+        });
+    }
+    if let Some(ci_bytes) = settings.ci_bytes
+        && held_bytes.saturating_add(settings.host_bytes(size)) > ci_bytes
+    {
+        return Err(Refusal::Full {
+            cap_bytes: ci_bytes,
+            committed_bytes: held_bytes,
+        });
+    }
+    if committed_cpus.saturating_add(cpus) > limits.cpus {
+        return Err(Refusal::Cpus {
+            cap: limits.cpus,
+            committed: committed_cpus,
+        });
+    }
+    let needed = to_come
+        .saturating_add(settings.host_bytes(size))
+        .saturating_add(limits.floor_bytes);
+    if available_bytes < needed {
+        return Err(Refusal::Memory {
+            short_bytes: needed - available_bytes,
+        });
+    }
+    Ok(())
+}
+
+/// Settings of a host that may overcommit (a headless one), with what the owner set: CPUs for CI, a cf-2g's vCPUs,
+/// the overcommit and the busy share it starts machines under.
+fn overcommitting() -> impl Strategy<Value = (Settings, u32)> {
+    (
+        prop::sample::select(vec![8u64, 12, 16, 64]),
+        1..17u32,
+        1..17u32,
+        1..3u32,
+        prop::option::of(100..=200u32),
+        1..=100u32,
+    )
+        .prop_filter_map(
+            "CI's CPUs within the host's",
+            |(gb, cores, ci_cpus, g2, percent, busy_under)| {
+                let facts = HostFacts {
+                    total_bytes: gb * GIB,
+                    cores,
+                };
+                let mut vcpus = [None; 4];
+                vcpus[Size::G2.index()] = Some(g2.min(ci_cpus.min(cores)));
+                let mut settings = Settings::for_headless(facts, 0)
+                    .limited(&Limits {
+                        ci_cpus: Some(ci_cpus.min(cores)),
+                        vcpus,
+                        cpu_overcommit_percent: percent,
+                        ..Limits::default()
+                    })
+                    .ok()?;
+                settings.overcommit_busy_percent = busy_under;
+                Some((settings, percent.unwrap_or(100)))
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// With the overcommit at its default, every answer of admission is the one it gave before the overcommit,
+    /// whatever the host says of its CPUs.
+    #[test]
+    fn with_the_overcommit_off_admission_is_what_it_was(
+        settings in settings(),
+        available_mib in 0..40_000u64,
+        charges in prop::collection::vec((size(), 0..9000u64), 0..8),
+        wanted in size(),
+    ) {
+        prop_assert_eq!(settings.cpu_overcommit_percent, 100);
+        let charges: Vec<Charge> = charges
+            .into_iter()
+            .map(|(size, resident_mib)| Charge {
+                vm_bytes: size.vm_bytes(),
+                host_bytes: settings.host_bytes(size),
+                resident_bytes: (resident_mib * MIB).min(settings.host_bytes(size)),
+                cpus: settings.vcpus_of(size),
+            })
+            .collect();
+        for limits in [settings.away, settings.in_use] {
+            prop_assert_eq!(
+                admit(&settings, &limits, available_mib * MIB, &charges, wanted),
+                admit_before_overcommit(&settings, &limits, available_mib * MIB, &charges, wanted)
+            );
+        }
+        prop_assert_eq!(
+            settings.side_by_side(&settings.away, wanted),
+            (settings.away.cap_bytes / wanted.vm_bytes()).min(settings.ci_bytes.map_or(u64::MAX, |ci| ci / settings.host_bytes(wanted)))
+                .min(u64::from(settings.away.cpus / settings.vcpus_of(wanted)))
+                .min(u64::from(settings.max_machines.unwrap_or(u32::MAX))) as u32
+        );
+    }
+
+    /// With the overcommit off, how busy the host says its cores are changes no claim and no room.
+    #[test]
+    fn with_the_overcommit_off_a_busy_reading_changes_nothing(
+        (settings, _) in overcommitting().prop_filter("off", |(_, percent)| *percent == 100),
+        busy in prop::option::of(0..=100u32),
+        claims in prop::collection::vec(size(), 0..12),
+    ) {
+        let run = |busy: Option<u32>| {
+            let total = settings.total_bytes;
+            let mut budget = Budget::new(settings.clone()).unwrap();
+            watch(&mut budget, 0, 60, |reading| {
+                reading.available_bytes = total;
+                reading.cpu_busy_percent = busy;
+            });
+            claims
+                .iter()
+                .map(|size| (budget.free(secs(60)), budget.claim(secs(60), *size).map(|grant| grant.cpus)))
+                .collect::<Vec<_>>()
+        };
+        prop_assert_eq!(run(busy), run(None));
+    }
+
+    /// With the overcommit on, the vCPUs never add up past their share of the CPUs, no machine has more than the
+    /// CPUs, and a sum past the CPUs is granted only while the busy cores and every vCPU past them stay within the
+    /// share the owner allows.
+    #[test]
+    fn the_overcommit_never_books_past_its_share_nor_past_the_spare_cores(
+        (settings, percent) in overcommitting(),
+        busy in prop::option::of(0..=100u32),
+        claims in prop::collection::vec(size(), 0..16),
+    ) {
+        let total = settings.total_bytes;
+        let cpus = settings.away.cpus;
+        let booked = u64::from(cpus) * u64::from(percent) / 100;
+        let mut budget = Budget::new(settings.clone()).unwrap();
+        watch(&mut budget, 0, 60, |reading| {
+            reading.available_bytes = total;
+            reading.cpu_busy_percent = busy;
+        });
+        for size in claims {
+            let before = budget.cpus_committed();
+            let granted = budget.claim(secs(60), size);
+            if let Ok(grant) = granted {
+                let after = before + grant.cpus;
+                prop_assert!(grant.cpus <= cpus, "{} vCPUs on {} CPUs", grant.cpus, cpus);
+                prop_assert!(u64::from(after) <= booked, "{} booked of {}", after, booked);
+                if after > cpus {
+                    let busy = busy.expect("a sum past the CPUs only with a reading");
+                    prop_assert!(
+                        u64::from(settings.cores) * u64::from(busy) + u64::from(after - cpus) * 100
+                            <= u64::from(cpus) * u64::from(settings.overcommit_busy_percent)
+                    );
+                }
+            }
+            prop_assert_eq!(budget.cpus_committed(), before + granted.map_or(0, |grant| grant.cpus));
         }
     }
 }

@@ -105,6 +105,10 @@ pub enum Refusal {
     Full { cap_bytes: u64, committed_bytes: u64 },
     /// The vCPUs of the VMs would add up to more than the CPU cap.
     Cpus { cap: u32, committed: u32 },
+    /// The vCPUs would add up past the CPUs CI may use, which the overcommit allows only while the host has cores to
+    /// spare, and it has not: how busy its cores were, in percent, or `None` when it did not say
+    /// ([`Settings::overcommit_busy_percent`]).
+    CpusBusy { busy_percent: Option<u32> },
     /// As many VMs run as the owner allows at once ([`Settings::max_machines`]).
     Machines { cap: u32 },
     /// The Mac could not keep its floor if every VM grew to its full size.
@@ -129,6 +133,7 @@ impl Refusal {
             Refusal::PersonThere => "person-there",
             Refusal::Full { .. } => "full",
             Refusal::Cpus { .. } => "cpus",
+            Refusal::CpusBusy { .. } => "cpus-busy",
             Refusal::Machines { .. } => "max-jobs",
             Refusal::Memory { .. } => "memory",
             Refusal::AssignedFirst { .. } => "assigned-first",
@@ -315,9 +320,11 @@ pub fn macos_admit(held: usize, cap: usize) -> Result<(), Refusal> {
 /// Whether one more VM of `size` fits: the arithmetic of admission, with no memory of its own.
 ///
 /// It fits when the VMs stay within [`Settings::max_machines`], the sizes within `limits.cap_bytes`, the sizes with
-/// their overheads within [`Settings::ci_bytes`], the vCPUs within `limits.cpus`, and
-/// `available_bytes` covers what the VMs in `charges` may still grow by, the new VM in full with its overhead,
-/// and the floor. More available memory, fewer charges or looser limits never turn a yes into a no.
+/// their overheads within [`Settings::ci_bytes`], the vCPUs within `limits.cpus` (each machine's always, all of them
+/// together within [`Settings::booked_cpus`], and past `limits.cpus` never here, where no reading says the host has
+/// cores to spare), and `available_bytes` covers what the VMs in `charges` may still grow by, the new VM in full
+/// with its overhead, and the floor. More available memory, fewer charges or looser limits never turn a yes into a
+/// no.
 pub fn admit(
     settings: &Settings,
     limits: &Profile,
@@ -332,10 +339,42 @@ pub fn admit(
         charges,
         size,
         settings.vcpus_of(size),
+        CpuRoom::of(settings, limits, None),
     )
 }
 
-/// [`admit`] for a VM of `size` with `cpus` vCPUs, which are not its size's for a macOS machine.
+/// The CPUs admission books vCPUs against.
+#[derive(Clone, Copy, Debug)]
+struct CpuRoom {
+    /// The CPUs CI may use: no machine has more vCPUs, and a sum past them needs cores to spare.
+    cpus: u32,
+    /// The most all machines' vCPUs may add up to ([`Settings::booked_cpus`]).
+    booked: u32,
+    /// [`HostReading::cpu_busy_percent`].
+    busy_percent: Option<u32>,
+}
+
+impl CpuRoom {
+    fn of(settings: &Settings, limits: &Profile, busy_percent: Option<u32>) -> CpuRoom {
+        CpuRoom {
+            cpus: limits.cpus,
+            booked: settings.booked_cpus(limits.cpus),
+            busy_percent,
+        }
+    }
+
+    /// Room for `cpus` more, as for one machine beyond the counts: the overcommit does not grow with it.
+    fn raised(self, cpus: u32) -> CpuRoom {
+        CpuRoom {
+            cpus: self.cpus.saturating_add(cpus),
+            booked: self.booked.saturating_add(cpus),
+            ..self
+        }
+    }
+}
+
+/// [`admit`] for a VM of `size` with `cpus` vCPUs, which are not its size's for a macOS machine, on the CPUs of
+/// `room`.
 fn admit_with(
     settings: &Settings,
     limits: &Profile,
@@ -343,6 +382,7 @@ fn admit_with(
     charges: &[Charge],
     size: Size,
     cpus: u32,
+    room: CpuRoom,
 ) -> Result<(), Refusal> {
     let mut committed_bytes = 0u64;
     let mut committed_cpus = 0u32;
@@ -374,11 +414,26 @@ fn admit_with(
             committed_bytes: held_bytes,
         });
     }
-    if committed_cpus.saturating_add(cpus) > limits.cpus {
+    let after_cpus = committed_cpus.saturating_add(cpus);
+    if cpus > room.cpus || after_cpus > room.booked {
         return Err(Refusal::Cpus {
-            cap: limits.cpus,
+            cap: if cpus > room.cpus { room.cpus } else { room.booked },
             committed: committed_cpus,
         });
+    }
+    // Past the CPUs, only onto cores the host has to spare: the cores it was busy with and every vCPU booked past the
+    // CPUs, each counted as busy, stay within the share of the CPUs the owner allows.
+    if after_cpus > room.cpus {
+        let beyond = u64::from(after_cpus - room.cpus) * 100;
+        let spare = room.busy_percent.is_some_and(|busy| {
+            u64::from(settings.cores) * u64::from(busy) + beyond
+                <= u64::from(room.cpus) * u64::from(settings.overcommit_busy_percent)
+        });
+        if !spare {
+            return Err(Refusal::CpusBusy {
+                busy_percent: room.busy_percent,
+            });
+        }
     }
     let needed = to_come
         .saturating_add(settings.host_bytes(size))
@@ -763,6 +818,7 @@ impl Budget {
             &charges,
             size,
             cpus,
+            CpuRoom::of(&self.settings, limits, reading.cpu_busy_percent),
         )
         .is_ok()
     }
@@ -930,7 +986,16 @@ impl Budget {
             let mut more = 0;
             // The cap is at most the Mac's memory, so this ends; the bound is for a setting that slipped through.
             while more < 1024
-                && admit(&self.settings, limits, reading.available_bytes, &charges, size).is_ok()
+                && admit_with(
+                    &self.settings,
+                    limits,
+                    reading.available_bytes,
+                    &charges,
+                    size,
+                    self.settings.vcpus_of(size),
+                    CpuRoom::of(&self.settings, limits, reading.cpu_busy_percent),
+                )
+                .is_ok()
             {
                 charges.push(one_more);
                 more += 1;
@@ -1036,6 +1101,7 @@ impl Budget {
             &self.charges(),
             size,
             cpus,
+            CpuRoom::of(&self.settings, limits, reading.cpu_busy_percent),
         )
     }
 
@@ -1048,7 +1114,8 @@ impl Budget {
         size: Size,
         cpus: u32,
     ) -> Result<(), Refusal> {
-        let (settings, limits) = self.raised(limits, size, cpus);
+        let room = CpuRoom::of(&self.settings, limits, reading.cpu_busy_percent).raised(cpus);
+        let (settings, limits) = self.raised(limits, size);
         admit_with(
             &settings,
             &limits,
@@ -1056,11 +1123,12 @@ impl Budget {
             &self.charges(),
             size,
             cpus,
+            room,
         )
     }
 
-    /// The settings and limits with room for one machine of `size` with `cpus` vCPUs more.
-    fn raised(&self, limits: &Profile, size: Size, cpus: u32) -> (Settings, Profile) {
+    /// The settings and limits with room for one machine of `size` more; its CPUs are [`CpuRoom::raised`].
+    fn raised(&self, limits: &Profile, size: Size) -> (Settings, Profile) {
         let mut settings = self.settings.clone();
         settings.max_machines = settings.max_machines.map(|cap| cap.saturating_add(1));
         settings.ci_bytes = settings
@@ -1068,7 +1136,6 @@ impl Budget {
             .map(|bytes| bytes.saturating_add(self.settings.host_bytes(size)));
         let limits = Profile {
             cap_bytes: limits.cap_bytes.saturating_add(size.vm_bytes()),
-            cpus: limits.cpus.saturating_add(cpus),
             ..*limits
         };
         (settings, limits)
@@ -1155,6 +1222,7 @@ impl Budget {
             &[],
             waiter.size,
             self.settings.vcpus_as(waiter.size, waiter.turn.macos),
+            CpuRoom::of(&self.settings, &limits, reading.cpu_busy_percent),
         )
         .is_ok()
     }

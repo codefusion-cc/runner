@@ -100,6 +100,17 @@ pub struct Settings {
     pub reservation_ttl: Millis,
     /// A reading older than this, or two readings further apart, close the Mac.
     pub stale_after: Millis,
+    /// How far the vCPUs of all machines may add up past the CPUs CI may use, in percent of them: 100 books them 1:1
+    /// (the default), 150 lets 6 CPUs carry 9 vCPUs. One machine never has more vCPUs than the CPUs. Only where
+    /// [`Settings::can_overcommit`]. Experimental (`docs/configuration.md`).
+    pub cpu_overcommit_percent: u32,
+    /// Whether this host may book more vCPUs than its CPUs: a headless Linux host, whose machines' vCPUs float
+    /// over all the cores CI may use. Not a Mac, nor a trusted host ([`Settings::one_at_a_time`]).
+    pub can_overcommit: bool,
+    /// A machine whose vCPUs take the sum past the CPUs CI may use starts only while the cores the host was busy
+    /// with ([`crate::HostReading::cpu_busy_percent`]) and every vCPU booked past those CPUs add up to no more than
+    /// this share of them, in percent. A host that will not say how busy it is starts none.
+    pub overcommit_busy_percent: u32,
 }
 
 /// What the host's owner set on top of the defaults ([`Settings::limited`]); `None` keeps the default.
@@ -126,6 +137,9 @@ pub struct Limits {
     pub job_disk_bytes: Option<u64>,
     /// vCPUs of a macOS machine: [`Settings::macos_vcpus`].
     pub macos_vcpus: Option<u32>,
+    /// How far all machines' vCPUs may add up past the CPUs CI may use, in percent:
+    /// [`Settings::cpu_overcommit_percent`].
+    pub cpu_overcommit_percent: Option<u32>,
 }
 
 /// A setting the budget refuses, with what is wrong. Settings come from a file, the tray and the console, so a bad
@@ -162,6 +176,17 @@ pub enum SettingsError {
     /// macOS machines with fewer vCPUs than they need, or more than CI may use.
     #[error("macOS machines with {vcpus} vCPUs, where CI may use {cpus}: from 2 to {cpus}")]
     MacosVcpus { vcpus: u32, cpus: u32 },
+    /// A CPU overcommit outside [`Settings::CPU_OVERCOMMIT`].
+    #[error("a CPU overcommit of {percent}% is not between 100% and {most}%")]
+    CpuOvercommit { percent: u32, most: u32 },
+    /// A CPU overcommit on a host that never overcommits: a Mac, or a trusted host.
+    #[error("a CPU overcommit of {percent}% on a host that books vCPUs 1:1 (a Mac, or a trusted host)")]
+    CpuOvercommitHere { percent: u32 },
+    /// A share of the CPUs for the overcommit guard that is none, or more than all of them.
+    #[error(
+        "the CPUs' busy share under which machines past them start, {percent}%, is not between 1% and 100%"
+    )]
+    OvercommitBusy { percent: u32 },
     /// A VM size with no vCPU.
     #[error("{label} has no vCPU")]
     NoVcpu { label: &'static str },
@@ -282,6 +307,16 @@ impl Settings {
     /// The fewest vCPUs a macOS machine gets: macOS and a job's Actions runner need two.
     pub const MACOS_VCPUS_LEAST: u32 = 2;
 
+    /// What [`Settings::cpu_overcommit_percent`] may be. 100 books vCPUs 1:1. 200 at most: jobs measured on the
+    /// fleet use 0.3 to 1.0 CPU of a cf-2g's 2 vCPUs, so two booked vCPUs a core is what their worst measured use
+    /// fills; past it the cores would be short whenever every job hits that use at once, which no guard on a
+    /// reading taken before they start can see coming.
+    pub const CPU_OVERCOMMIT: std::ops::RangeInclusive<u32> = 100..=200;
+
+    /// What [`Settings::overcommit_busy_percent`] is unless set: three quarters of the CPUs, so a core and a half
+    /// of six stay free for the host's own work and the jobs' bursts while machines past the CPUs start.
+    pub const OVERCOMMIT_BUSY: u32 = 75;
+
     /// The free disk under which no job starts unless the host's settings name another
     /// ([`Settings::disk_hold_bytes`]).
     pub const DISK_HOLD: u64 = 25 * GIB;
@@ -368,6 +403,9 @@ impl Settings {
             job_disk_bytes: Self::JOB_DISK,
             reservation_ttl: Millis::mins(2),
             stale_after: Millis::secs(5),
+            cpu_overcommit_percent: 100,
+            can_overcommit: false,
+            overcommit_busy_percent: Self::OVERCOMMIT_BUSY,
         }
     }
 
@@ -437,6 +475,8 @@ impl Settings {
         };
         self.vcpus = [2, cpus.clamp(2, 4), 4, 4].map(|vcpus| vcpus.min(cpus));
         self.max_machines = Some(1);
+        self.cpu_overcommit_percent = 100;
+        self.can_overcommit = false;
         self
     }
 
@@ -508,6 +548,7 @@ impl Settings {
             cpus,
         };
         settings.headless = true;
+        settings.can_overcommit = true;
         settings.vcpus = vcpus_for(cpus, limits.cap_bytes, true);
         settings.away = limits;
         settings.in_use = limits;
@@ -532,6 +573,9 @@ impl Settings {
     /// - The free disk under which no job starts and the one under which a job is stopped, when set. A hold set
     ///   without the other lowers the default stop to it, never raises it: a hold of 3 GiB stops jobs under 3 GiB.
     /// - The size of each job's disk, when set.
+    /// - The CPU overcommit ([`Settings::cpu_overcommit_percent`]), when set: on a host that may overcommit, the
+    ///   vCPUs of all machines may add up to that share of the CPUs, and a headless cap is lowered by the overhead of
+    ///   the machines that then run side by side, as when CI gets more CPUs.
     pub fn limited(mut self, limits: &Limits) -> Result<Settings, SettingsError> {
         self.max_machines = limits.max_machines.or(self.max_machines);
         if let Some(hold) = limits.disk_hold_bytes {
@@ -569,6 +613,9 @@ impl Settings {
         // As many machines side by side as the cap kept the overhead of: more CPUs for CI, or fewer vCPUs a size, run
         // more.
         let side_by_side = self.most_side_by_side();
+        if let Some(percent) = limits.cpu_overcommit_percent {
+            self.cpu_overcommit_percent = percent;
+        }
         // CPUs for CI, set: the most every profile gives, and the sizes' vCPUs follow, as on a host with that many.
         if let Some(cpus) = limits.ci_cpus {
             if !(1..=self.cores).contains(&cpus) {
@@ -676,6 +723,22 @@ impl Settings {
             return Err(SettingsError::MacosVcpus {
                 vcpus,
                 cpus: self.away.cpus,
+            });
+        }
+        if !Self::CPU_OVERCOMMIT.contains(&self.cpu_overcommit_percent) {
+            return Err(SettingsError::CpuOvercommit {
+                percent: self.cpu_overcommit_percent,
+                most: *Self::CPU_OVERCOMMIT.end(),
+            });
+        }
+        if self.cpu_overcommit_percent > 100 && !self.can_overcommit {
+            return Err(SettingsError::CpuOvercommitHere {
+                percent: self.cpu_overcommit_percent,
+            });
+        }
+        if !(1..=100).contains(&self.overcommit_busy_percent) {
+            return Err(SettingsError::OvercommitBusy {
+                percent: self.overcommit_busy_percent,
             });
         }
         if let Some(size) = Size::ALL.into_iter().find(|size| self.vcpus[size.index()] == 0) {
@@ -794,22 +857,37 @@ impl Settings {
         admit(self, &self.away, self.total_bytes, &[], size)
     }
 
-    /// How many VMs of this size run side by side under `limits`: as many as its cap and its CPUs take. Whether
-    /// the Mac has the memory for each is decided when it is asked for.
+    /// The most the vCPUs of all machines may add up to where CI may use `cpus`: those CPUs, overcommitted by
+    /// [`Settings::cpu_overcommit_percent`] and rounded down.
+    pub fn booked_cpus(&self, cpus: u32) -> u32 {
+        let booked = u64::from(cpus) * u64::from(self.cpu_overcommit_percent) / 100;
+        u32::try_from(booked).unwrap_or(u32::MAX)
+    }
+
+    /// How many VMs of this size run side by side under `limits`: as many as its cap and its CPUs take, the CPUs
+    /// overcommitted ([`Settings::booked_cpus`]) and none of a size with more vCPUs than they are. Whether the Mac
+    /// has the memory for each, and the cores for those past the CPUs, is decided when it is asked for.
     pub fn side_by_side(&self, limits: &Profile, size: Size) -> u32 {
         let by_cap = u32::try_from(limits.cap_bytes / size.vm_bytes().max(1)).unwrap_or(u32::MAX);
         let by_ci = self.ci_bytes.map_or(u32::MAX, |ci| {
             u32::try_from(ci / self.host_bytes(size).max(1)).unwrap_or(u32::MAX)
         });
+        let vcpus = self.vcpus_of(size).max(1);
+        let by_cpus = if vcpus > limits.cpus {
+            0
+        } else {
+            self.booked_cpus(limits.cpus) / vcpus
+        };
         by_cap
             .min(by_ci)
-            .min(limits.cpus / self.vcpus_of(size).max(1))
+            .min(by_cpus)
             .min(self.max_machines.unwrap_or(u32::MAX))
     }
 
-    /// The most machines the CPUs CI may use run side by side: as many as of the size with the fewest vCPUs.
+    /// The most machines the CPUs CI may use run side by side, overcommitted: as many as of the size with the
+    /// fewest vCPUs.
     fn most_side_by_side(&self) -> u32 {
-        self.away.cpus / self.vcpus.iter().copied().min().unwrap_or(1).max(1)
+        self.booked_cpus(self.away.cpus) / self.vcpus.iter().copied().min().unwrap_or(1).max(1)
     }
 
     /// vCPUs of a VM of this size.

@@ -247,6 +247,7 @@ fn held_back(why: Option<Refusal>) -> bool {
             Refusal::Memory { .. }
                 | Refusal::Full { .. }
                 | Refusal::Cpus { .. }
+                | Refusal::CpusBusy { .. }
                 | Refusal::Machines { .. }
                 | Refusal::AssignedFirst { .. }
         )

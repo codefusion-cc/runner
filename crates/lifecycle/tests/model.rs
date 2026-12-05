@@ -418,6 +418,7 @@ fn calm(at: Millis) -> HostReading {
         on_battery: false,
         disk_free_bytes: 500 * GIB,
         disk_reclaimable_bytes: 0,
+        cpu_busy_percent: None,
     }
 }
 

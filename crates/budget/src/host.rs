@@ -98,6 +98,11 @@ pub struct HostReading {
     /// What the system frees on that volume as soon as something needs the space, beyond `disk_free_bytes`: on a
     /// Mac, Time Machine's local snapshots and purgeable caches. 0 where there is none.
     pub disk_reclaimable_bytes: u64,
+    /// The share of all cores' time that was not idle over the last few seconds, in percent, time the hypervisor
+    /// took from a cloud VM (steal) counted busy: on Linux, `/proc/stat` over `cf_host_linux::CPU_WINDOW`. `None`
+    /// where the host does not say (a Mac), and while it has no such span of counts yet. Only a CPU overcommit reads
+    /// it ([`crate::Settings::overcommit_busy_percent`]).
+    pub cpu_busy_percent: Option<u32>,
 }
 
 /// The host's battery, for the console's page: the budget itself reads only [`HostReading::on_battery`].

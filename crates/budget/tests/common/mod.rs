@@ -55,6 +55,7 @@ pub fn calm(at: Now) -> HostReading {
         on_battery: false,
         disk_free_bytes: 100 * GIB,
         disk_reclaimable_bytes: 0,
+        cpu_busy_percent: None,
     }
 }
 
