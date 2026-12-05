@@ -15,7 +15,7 @@ use cf_daemon::testing::pass;
 use cf_daemon::{Claim, EventKind, PASSED_LIMIT, Slots, Ticket};
 use cf_vmhost::End;
 use support::Log;
-use support::world::{MINI_HELD, MINI_PEAK, World, mini, mini_with_one};
+use support::world::{Load, MINI_HELD, MINI_PEAK, Steady, World, mini, mini_with_one};
 
 const HELD: u64 = MINI_HELD;
 const AVAILABLE: u64 = 5 * GIB;
@@ -423,25 +423,6 @@ fn gcp() -> World {
 /// How long each cf-4g job of the steady load runs.
 const JOB_S: u64 = 10 * 60;
 
-/// A steady load: jobs of `size`, each running `job_s` and followed at once by the next, the first ones started
-/// `phases` seconds in.
-struct Load {
-    size: Size,
-    job_s: u64,
-    phases: Vec<u64>,
-}
-
-impl Load {
-    /// Three, a third of a job apart.
-    fn thirds(size: Size, job_s: u64) -> Load {
-        Load {
-            size,
-            job_s,
-            phases: vec![0, job_s / 3, 2 * job_s / 3],
-        }
-    }
-}
-
 /// Where one of the larger jobs is.
 #[derive(Clone, Copy, Debug)]
 enum Place {
@@ -477,17 +458,7 @@ async fn under_load(
     within: u64,
     mut each: impl FnMut(&mut World, u64, &mut [Place]),
 ) -> Vec<Option<u64>> {
-    // (runner, when its job ends, whether the next job of the load follows it)
-    let mut running: Vec<(String, u64, bool)> = Vec::new();
-    let mut waiting: Vec<Ticket> = Vec::new();
-    let mut now = 0;
-    for &phase in &load.phases {
-        pass(&w.m, phase - now);
-        now = phase;
-        running.push((w.running_sized(load.size).await, phase + load.job_s, true));
-    }
-    pass(&w.m, load.job_s - now);
-    now = load.job_s;
+    let mut steady = Steady::start(w, load, false).await;
     let mut places: Vec<Place> = larger
         .iter()
         .map(
@@ -499,8 +470,7 @@ async fn under_load(
         .collect();
     let mut started = vec![None; larger.len()];
     for second in 0..within {
-        pass(&w.m, 1);
-        now += 1;
+        steady.pass(w, 1);
         for ((place, started), (size, _)) in places.iter_mut().zip(&mut started).zip(larger) {
             if let Place::Waits(ticket) = *place
                 && w.m.ready(ticket)
@@ -508,7 +478,7 @@ async fn under_load(
                 *place = Place::Ready(ticket);
             }
             if let Place::Ready(ticket) = *place {
-                running.push((begin(w, ticket, *size).await, now + load.job_s, false));
+                steady.begin(w, ticket, *size).await;
                 (*place, *started) = (Place::Started, Some(second));
             }
         }
@@ -516,43 +486,9 @@ async fn under_load(
             break;
         }
         each(w, second, &mut places);
-        let (over, on): (Vec<_>, Vec<_>) = running.into_iter().partition(|(_, end, _)| *end <= now);
-        running = on;
-        for (runner, _, next) in over {
-            w.parts.vms.end(job_name(&runner), End::Ok);
-            w.github(EventKind::Completed, &runner, "succeeded");
-            pass(&w.m, 2);
-            now += 2;
-            if !next {
-                continue;
-            }
-            // The next job of the load is assigned at once.
-            match w.m.claim(load.size, None) {
-                Claim::Start(ticket) => {
-                    running.push((begin(w, ticket, load.size).await, now + load.job_s, true))
-                }
-                Claim::Waits { ticket, .. } => waiting.push(ticket),
-                other => panic!("{other:?}"),
-            }
-        }
-        let mut still = Vec::new();
-        for ticket in waiting {
-            if w.m.ready(ticket) {
-                running.push((begin(w, ticket, load.size).await, now + load.job_s, true));
-            } else {
-                still.push(ticket);
-            }
-        }
-        waiting = still;
+        steady.settle(w).await;
     }
     started
-}
-
-/// Starts the machine of a slot that is ready, and its job: says its runner.
-async fn begin(w: &mut World, ticket: Ticket, size: Size) -> String {
-    let runner = w.start_as(ticket, size).await.expect("starts");
-    w.github(EventKind::Started, &runner, "");
-    runner
 }
 
 /// The longest a job passed by a load of jobs `job_s` long waits on the mini, as long as GitHub leaves it here: the
