@@ -106,6 +106,7 @@ mod tests {
             body: body.into(),
             retry_after: retry_after.map(Duration::from_secs),
             server_time: None,
+            rate: None,
         })
     }
 

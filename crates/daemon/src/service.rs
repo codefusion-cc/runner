@@ -12,9 +12,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
-    Activity, Answer, Client, Command, CommandResult, DockerStatus, HeldJobs, HostStatus, JobKind, JobLimits,
-    MAX_HOLDS, MAX_RUNNERS, MAX_SCALE_SETS, MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob,
-    RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update,
+    Activity, Answer, Client, Command, CommandResult, DockerStatus, GithubRateLimit, HeldJobs, HostStatus,
+    JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS, MachineHold, MachineInfo,
+    Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus,
+    Stalls, Status, Update,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
 use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
@@ -26,7 +27,7 @@ use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
 use crate::first::{self, First};
-use crate::held::{self, HeldSet, OwnRunners, SetView};
+use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
 use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
 use crate::names::{ServePolicy, scale_set_name};
@@ -101,7 +102,8 @@ pub struct ServiceConfig {
     /// How often the settings file is looked at.
     pub settings_every: Duration,
     /// How often the jobs GitHub has queued are read, for the label sets the default branch's workflows do not
-    /// name: a pull request's new workflow or labels.
+    /// name (a pull request's new workflow or labels) and the jobs GitHub holds back, while the host could act on
+    /// them ([`crate::held::QueueLooks`]).
     pub queue_every: Duration,
     /// How long one read of every repository's queue may take in all; a repository not read in time keeps what it
     /// has.
@@ -386,6 +388,8 @@ struct Shared<H, V> {
     /// Where the next look at the queues starts among the repositories: the first one the last look had no time
     /// for, so that no repository is late every time.
     queue_cursor: AtomicUsize,
+    /// When the queue was read, or a read left out while the host could act on nothing it found.
+    queue_looks: Mutex<QueueLooks>,
     /// The installations GitHub refused for its rate limit, whose calls wait for its reset.
     limits: Mutex<Limits>,
     results: Mutex<Vec<CommandResult>>,
@@ -838,6 +842,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 main: Mutex::new(None),
                 queued: Mutex::new(Queued::default()),
                 queue_cursor: AtomicUsize::new(0),
+                queue_looks: Mutex::new(QueueLooks::default()),
                 limits: Mutex::new(Limits::default()),
                 refused: Mutex::new(BTreeMap::new()),
                 sweeping: AsyncMutex::new(()),
@@ -1191,14 +1196,25 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     /// Reads the jobs GitHub has queued and serves the label sets of those no workflow on a default branch names,
     /// as [`Service::discover`] does, on the repositories and workflows the last discovery read. Only a change of
-    /// those sets reaches GitHub: one more to serve, one that expired.
+    /// those sets reaches GitHub: one more to serve, one that expired. While the host could act on nothing it found
+    /// ([`Service::could_act`]) the queue is not read, and the sets served stay as they are.
     pub async fn look_at_queue(&self) {
+        self.look_at_queue_as(self.could_act()).await;
+    }
+
+    /// [`Service::look_at_queue`], with [`Service::could_act`] as it was found.
+    async fn look_at_queue_as(&self, could_act: bool) {
         if self.shared.config.policy.trusted.is_some() {
             return;
         }
         let Some(read) = self.shared.main.lock().expect("main").clone() else {
             return;
         };
+        if !self.reads_queue(could_act) {
+            // No held job is named, and no scale set counts as having none queued: nobody knows.
+            self.held_jobs(&QueuedNow::default()).await;
+            return;
+        }
         let before: BTreeMap<String, String> = self
             .shared
             .queued
@@ -1208,7 +1224,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .iter()
             .map(|(name, q)| (name.clone(), q.repo.clone()))
             .collect();
-        let (queued, queue_problems, now_queued) = self.queued_wanted(&read).await;
+        let (queued, queue_problems, now_queued) = self.queued_wanted(&read, true).await;
         let mut problems = read.problems.clone();
         problems.extend(queue_problems);
         // Only the repositories whose sets changed need their scale sets listed.
@@ -1234,6 +1250,78 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         self.held_jobs(&now_queued).await;
     }
 
+    /// [`Service::look_at_queue`] when its turn came ([`QueueLooks::due`]): every [`ServiceConfig::queue_every`] while
+    /// the host could act on what it finds, at once when it can again unless a read came less than that before, and
+    /// every as long while it cannot. The service asks every [`ServiceConfig::tick_every`].
+    pub async fn look_at_queue_if_due(&self) {
+        let shared = &self.shared;
+        if shared.config.policy.trusted.is_some() {
+            return;
+        }
+        let now = shared.clock.now();
+        let could_act = self.could_act();
+        let due =
+            shared
+                .queue_looks
+                .lock()
+                .expect("queue looks")
+                .due(now, could_act, shared.config.queue_every);
+        if due {
+            self.look_at_queue_as(could_act).await;
+        }
+    }
+
+    /// Whether the host could act on what a read of the queue finds: it takes jobs (no pause, no hold closes it) and
+    /// one more machine of some size fits, or a scale set's polls offer GitHub room (one whose jobs go first offers
+    /// its own beyond the counts). A held job then gets an Actions runner of its own, and the label set of a queued
+    /// job a scale set whose polls GitHub hands it to. A host that is paused, closed or full could do neither. One
+    /// with an Actions runner of its own that waits for a job reads too, whatever its room: a read that finds no job
+    /// it could take retires it ([`Service::retire_own`]) and gives its slot back, which waiting out
+    /// [`held::OWN_WAIT`] would hold for minutes.
+    fn could_act(&self) -> bool {
+        let shared = &self.shared;
+        let has_room = match shared.machines.room_now() {
+            None => false,
+            Some(true) => true,
+            Some(false) => shared
+                .serving
+                .lock()
+                .expect("serving")
+                .values()
+                .any(|serving| serving.state.lock().expect("set").room_since.is_some()),
+        };
+        has_room || {
+            let repos: BTreeSet<String> = shared
+                .serving
+                .lock()
+                .expect("serving")
+                .values()
+                .map(|serving| serving.state.lock().expect("set").repo.clone())
+                .collect();
+            repos
+                .iter()
+                .any(|repo| shared.roster.runners(repo, held::OWN).iter().any(Runner::waits))
+        }
+    }
+
+    /// Whether this look reads the queue: `could_act`, as [`Service::could_act`] found it once for the look, kept for
+    /// [`QueueLooks::due`] and logged when it changes.
+    fn reads_queue(&self, could_act: bool) -> bool {
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        let mut looks = shared.queue_looks.lock().expect("queue looks");
+        if could_act {
+            if looks.read(now) {
+                tracing::info!("the host could take a job GitHub holds back: its queue is read again");
+            }
+        } else if looks.left_out(now) {
+            tracing::info!(
+                "the host takes no job or has no room: GitHub's queue is not read until it could take one"
+            );
+        }
+        could_act
+    }
+
     /// One look at GitHub. `wants`: whether this Mac still wants scale sets; when not, every one of its own goes.
     /// Says which scale sets of this Mac it could not delete.
     async fn look(&self, wants: bool) -> Vec<String> {
@@ -1255,7 +1343,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         let mut problems = read.problems.clone();
         let now_queued = if wants && shared.config.policy.trusted.is_none() {
-            let (queued, queue_problems, queued_now) = self.queued_wanted(&read).await;
+            // Read only while the host could act on it; the sets of queued jobs served stay as they are otherwise.
+            let fresh = self.reads_queue(self.could_act());
+            let (queued, queue_problems, queued_now) = self.queued_wanted(&read, fresh).await;
             wanted.extend(queued);
             problems.extend(queue_problems);
             queued_now
@@ -1478,16 +1568,25 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         problems
     }
 
-    /// The scale sets of queued jobs to serve beside main's, from a new look at the queue and those seen before,
-    /// and what went wrong or was left out.
-    async fn queued_wanted(&self, read: &Read) -> (BTreeMap<String, Wanted>, Vec<String>, QueuedNow) {
+    /// The scale sets of queued jobs to serve beside main's, from a new look at the queue (`fresh`) and those seen
+    /// before, and what went wrong or was left out. Without a new look none expires (none was seen again), but those
+    /// of a repository no longer served or that main names go.
+    async fn queued_wanted(
+        &self,
+        read: &Read,
+        fresh: bool,
+    ) -> (BTreeMap<String, Wanted>, Vec<String>, QueuedNow) {
         let shared = &self.shared;
         let QueueRead {
             seen,
             queued: now_queued,
             unread,
             mut problems,
-        } = self.read_queue(read).await;
+        } = if fresh {
+            self.read_queue(read).await
+        } else {
+            QueueRead::default()
+        };
         let unread: BTreeSet<String> = read.unread.iter().cloned().chain(unread).collect();
         let served: BTreeSet<String> = read
             .repos
@@ -1519,6 +1618,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 None => true,
             },
         );
+        // Without a new look none expires, but a set of a repository the App no longer serves, or one main names
+        // now, goes as it would.
+        let bounds = if fresh {
+            bounds
+        } else {
+            Bounds {
+                keep: Duration::MAX,
+                ..bounds
+            }
+        };
         problems.extend(queued.select(&look, bounds));
         let clients = shared.clients.lock().expect("clients");
         let wanted = queued
@@ -2514,6 +2623,24 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     .collect(),
                 commands: self.commands(),
                 held_jobs: self.held_report(),
+                github_rate_limits: shared
+                    .app
+                    .rate_budgets()
+                    .into_iter()
+                    // A reset no date can name is no answer to repeat, nor is one that passed: the calls it counted
+                    // are back, whatever it said.
+                    .filter(|(_, budget)| {
+                        OffsetDateTime::from_unix_timestamp(budget.reset).is_ok()
+                            && budget.reset > crate::secs(shared.clock.now())
+                    })
+                    .take(MAX_RATE_LIMITS)
+                    .map(|(installation, budget)| GithubRateLimit {
+                        installation,
+                        remaining: budget.remaining,
+                        limit: budget.limit,
+                        reset_at: iso(budget.reset),
+                    })
+                    .collect(),
                 holds: holds
                     .iter()
                     .take(MAX_HOLDS)
@@ -2609,7 +2736,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
-    /// The jobs GitHub held back as the last look found them, each wait as of now.
+    /// The jobs GitHub held back as the last look found them, each wait as of now. A look that leaves the read out
+    /// names none, and one comes the moment the host could no longer act ([`QueueLooks::due`]).
     fn held_report(&self) -> Vec<HeldJobs> {
         let held = self.shared.held.lock().expect("held");
         let now = self.shared.clock.now();
@@ -3475,13 +3603,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let _ = ticks.await;
     }
 
-    /// [`Service::discover`] every [`ServiceConfig::discover_every`] and [`Service::look_at_queue`] every
-    /// [`ServiceConfig::queue_every`], one at a time, until `stop`. A look under way when it comes is given up: the
-    /// shutdown that follows closes every scale set anyway.
+    /// [`Service::discover`] every [`ServiceConfig::discover_every`] and [`Service::look_at_queue`] in its turn
+    /// ([`Service::look_at_queue_if_due`]), one at a time, until `stop`. A look under way when it comes is given up:
+    /// the shutdown that follows closes every scale set anyway.
     async fn look_now_and_then(self, mut stop: Shutdown) {
         let config = &self.shared.config;
         let mut discover = tokio::time::interval(config.discover_every);
-        let mut queue = tokio::time::interval(config.queue_every);
+        let mut queue = tokio::time::interval(config.tick_every);
         queue.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let trusted = config.policy.trusted.is_some();
         let mut ask = tokio::time::interval(config.trusted_every);
@@ -3496,18 +3624,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     () = tokio::time::sleep(retry.unwrap_or_default()), if retry.is_some() => {
                         self.discover().await;
                         discover.reset();
-                        queue.reset();
                     }
-                    _ = discover.tick() => {
-                        self.discover().await;
-                        // A discovery reads the queue too: the next look at it is a whole interval away.
-                        queue.reset();
-                    }
-                    () = self.shared.rediscover.notified() => {
-                        self.discover().await;
-                        queue.reset();
-                    }
-                    _ = queue.tick() => self.look_at_queue().await,
+                    // A discovery reads the queue too, when it reads it: the next read is a whole interval away.
+                    _ = discover.tick() => self.discover().await,
+                    () = self.shared.rediscover.notified() => self.discover().await,
+                    _ = queue.tick() => self.look_at_queue_if_due().await,
                     _ = ask.tick(), if trusted => self.ask_trusted().await,
                 }
             }

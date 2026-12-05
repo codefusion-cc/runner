@@ -95,7 +95,12 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   `JobCompleted` was lost could be read from the job's REST view; the Runner does not read it yet.
 - A scale set is made for each label set the workflows on a repository's default branch ask for, and for each one the
   jobs GitHub has queued or runs ask for that those workflows do not name: a pull request's new workflow or labels
-  would otherwise wait for ever. The Runner reads them with `actions: read`, about once a minute
+  would otherwise wait for ever. The Runner reads them with `actions: read`, about once a minute while it could act on
+  what it finds: it takes jobs (no pause, no hold closes it) and one more machine of some size fits, or a scale set's
+  polls offer room, or an Actions runner of its own waits for a job (a read that finds nothing it could take retires
+  it). A host that is paused, closed or full reads no queue and names no held job, and its next read comes as soon as
+  it has room, but never less than a minute after the one before (`held::QueueLooks`); the sets of queued jobs it
+  serves stay as they are meanwhile
   (`GET /repos/{repo}/actions/runs?status=queued`, the same with `in_progress`, then `/actions/runs/{id}/jobs`): the
   10 of the newest 100 runs, queued ones before those under way and each the oldest first, and one page of each run's jobs. A listing names the ETag of its last answer, so a queue that did
   not change costs 304s, which GitHub does not count against the rate limit; the jobs of a run under way whose
@@ -117,6 +122,10 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   variables refused so keep the sets they made, and a repository is never served with empty ones. A Runner started
   again while the limit holds serves the scale sets GitHub still has under its name for the repositories it could
   not read, until a look reads them.
+- Every REST answer names the installation's rate limit (`x-ratelimit-remaining`, `-limit`, `-reset`); the Runner
+  keeps what the answer to the latest call of each installation said (`GitHubApp::rate_budgets`, a refusal for the
+  limit as none left until its wait is over, never undone by an answer to a call sent before it) and reports it as
+  `githubRateLimits` until its reset passes.
 - Which job goes first is the Runner's to choose only among the jobs it holds: those that wait for room on the Mac,
   across its scale sets, and the offers of one message. Within one scale set, GitHub chooses which assigned job each
   Actions runner gets. A job message names its repository, its name, its run, the run's event and its workflow file at

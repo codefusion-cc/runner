@@ -8430,3 +8430,308 @@ async fn a_killed_vm_hosts_macos_folder_is_removed_while_the_image_fails_but_not
     looked(&runner);
     assert!(jobs.job("job-2").exists(), "swept a store others may write");
 }
+
+// ---- the queue is read only while the host could act on it ----
+
+/// How many times the queue of [`REPO`] was read: each read lists its queued runs once.
+fn queue_reads(rig: &Rig) -> usize {
+    rig.github
+        .requests()
+        .iter()
+        .filter(|r| {
+            r.line == format!("GET /repos/{REPO}/actions/runs")
+                && r.query.iter().any(|(k, v)| k == "status" && v == "queued")
+        })
+        .count()
+}
+
+/// `seconds` pass on the Runner's clock, one at a time, and at each the service's loop asks whether a read of the
+/// queue is due, as it does every second. Says the seconds (from 1) at which the queue was read.
+async fn look_each_second(rig: &Rig, seconds: u64) -> Vec<u64> {
+    let mut reads = Vec::new();
+    for second in 1..=seconds {
+        rig.later(Duration::from_secs(1));
+        let before = queue_reads(rig);
+        rig.service.look_at_queue_if_due().await;
+        if queue_reads(rig) > before {
+            reads.push(second);
+        }
+    }
+    reads
+}
+
+/// A host serving [`REPO`] whose scale set has its session and offers room, read once by its discovery.
+async fn open_host(machines: u32) -> Rig {
+    let rig = Rig::new(machines).await;
+    rig.service.discover().await;
+    rig.settles("the scale set offers room", || rig.github.offers_room(REPO))
+        .await;
+    assert_eq!(queue_reads(&rig), 1, "the discovery read the queue");
+    rig
+}
+
+async fn closes(rig: &Rig, what: &str) {
+    rig.settles(what, || rig.machines.room_now().is_none()).await;
+}
+
+async fn opens(rig: &Rig, what: &str) {
+    rig.settles(what, || rig.machines.room_now() == Some(true)).await;
+}
+
+/// The host is open or not, and no size fits on it, and no poll offers room.
+async fn no_room(rig: &Rig, what: &str) {
+    rig.settles(what, || {
+        rig.machines.room_now() != Some(true) && rig.service.sets().iter().all(|set| set.room_since.is_none())
+    })
+    .await;
+}
+
+fn short_of_memory(rig: &Rig, short: bool) {
+    let available = if short {
+        rig.parts.settings.away.floor_bytes + (1 << 30)
+    } else {
+        64 << 30
+    };
+    rig.machines
+        .with_host(|host| host.set(|reading| reading.available_bytes = available));
+}
+
+// added: an open host with room reads the queue every minute, exactly as before: ten reads in ten minutes, a minute
+// apart, after the discovery's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_host_with_room_reads_the_queue_every_minute_as_before() {
+    let rig = open_host(2).await;
+    let reads = look_each_second(&rig, 600).await;
+    assert_eq!(reads, (1..=10).map(|k| k * 60).collect::<Vec<_>>());
+    assert_eq!(queue_reads(&rig), 11);
+}
+
+// added: a paused host reads nothing of the queue, by its looks or by a discovery, and says no job is held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_host_reads_no_queue() {
+    let rig = open_host(2).await;
+    rig.console.pause(true);
+    closes(&rig, "paused").await;
+    assert_eq!(look_each_second(&rig, 600).await, Vec::<u64>::new());
+    let workflows = rig.github.count("/contents/.github/workflows");
+    rig.service.discover().await;
+    assert!(
+        rig.github.count("/contents/.github/workflows") > workflows,
+        "the discovery reads the workflows"
+    );
+    assert_eq!(queue_reads(&rig), 1, "and not the queue");
+    assert_eq!(rig.service.sets().len(), 1, "main's set is served still");
+}
+
+// added: a host on its battery, or closed by any other hold, reads nothing of the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_on_its_battery_reads_no_queue() {
+    let rig = open_host(2).await;
+    rig.machines
+        .with_host(|host| host.set(|reading| reading.on_battery = true));
+    closes(&rig, "on its battery").await;
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert_eq!(queue_reads(&rig), 1);
+}
+
+// added: a host whose machines fill it reads nothing of the queue while they do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_host_reads_no_queue() {
+    let rig = open_host(1).await;
+    let runner = rig.job_running().await;
+    rig.settles("full", || rig.machines.room_now() == Some(false))
+        .await;
+    rig.settles("no poll offers room", || {
+        rig.service.sets().iter().all(|set| set.room_since.is_none())
+    })
+    .await;
+    let before = queue_reads(&rig);
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert_eq!(queue_reads(&rig), before);
+
+    // Its job ends: the next look reads at once, more than a minute after the last read.
+    rig.finish(&runner, "succeeded");
+    opens(&rig, "a free slot").await;
+    assert_eq!(look_each_second(&rig, 1).await, vec![1]);
+}
+
+// added: a host that comes back to room reads at once, and one that goes from room to none and back reads no more
+// often than once a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_comes_back_reads_at_once_and_a_flapping_one_once_a_minute_at_most() {
+    let rig = open_host(2).await;
+    short_of_memory(&rig, true);
+    no_room(&rig, "short of memory").await;
+    assert_eq!(look_each_second(&rig, 180).await, Vec::<u64>::new());
+    short_of_memory(&rig, false);
+    opens(&rig, "room again").await;
+    assert_eq!(look_each_second(&rig, 1).await, vec![1], "at once");
+
+    // Ten seconds without room, ten with, for five minutes.
+    let mut reads = vec![0];
+    let mut at = 0;
+    for _ in 0..15 {
+        short_of_memory(&rig, true);
+        no_room(&rig, "short").await;
+        assert_eq!(look_each_second(&rig, 10).await, Vec::<u64>::new());
+        at += 10;
+        short_of_memory(&rig, false);
+        opens(&rig, "room").await;
+        reads.extend(look_each_second(&rig, 10).await.into_iter().map(|s| at + s));
+        at += 10;
+    }
+    for pair in reads.windows(2) {
+        assert!(pair[1] - pair[0] >= 60, "{reads:?}");
+    }
+    // Room stands from the 51st to the 60th second of each minute: read at the minute, never sooner.
+    assert_eq!(reads, vec![0, 60, 120, 180, 240, 300], "{reads:?}");
+}
+
+// added: the rate limit GitHub named still holds the queue back on an open host with room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_limited_installations_queue_is_not_read_on_an_open_host() {
+    let rig = open_host(2).await;
+    rig.github.fail_until_recovered(
+        &format!("GET /repos/{REPO}/actions/runs"),
+        rate_limited(Some(&reset_in(10 * 60))),
+    );
+    let reads = look_each_second(&rig, 60).await;
+    assert_eq!(reads, vec![60], "refused once: {reads:?}");
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert!(rig.machines.room_now() == Some(true), "open with room");
+}
+
+// added: a held job is still taken after a pause: the paused host reads nothing and starts nothing, and once it is
+// resumed its queue is read at once and the job gets an Actions runner of its own when its room has stood two
+// minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_job_is_taken_after_the_host_is_paused_and_resumed() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    rig.console.pause(true);
+    closes(&rig, "paused").await;
+    rig.settles("no poll offers room", || {
+        rig.service.sets().iter().all(|set| set.room_since.is_none())
+    })
+    .await;
+    let before = queue_reads(&rig);
+    look_each_second(&rig, 300).await;
+    assert_eq!(queue_reads(&rig), before, "nothing read while paused");
+    assert_eq!(own_runners(&rig), Vec::<String>::new());
+    let status = rig.report()["status"].clone();
+    assert_eq!(status["open"], json!(false));
+    assert_eq!(
+        status.get("heldJobs"),
+        None,
+        "no stale count, and no claim of none"
+    );
+
+    rig.console.pause(false);
+    opens(&rig, "resumed").await;
+    rig.settles("the poll offers room again", || {
+        rig.service.sets().iter().any(|set| set.room_since.is_some())
+    })
+    .await;
+    assert_eq!(look_each_second(&rig, 1).await, vec![1], "read at once");
+    look_each_second(&rig, 125).await;
+    assert_eq!(own_runners(&rig).len(), 1, "an Actions runner of its own");
+    assert_eq!(rig.report()["status"]["heldJobs"][0]["jobs"], json!(1));
+}
+
+// added: the jobs GitHub held back are not named once the host has no room, though no look at the queue came since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_jobs_are_not_named_once_the_host_has_no_room() {
+    let rig = Rig::new(3).await;
+    held_jobs(&rig, &[&["self-hosted", "cf-2g"], &["self-hosted", "cf-2g"]]).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    assert_eq!(rig.report()["status"]["heldJobs"][0]["jobs"], json!(2));
+    // The Actions runner of its own runs one and goes: none waits for a job.
+    let own = the_own_runner(&rig).await;
+    rig.github.runner_online(&own);
+    rig.github.start_job(&own);
+    rig.finish(&own, "succeeded");
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    short_of_memory(&rig, true);
+    no_room(&rig, "short of memory").await;
+    assert_eq!(
+        rig.report()["status"]["heldJobs"][0]["jobs"],
+        json!(2),
+        "as the last read found them"
+    );
+    // The service's next second: a look at once, which reads nothing and names none.
+    let before = queue_reads(&rig);
+    look_each_second(&rig, 1).await;
+    assert_eq!(queue_reads(&rig), before);
+    assert_eq!(rig.report()["status"].get("heldJobs"), None);
+}
+
+// added: the report names each installation's rate limit as GitHub's latest answer said it, none before any answer,
+// and the console takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_names_the_installations_rate_limit_as_github_last_said_it() {
+    let rig = Rig::new(2).await;
+    assert_eq!(
+        rig.report()["status"].get("githubRateLimits"),
+        None,
+        "no answer yet"
+    );
+    let reset = rig.github.now_epoch() + 1800;
+    rig.github
+        .set_rate_headers(Some(["4321", "5000", &reset.to_string()]));
+    rig.service.discover().await;
+    let limits = rig.report()["status"]["githubRateLimits"].clone();
+    let installation = limits[0]["installation"].as_i64().expect("an ID");
+    let reset_at = time::OffsetDateTime::from_unix_timestamp(reset)
+        .expect("a date")
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formatted");
+    assert_eq!(
+        limits,
+        json!([{
+            "installation": installation,
+            "remaining": 4321,
+            "limit": 5000,
+            "resetAt": reset_at,
+        }])
+    );
+    rig.github
+        .set_rate_headers(Some(["17", "5000", &(reset + 60).to_string()]));
+    rig.service.discover().await;
+    assert_eq!(
+        rig.report()["status"]["githubRateLimits"][0]["remaining"],
+        json!(17)
+    );
+    rig.settles("the console took it", || {
+        rig.console
+            .reports()
+            .last()
+            .is_some_and(|r| r["status"]["githubRateLimits"][0]["remaining"] == json!(17))
+    })
+    .await;
+    // Once its reset passed, the calls it counted are back: it is not repeated.
+    rig.later(Duration::from_secs(1861));
+    assert_eq!(rig.report()["status"].get("githubRateLimits"), None);
+}
+
+// added: a host that reads no queue still drops the label sets of queued jobs of a repository it no longer serves: a
+// discovery leaves out only the queue, not what the read of the repositories says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_host_drops_the_queued_sets_of_a_repository_it_no_longer_serves() {
+    let rig = Rig::new(2).await;
+    under_way_elsewhere(&rig, REPO, &["self-hosted", "cf-2g", PR_LABEL]);
+    rig.service.discover().await;
+    serving(&rig, PR_LABEL).await;
+    rig.console.pause(true);
+    closes(&rig, "paused").await;
+    let reads = queue_reads(&rig);
+    // The repository turns public, which this host does not serve.
+    rig.github.add_repo(REPO, false);
+    rig.service.discover().await;
+    assert_eq!(queue_reads(&rig), reads, "no queue read");
+    rig.settles("neither main's set nor the queued job's", || {
+        rig.service.sets().is_empty()
+    })
+    .await;
+}

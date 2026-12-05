@@ -24,9 +24,10 @@ pub use client::{
 };
 pub use clock::{Clock, SystemClock};
 pub use credentials::{AppCredentials, AppKey, KeyError};
-pub use error::{Error, StatusError};
+pub use error::{Error, RateBudget, StatusError};
 pub use http::{
-    Http, MAX_BODY_BYTES, Response, RetryPolicy, is_safe_address, is_safe_address_text, same_origin,
+    Http, MAX_BODY_BYTES, Response, RetryPolicy, is_safe_address, is_safe_address_text, rate_budget,
+    same_origin,
 };
 pub use key::KeyTokens;
 pub use release::{

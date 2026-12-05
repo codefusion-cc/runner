@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -11,8 +12,8 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::error::Error;
-use crate::http::{Http, Response};
+use crate::error::{Error, RateBudget};
+use crate::http::{Http, Response, rate_budget};
 use crate::rest::{Installed, MAX_PAGES, Rest, decode};
 use crate::source::TokenSource;
 
@@ -293,6 +294,12 @@ struct Inner {
     variables: Mutex<HashMap<(String, String), Tagged<VariablesPage>>>,
     /// What each repository's queue last read as.
     queue: Mutex<HashMap<String, QueueCache>>,
+    /// What GitHub's answer to the latest call of each installation that said it said of its rate limit, with the
+    /// number of that call ([`Inner::calls`]): the latest call sent, not the latest answer, so an answer to a call
+    /// sent before a refusal for the limit never reads as calls left once the refusal came.
+    budgets: Mutex<BTreeMap<i64, (u64, RateBudget)>>,
+    /// The installation calls sent so far, in order.
+    calls: AtomicU64,
 }
 
 /// A GitHub App's REST client. Cheap to clone; safe to share. Its tokens come from a [`TokenSource`]: the CodeFusion
@@ -321,7 +328,56 @@ impl GitHubApp {
                 workflows: Mutex::new(HashMap::new()),
                 variables: Mutex::new(HashMap::new()),
                 queue: Mutex::new(HashMap::new()),
+                budgets: Mutex::new(BTreeMap::new()),
+                calls: AtomicU64::new(0),
             }),
+        }
+    }
+
+    /// What GitHub's latest answer to a call of each installation said of its rate limit: the calls left, the limit,
+    /// and when it resets. An installation no answer said it of is not named. A refusal for the rate limit leaves no
+    /// call, whatever its headers count, until the wait it names is over.
+    pub fn rate_budgets(&self) -> BTreeMap<i64, RateBudget> {
+        self.inner
+            .budgets
+            .lock()
+            .expect("budgets")
+            .iter()
+            .map(|(&installation, &(_, budget))| (installation, budget))
+            .collect()
+    }
+
+    /// Keeps what an answer to call `call` of `installation` said of its rate limit; an answer that said nothing of
+    /// it changes nothing, nor does one to a call sent before the one whose answer is kept.
+    fn heard(&self, installation: i64, call: u64, answer: &Result<Response, Error>) {
+        let told = match answer {
+            Ok(response) => rate_budget(&response.headers),
+            Err(Error::Status(refused)) if refused.is_rate_limited() => {
+                // Calls work again once the wait GitHub named is over: a secondary limit's comes before the hour's
+                // reset its headers name.
+                let reset = match refused.retry_after {
+                    Some(wait) => Some(
+                        refused
+                            .server_time
+                            .unwrap_or_else(|| self.now_epoch())
+                            .saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX)),
+                    ),
+                    None => refused.rate.as_ref().map(|rate| rate.reset),
+                };
+                reset.map(|reset| RateBudget {
+                    remaining: 0,
+                    limit: refused.rate.as_ref().and_then(|rate| rate.limit),
+                    reset,
+                })
+            }
+            Err(Error::Status(refused)) => refused.rate.as_deref().copied(),
+            Err(_) => None,
+        };
+        if let Some(told) = told {
+            let mut budgets = self.inner.budgets.lock().expect("budgets");
+            if budgets.get(&installation).is_none_or(|&(kept, _)| kept < call) {
+                budgets.insert(installation, (call, told));
+            }
         }
     }
 
@@ -367,7 +423,9 @@ impl GitHubApp {
         path: &str,
         etag: Option<&str>,
     ) -> Result<Response, Error> {
-        self.inner
+        let call = self.inner.calls.fetch_add(1, Ordering::Relaxed);
+        let answer = self
+            .inner
             .rest
             .as_installation(
                 Installed {
@@ -380,7 +438,9 @@ impl GitHubApp {
                 etag,
                 None,
             )
-            .await
+            .await;
+        self.heard(installation, call, &answer);
+        answer
     }
 
     /// Every page of an installation's listing `first` from page `from` on, `read` of its pages read already. A

@@ -259,6 +259,7 @@ mod tests {
                 body: String::new(),
                 retry_after: Some(Duration::from_secs(secs)),
                 server_time: None,
+                rate: None,
             }))
         };
         let mut backoff = Backoff::new(
