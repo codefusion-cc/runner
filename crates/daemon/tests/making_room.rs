@@ -423,14 +423,6 @@ fn gcp() -> World {
 /// How long each cf-4g job of the steady load runs.
 const JOB_S: u64 = 10 * 60;
 
-/// A pool host under a steady cf-4g load: a new cf-4g job is assigned whenever one ends, each runs [`JOB_S`], and
-/// the first three started a third of a job apart. A cf-6g job is assigned once the load is steady. Says after how
-/// many seconds the cf-6g job got its machine, or none within `within` seconds.
-async fn steady_cf4g_and_one_cf6g(w: &mut World, within: u64) -> Option<u64> {
-    let load = Load::thirds(Size::G4, JOB_S);
-    under_load(w, &load, &[(Size::G6, Turn::default())], within, |_, _, _| {}).await[0]
-}
-
 /// A steady load: jobs of `size`, each running `job_s` and followed at once by the next, the first ones started
 /// `phases` seconds in.
 struct Load {
@@ -488,14 +480,14 @@ async fn under_load(
     // (runner, when its job ends, whether the next job of the load follows it)
     let mut running: Vec<(String, u64, bool)> = Vec::new();
     let mut waiting: Vec<Ticket> = Vec::new();
-    let mut at = 0;
+    let mut now = 0;
     for &phase in &load.phases {
-        pass(&w.m, phase - at);
-        at = phase;
+        pass(&w.m, phase - now);
+        now = phase;
         running.push((w.running_sized(load.size).await, phase + load.job_s, true));
     }
-    pass(&w.m, load.job_s - at);
-    let mut now = load.job_s;
+    pass(&w.m, load.job_s - now);
+    now = load.job_s;
     let mut places: Vec<Place> = larger
         .iter()
         .map(
@@ -516,9 +508,7 @@ async fn under_load(
                 *place = Place::Ready(ticket);
             }
             if let Place::Ready(ticket) = *place {
-                let runner = w.start_as(ticket, *size).await.expect("starts");
-                w.github(EventKind::Started, &runner, "");
-                running.push((runner, now + load.job_s, false));
+                running.push((begin(w, ticket, *size).await, now + load.job_s, false));
                 (*place, *started) = (Place::Started, Some(second));
             }
         }
@@ -539,9 +529,7 @@ async fn under_load(
             // The next job of the load is assigned at once.
             match w.m.claim(load.size, None) {
                 Claim::Start(ticket) => {
-                    let runner = w.start_as(ticket, load.size).await.expect("starts");
-                    w.github(EventKind::Started, &runner, "");
-                    running.push((runner, now + load.job_s, true));
+                    running.push((begin(w, ticket, load.size).await, now + load.job_s, true))
                 }
                 Claim::Waits { ticket, .. } => waiting.push(ticket),
                 other => panic!("{other:?}"),
@@ -550,9 +538,7 @@ async fn under_load(
         let mut still = Vec::new();
         for ticket in waiting {
             if w.m.ready(ticket) {
-                let runner = w.start_as(ticket, load.size).await.expect("starts");
-                w.github(EventKind::Started, &runner, "");
-                running.push((runner, now + load.job_s, true));
+                running.push((begin(w, ticket, load.size).await, now + load.job_s, true));
             } else {
                 still.push(ticket);
             }
@@ -560,6 +546,13 @@ async fn under_load(
         waiting = still;
     }
     started
+}
+
+/// Starts the machine of a slot that is ready, and its job: says its runner.
+async fn begin(w: &mut World, ticket: Ticket, size: Size) -> String {
+    let runner = w.start_as(ticket, size).await.expect("starts");
+    w.github(EventKind::Started, &runner, "");
+    runner
 }
 
 /// The longest a job passed by a load of jobs `job_s` long waits on the mini, as long as GitHub leaves it here: the
@@ -610,7 +603,16 @@ async fn the_pool_host_the_console_names_starts_the_cf6g_job_within_ten_minutes_
 
     let mut w = gcp();
     w.m.make_room_for(Some(Size::G6));
-    let cf6g = steady_cf4g_and_one_cf6g(&mut w, 3 * JOB_S).await;
+    // A new cf-4g job is assigned whenever one ends, the first three a third of a job apart; then a cf-6g.
+    let load = Load::thirds(Size::G4, JOB_S);
+    let cf6g = under_load(
+        &mut w,
+        &load,
+        &[(Size::G6, Turn::default())],
+        3 * JOB_S,
+        |_, _, _| {},
+    )
+    .await[0];
     let after = cf6g.expect("the cf-6g job never started");
     assert!(after <= bound(JOB_S), "the cf-6g job waited {after} s");
 }
