@@ -167,15 +167,36 @@ fn disks_of(config: &Config) -> (u64, Option<u64>) {
     )
 }
 
+/// The host a Runner's settings are checked against: its facts and the sizes of the file systems jobs write to.
+/// [`Here::THIS`] reads them from the machine it runs on; tests give a host of fixed numbers.
+#[derive(Clone, Copy)]
+struct Here {
+    facts: fn() -> Result<HostFacts, String>,
+    disks: fn(&Config) -> (u64, Option<u64>),
+}
+
+impl Here {
+    /// The machine the Runner runs on.
+    const THIS: Here = Here {
+        facts: this_host,
+        disks: disks_of,
+    };
+
+    /// The budget's numbers on this host under `config` ([`budget_of`]).
+    fn budget(&self, config: &Config) -> Result<(Settings, Option<DiskShort>), String> {
+        budget_of((self.facts)()?, config, (self.disks)(config))
+    }
+}
+
 /// The settings in `path`, when a Runner can start on them: the file is one it takes, its limits are ones the budget
 /// takes on this host, the image it names is installed (no job is taken from GitHub to fail for a missing image),
 /// and the host holds a token for the console it names, a host that signs with the App's key it still holds too, as
 /// [`service`] needs it.
-fn startable(path: &Path) -> Result<Config, String> {
+fn startable(here: Here, path: &Path) -> Result<Config, String> {
     let config = Config::load(path)?;
     #[cfg(target_os = "macos")]
     crate::config::check_beside_old_manager(&config, &home()?, &hostname())?;
-    budget_of(this_host()?, &config, disks_of(&config))?;
+    here.budget(&config)?;
     installed_image(&config)?;
     app(&config)?;
     console(&config)?;
@@ -194,20 +215,21 @@ fn this_host() -> Result<HostFacts, String> {
 /// two together are checked as one file is ([`startable`]), and the console never gives CI more memory or CPUs than
 /// the host's ceiling ([`ceiling`]).
 fn startable_with(
+    here: Here,
     path: &Path,
     overrides: &console_settings::Overrides,
 ) -> Result<(Config, Settings), String> {
-    startable_over(path, startable(path)?, overrides)
+    startable_over(here, path, startable(here, path)?, overrides)
 }
 
 /// [`startable_with`] over `host`, the host's file as a Runner starts on it.
 fn startable_over(
+    here: Here,
     path: &Path,
     host: Config,
     overrides: &console_settings::Overrides,
 ) -> Result<(Config, Settings), String> {
-    let facts = this_host()?;
-    let (host_settings, _) = budget_of(facts, &host, disks_of(&host))?;
+    let (host_settings, _) = here.budget(&host)?;
     if overrides.is_empty() {
         return Ok((host, host_settings));
     }
@@ -232,7 +254,7 @@ fn startable_over(
         }
     })?;
     ceiling(&host, &host_settings, overrides, &config).map_err(|error| said(&error))?;
-    let (settings, _) = budget_of(facts, &config, disks_of(&config)).map_err(|error| said(&error))?;
+    let (settings, _) = here.budget(&config).map_err(|error| said(&error))?;
     settings.check().map_err(|error| said(&error))?;
     Ok((config, settings))
 }
@@ -282,6 +304,8 @@ struct ConfigFile {
     started: (PathBuf, String),
     /// The console's settings the Runner runs with.
     console: std::sync::Mutex<InForce>,
+    /// The host the settings are checked against.
+    here: Here,
 }
 
 /// The console's settings in force: their file's bytes (`None` without one), the settings, and why they are not
@@ -307,10 +331,11 @@ impl ConfigFile {
             .ok()
             .flatten()
             .map(|(overrides, _)| overrides);
-        let config = match overrides.and_then(|overrides| startable_with(&self.path, &overrides).ok()) {
-            Some((config, _)) => config,
-            None => startable(&self.path)?,
-        };
+        let config =
+            match overrides.and_then(|overrides| startable_with(self.here, &self.path, &overrides).ok()) {
+                Some((config, _)) => config,
+                None => startable(self.here, &self.path)?,
+            };
         if (&config.state_dir, &config.machine) == (&self.started.0, &self.started.1) {
             Ok(config)
         } else {
@@ -372,7 +397,7 @@ impl SettingsFile for ConfigFile {
                 Changed::AtStart
             });
         }
-        let (_, settings) = startable_with(&self.path, &next)?;
+        let (_, settings) = startable_with(self.here, &self.path, &next)?;
         let live = SETTINGS
             .iter()
             .filter(|setting| now.get(setting.file) != next.get(setting.file))
@@ -644,7 +669,7 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         key_taken_out,
         console_said,
         only: _only,
-    } = start_on(config)?;
+    } = start_on(Here::THIS, config)?;
     let path_of_settings = settings.path.clone();
     tracing::subscriber::set_global_default(Lines::new(&config.log(), ROLL_AT))
         .map_err(|error| format!("the log: {error}"))?;
@@ -794,7 +819,7 @@ struct Starting {
 /// Reads the settings file at `path` as a Runner starts on it, with the console's settings over it when a Runner may
 /// start on the two. The console's settings never keep it from starting: ones it may not start on are kept aside and
 /// it starts on the host's file alone, as if the console had set nothing.
-fn start_on(path: &Path) -> Result<Starting, String> {
+fn start_on(here: Here, path: &Path) -> Result<Starting, String> {
     // The state folder's lock first: a Runner started beside one that runs changes nothing, the settings file
     // included, which the one that runs may be changing.
     let named = Config::load(path)?;
@@ -805,7 +830,7 @@ fn start_on(path: &Path) -> Result<Starting, String> {
     let key_taken_out = crate::app_key::take_out(path, When::KeyGone)?;
     // As read before it is checked: a change that comes meanwhile is one more start, not one missed.
     let read = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let host = startable(path)?;
+    let host = startable(here, path)?;
     if host.state_dir != named.state_dir {
         return Err(format!(
             "{}: `state_dir` changed while the Runner started; start it again",
@@ -820,7 +845,7 @@ fn start_on(path: &Path) -> Result<Starting, String> {
         Ok(None) => Ok(None),
         Ok(Some(bytes)) => console_settings::settings_in(&state, &bytes)
             .and_then(|overrides| {
-                startable_over(path, host.clone(), &overrides)
+                startable_over(here, path, host.clone(), &overrides)
                     .map(|(config, _)| Some((config, overrides, bytes)))
             })
             .map_err(|why| (why, true)),
@@ -872,6 +897,7 @@ fn start_on(path: &Path) -> Result<Starting, String> {
         read,
         started: (config.state_dir.clone(), config.machine.clone()),
         console: std::sync::Mutex::new(force),
+        here,
     };
     Ok(Starting {
         config,
@@ -1497,6 +1523,18 @@ pub fn uninstall(config: &Path, leave: bool, purge: bool) -> Result<(), String> 
 mod tests {
     use super::*;
 
+    /// A host of fixed numbers, whatever machine runs the tests: 6 cores, 12 GiB, a 1 TiB disk for the state folder
+    /// and no folder of its own for job disks.
+    const FIXED: Here = Here {
+        facts: || {
+            Ok(HostFacts {
+                total_bytes: 12 * cf_budget::GIB,
+                cores: 6,
+            })
+        },
+        disks: |_| (1024 * cf_budget::GIB, None),
+    };
+
     /// `check` says where Linux jobs' disks go and how free their volume is, or why no Linux job would run, and makes
     /// nothing; the disk limits' line names both file systems. Without the setting, there is no such line and the
     /// disk line reads as before.
@@ -1533,9 +1571,7 @@ mod tests {
         assert!(!gone.dir.exists(), "check made a folder in the volume's place");
 
         let settings = This::settings(
-            This::host(Path::new("/"), &[])
-                .and_then(|host| host.facts())
-                .expect("facts"),
+            (FIXED.facts)().expect("facts"),
             cf_budget::Mode::Dedicated,
             false,
             cf_budget::Sandbox::Vm,
@@ -1681,7 +1717,7 @@ mod tests {
 
         /// A Runner started on what the files hold now, as `daemon` starts one.
         fn start(&self) -> Result<Starting, String> {
-            start_on(&self.path)
+            start_on(FIXED, &self.path)
         }
     }
 
@@ -1776,13 +1812,10 @@ mod tests {
         let gib = cf_budget::GIB;
         here.write(&here.text("2026.10.1", ""));
         let file = here.file();
-        let facts = This::host(Path::new("/"), &[])
-            .and_then(|host| host.facts())
-            .expect("facts");
         let budget = |more: &str| {
             here.write(&here.text("2026.10.1", more));
             let config = Config::load(&here.path).expect("a file");
-            budget_of(facts, &config, disks_of(&config)).map(|(settings, _)| {
+            FIXED.budget(&config).map(|(settings, _)| {
                 (
                     settings.disk_hold_bytes,
                     settings.disk_evict_bytes,
@@ -1803,8 +1836,7 @@ mod tests {
                 other => panic!("{more}: {other:?}"),
             }
         };
-        let disk = This::disk_bytes(&here.state).expect("the state folder's disk");
-        let past = (disk / gib + 1).to_string();
+        let past = ((FIXED.disks)(&Config::load(&here.path).expect("a file")).0 / gib + 1).to_string();
         unusable(&format!(r#", "disk_hold_gb": {past}"#), "no job would ever start");
         unusable(r#", "disk_hold_gb": 0.5"#, "no job starts is under");
         unusable(r#", "disk_stop_gb": 0.5"#, "a job is stopped is under");
@@ -1845,9 +1877,7 @@ mod tests {
 
     /// The budget's numbers a Runner started on `config` runs with.
     fn budget_for(config: &Config) -> Settings {
-        budget_of(this_host().expect("facts"), config, disks_of(config))
-            .expect("a budget")
-            .0
+        FIXED.budget(config).expect("a budget").0
     }
 
     /// The console's settings go into their own file in the state folder, for this user alone, never into the host's;
@@ -2266,8 +2296,6 @@ mod tests {
     #[test]
     fn the_console_raises_cis_memory_and_cpus_only_up_to_the_hosts_ceiling() {
         let here = Startable::new();
-        let cores = this_host().expect("facts").cores;
-        assert!(cores >= 4, "the test needs 4 cores");
         let refused = |file: &ConfigFile, values: &[(&'static str, serde_json::Value)], why: &str| {
             let before = console_now(&here);
             let said = file.change(&change(values)).expect_err("refused");
@@ -2346,7 +2374,7 @@ mod tests {
         let here = Startable::new();
         here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
         let started = here.start().expect("starts");
-        assert_eq!(started.config, startable(&here.path).expect("startable"));
+        assert_eq!(started.config, startable(FIXED, &here.path).expect("startable"));
         assert_eq!(started.console_said, None);
         assert_eq!(console_files(&here), Vec::<String>::new());
         let said = started.settings.said();
@@ -2388,7 +2416,11 @@ mod tests {
             let started = here
                 .start()
                 .expect("a Runner starts whatever the console's file says");
-            assert_eq!(started.config, startable(&here.path).expect("startable"), "{why}");
+            assert_eq!(
+                started.config,
+                startable(FIXED, &here.path).expect("startable"),
+                "{why}"
+            );
             assert_eq!(started.config.max_jobs, Some(3), "{why}");
             assert!(
                 started
@@ -2550,10 +2582,10 @@ mod tests {
     fn a_key_holding_runner_starts_only_with_the_token_of_the_console_its_settings_name() {
         let here = Startable::new();
         here.holding_key();
-        startable(&here.path).expect("with its token");
+        startable(FIXED, &here.path).expect("with its token");
         let file = here.file();
         std::fs::remove_file(here.token()).expect("the token gone");
-        let refused = startable(&here.path).expect_err("no token");
+        let refused = startable(FIXED, &here.path).expect_err("no token");
         assert!(refused.ends_with("run `enroll` first"), "{refused}");
         assert!(file.change(&change(&[("max_jobs", 1.into())])).is_err());
         assert_eq!(console_now(&here), None);
@@ -2765,7 +2797,7 @@ mod tests {
 
         // As a Runner starts: the key that is there stays and signs.
         assert_eq!(crate::app_key::take_out(&here.path, When::KeyGone), Ok(None));
-        let config = startable(&here.path).expect("a Runner starts on it");
+        let config = startable(FIXED, &here.path).expect("a Runner starts on it");
         let (_, signs) = app_and_key(&config).expect("an App");
         assert!(signs.is_some(), "the key signs");
         let (_, looked) = looking(app_and_key(&config).expect("an App"));
@@ -2783,7 +2815,7 @@ mod tests {
         let said = (took.take_out)().expect("taken out");
         assert!(said.contains("is deleted"), "{said}");
         assert!(!key.exists());
-        let config = startable(&here.path).expect("a Runner starts on it");
+        let config = startable(FIXED, &here.path).expect("a Runner starts on it");
         assert_eq!(config.app_dir, None);
         assert!(
             app_and_key(&config).expect("an App").1.is_none(),
@@ -2807,11 +2839,11 @@ mod tests {
         std::fs::write(here.state.join("app-key-file"), format!("{}\n", key.display())).expect("remembered");
         let before = std::fs::read_to_string(&here.path).expect("read");
         let runs = only_runner(&Config::load(&here.path).expect("settings")).expect("the Runner that runs");
-        let refused = start_on(&here.path).err().expect("refused");
+        let refused = start_on(FIXED, &here.path).err().expect("refused");
         assert!(refused.starts_with("another Runner runs over"), "{refused}");
         assert_eq!(std::fs::read_to_string(&here.path).expect("read"), before);
         drop(runs);
-        let started = start_on(&here.path).unwrap_or_else(|why| panic!("starts: {why}"));
+        let started = start_on(FIXED, &here.path).unwrap_or_else(|why| panic!("starts: {why}"));
         assert_eq!(started.config.app_dir, None);
         assert_eq!(started.settings.read, std::fs::read(&here.path).expect("read"));
     }
@@ -2824,7 +2856,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let here = Startable::new();
         let key = here.holding_key();
-        let config = startable(&here.path).expect("a Runner starts on it");
+        let config = startable(FIXED, &here.path).expect("a Runner starts on it");
         let took = held(
             &config,
             &here.path,
@@ -2833,7 +2865,7 @@ mod tests {
         let folder = here.folder.path();
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).expect("a mode");
         let said = (took.take_out)();
-        let started = start_on(&here.path);
+        let started = start_on(FIXED, &here.path);
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).expect("a mode");
         let said = said.expect("the key is gone");
         assert!(
