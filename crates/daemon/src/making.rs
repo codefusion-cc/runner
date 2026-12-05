@@ -15,7 +15,7 @@
 //! later. So a headless host makes room, and offers a place, only for the size the console names it
 //! ([`Making::name`]): the console sees every host and names one, for a size none has room for.
 
-use cf_budget::{Budget, Millis, Now, Refusal, Settings, Size, Status};
+use cf_budget::{Budget, Millis, Now, Refusal, Settings, Size, Status, Waiting};
 
 /// How long no room is made, and no place offered, after room that could not be made was given up.
 pub const MAKE_ROOM_REST: Millis = Millis::mins(30);
@@ -104,7 +104,7 @@ impl Making {
                 let mut of_size = status.waiting.iter().filter(|waiter| waiter.size == size);
                 let waiter = of_size
                     .clone()
-                    .find(|waiter| !overdue(budget, now, waiter.slot))
+                    .find(|waiter| !overdue(budget, waiter))
                     .or_else(|| of_size.next());
                 let why = waiter.map_or_else(|| budget.fits(now, size).err(), |waiter| waiter.why);
                 let short = matches!(why, Some(Refusal::Memory { .. }));
@@ -128,7 +128,7 @@ impl Making {
                         "the console no longer names this host to make room for this size",
                     ))
                 } else if past(Some(room.since), budget.settings().hold_wait)
-                    || waiter.is_some_and(|waiter| overdue(budget, now, waiter.slot))
+                    || waiter.is_some_and(|waiter| overdue(budget, waiter))
                 {
                     // No rest: the job cut holds the host no more, and room is never made for it again, but another
                     // that waited less may have room made for it at once.
@@ -168,7 +168,7 @@ impl Making {
                     Some(first) if held_back(budget.settings(), first.why) => line.find(|waiter| {
                         may_make(budget.settings(), named, waiter.size)
                             && worth(budget.settings(), &status, waiter.size)
-                            && !overdue(budget, now, waiter.slot)
+                            && !overdue(budget, waiter)
                     }),
                     _ => None,
                 };
@@ -252,12 +252,10 @@ fn may_make(settings: &Settings, named: Option<Size>, size: Size) -> bool {
     !settings.headless || named == Some(size)
 }
 
-/// Whether the job that waits under `slot` holds the host no longer: it waited [`Settings::hold_wait`], and room made
-/// for it would hold the host for it.
-fn overdue(budget: &Budget, now: Now, slot: cf_budget::SlotId) -> bool {
-    budget
-        .waited(now, slot)
-        .is_some_and(|waited| waited >= budget.settings().hold_wait)
+/// Whether the job that waits holds the host no longer: it waited [`Settings::hold_wait`], and room made for it would
+/// hold the host for it.
+fn overdue(budget: &Budget, waiter: &Waiting) -> bool {
+    waiter.waited >= budget.settings().hold_wait
 }
 
 /// Whether what keeps a machine out is what the Mac's own machines, or the jobs in line, hold: room that making room
