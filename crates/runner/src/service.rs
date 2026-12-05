@@ -300,12 +300,10 @@ impl ConfigFile {
             .ok()
             .flatten()
             .map(|(overrides, _)| overrides);
-        let config = match overrides {
-            Some(overrides) => startable_with(&self.path, &overrides)
-                .map(|(config, _)| config)
-                .or_else(|_| startable(&self.path)),
-            None => startable(&self.path),
-        }?;
+        let config = match overrides.and_then(|overrides| startable_with(&self.path, &overrides).ok()) {
+            Some((config, _)) => config,
+            None => startable(&self.path)?,
+        };
         if (&config.state_dir, &config.machine) == (&self.started.0, &self.started.1) {
             Ok(config)
         } else {

@@ -154,14 +154,19 @@ pub struct Setting {
     pub file: &'static str,
     /// Taken up at once: a number of the budget. Otherwise the Runner starts again on it.
     pub live: bool,
+    /// The file's units in one of the console's: 60 for the longest job, hours at the console and minutes in the file.
+    scale: f64,
     read: fn(&serde_json::Value) -> Result<serde_json::Value, String>,
 }
+
+/// Minutes in an hour: the longest job is hours at the console and minutes in the files.
+const HOUR: f64 = 60.0;
 
 impl Setting {
     /// A value of the settings files as the console says it: the longest job in hours, not the file's minutes.
     pub fn as_console(&self, value: &serde_json::Value) -> serde_json::Value {
-        match (self.file, value.as_f64()) {
-            ("deadline_minutes", Some(minutes)) => (minutes / 60.0).into(),
+        match value.as_f64() {
+            Some(number) if self.scale != 1.0 => (number / self.scale).into(),
             _ => value.clone(),
         }
     }
@@ -173,66 +178,77 @@ pub const SETTINGS: &[Setting] = &[
         console: "maxJobs",
         file: "max_jobs",
         live: true,
+        scale: 1.0,
         read: |v| whole(v, "jobs at once: a whole number"),
     },
     Setting {
         console: "idleMinutes",
         file: "idle_minutes",
         live: true,
+        scale: 1.0,
         read: |v| whole(v, "idle minutes: a whole number"),
     },
     Setting {
         console: "minFreeMemoryPercent",
         file: "min_free_memory_percent",
         live: true,
+        scale: 1.0,
         read: |v| whole(v, "the memory kept free: a whole number"),
     },
     Setting {
         console: "maxJobHours",
         file: "deadline_minutes",
         live: false,
-        read: |v| scaled(v, 60.0, "the longest job: hours in whole minutes").map(Into::into),
+        scale: HOUR,
+        read: |v| scaled(v, HOUR, "the longest job: hours in whole minutes").map(Into::into),
     },
     Setting {
         console: "labels",
         file: "labels",
         live: false,
+        scale: 1.0,
         read: |v| names(v, "labels: a list of host labels"),
     },
     Setting {
         console: "onlyLabels",
         file: "only_labels",
         live: false,
+        scale: 1.0,
         read: |v| names(v, "only labels: a list of host labels"),
     },
     Setting {
         console: "repos",
         file: "repos",
         live: false,
+        scale: 1.0,
         read: |v| names(v, "repositories: a list of owner/name"),
     },
     Setting {
         console: "ciMemoryGb",
         file: "ci_memory_gb",
         live: true,
+        scale: 1.0,
         read: gb,
     },
     Setting {
         console: "ciCpus",
         file: "ci_cpus",
         live: true,
+        scale: 1.0,
         read: |v| whole(v, "CPUs for CI: a whole number"),
     },
     Setting {
         console: "vcpus",
         file: "vcpus",
         live: true,
+        scale: 1.0,
         read: vcpus,
     },
     Setting {
         console: "cpuOvercommitPercent",
         file: "cpu_overcommit_percent",
         live: true,
+        scale: 1.0,
         read: |v| whole(v, "CPU overcommit: a whole percent"),
     },
 ];

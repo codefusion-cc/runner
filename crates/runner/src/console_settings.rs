@@ -17,9 +17,9 @@ pub const FILE: &str = "console-settings.json";
 /// The console's settings a Runner could not start on, kept aside.
 pub const SET_ASIDE: &str = "console-settings.set-aside.json";
 /// Why they were kept aside, for the report.
-pub const SET_ASIDE_WHY: &str = "console-settings.set-aside.why";
+const SET_ASIDE_WHY: &str = "console-settings.set-aside.why";
 /// The most the file may hold: far more than every setting at its longest.
-pub const MOST_BYTES: u64 = 64 * 1024;
+const MOST_BYTES: u64 = 64 * 1024;
 /// The most of why the console's settings are not applied that the report carries.
 const WHY_CHARS: usize = 300;
 
@@ -38,7 +38,7 @@ pub fn read(state: &Path) -> Result<Option<(Overrides, Vec<u8>)>, String> {
 /// The console's file's bytes, up to one past the most it may hold: `None` when there is no file, or why it could not
 /// be read, which says nothing of what it holds.
 pub fn load(state: &Path) -> Result<Option<Vec<u8>>, String> {
-    let path = state.join(FILE);
+    let path = path(state);
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -54,7 +54,7 @@ pub fn load(state: &Path) -> Result<Option<Vec<u8>>, String> {
 
 /// The console's settings in its file's `bytes`, or why no Runner may use them.
 pub fn settings_in(state: &Path, bytes: &[u8]) -> Result<Overrides, String> {
-    let path = state.join(FILE);
+    let path = path(state);
     if bytes.len() as u64 > MOST_BYTES {
         return Err(format!("{}: more than {} KiB", path.display(), MOST_BYTES / 1024));
     }
@@ -93,7 +93,7 @@ pub fn text(overrides: &Overrides) -> Vec<u8> {
 /// or the new one, never part of one, and a crash leaves the old one whole. None at all takes the file away, so the
 /// host runs as one the console never set.
 pub fn write(state: &Path, overrides: &Overrides) -> Result<(), String> {
-    let path = state.join(FILE);
+    let path = path(state);
     let said = |error: std::io::Error| format!("{}: {error}", path.display());
     if overrides.is_empty() {
         return match std::fs::remove_file(&path) {
@@ -145,7 +145,7 @@ pub fn over(host: &Value, overrides: &Overrides) -> Value {
 /// Keeps the console's settings aside, as no Runner may start on them now, with why; never deletes them. Says what it
 /// could not do, for the log: the Runner starts on the host's file whatever happens here.
 pub fn set_aside(state: &Path, why: &str) -> Option<String> {
-    let file = state.join(FILE);
+    let file = path(state);
     let aside = state.join(SET_ASIDE);
     let mut failed = None;
     if let Err(error) = std::fs::rename(&file, &aside)
@@ -161,7 +161,7 @@ pub fn set_aside(state: &Path, why: &str) -> Option<String> {
 
 /// Why the console's settings are not applied, when they were kept aside and none were written since.
 pub fn set_aside_why(state: &Path) -> Option<String> {
-    if state.join(FILE).exists() {
+    if path(state).exists() {
         return None;
     }
     let mut why = Vec::new();

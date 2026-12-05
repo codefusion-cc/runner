@@ -5819,14 +5819,11 @@ async fn a_settings_command_sets_and_clears_the_cpu_overcommit_and_says_the_file
             "the new settings are kept; the Runner starts again on them once no machine stands",
         ),
     ] {
-        let id = rig.console.queue_command("settings", Some(args.clone()));
-        until("the command's result", || {
-            !results_of(&rig.console, &id).is_empty()
-        })
-        .await;
-        let result = &results_of(&rig.console, &id)[0];
-        assert_eq!(result["ok"], json!(ok), "{args}: {result}");
-        assert_eq!(result["message"], json!(message), "{args}");
+        assert_eq!(
+            settings_command(&rig, args.clone()).await,
+            (json!(ok), json!(message)),
+            "{args}"
+        );
     }
     assert_eq!(
         rig.settings.changes(),
