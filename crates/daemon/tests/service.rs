@@ -8814,6 +8814,45 @@ async fn the_report_says_the_cpu_overcommit_in_force() {
     }
 }
 
+// added: the report says how long a job that cannot start yet holds the host, in whole seconds, as the host runs
+// with it: 120 where the file says nothing, 0 and 300 where it says so. It is not a limit of the `settings` command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_says_the_hold_in_force() {
+    for (what, seconds, said) in [
+        ("a host whose file says nothing", None, 120),
+        ("a host that holds nothing", Some(0), 0),
+        ("a host at the most", Some(300), 300),
+    ] {
+        let settings = match seconds {
+            None => settings_for(2),
+            Some(seconds) => settings_for(2)
+                .limited(&cf_budget::Limits {
+                    hold_wait: Some(Millis::secs(seconds)),
+                    ..cf_budget::Limits::default()
+                })
+                .expect("a hold of 0 to 300 s"),
+        };
+        let rig = Rig::with_settings(settings).await;
+        let report = rig.report();
+        let status = report["status"].as_object().expect("the report's status");
+        assert_eq!(status.get("holdSeconds"), Some(&json!(said)), "{what}");
+        assert_eq!(
+            serde_json::to_string(&status["holdSeconds"]).expect("json"),
+            said.to_string(),
+            "{what}: a whole number"
+        );
+        let limits = report["limits"].as_object().expect("the report's limits");
+        assert!(!limits.contains_key("holdSeconds"), "{what}: not a limit");
+        rig.settles("the console took it", || {
+            rig.console
+                .reports()
+                .last()
+                .is_some_and(|r| r["status"]["holdSeconds"] == json!(said))
+        })
+        .await;
+    }
+}
+
 // added: the report counts the Runner's REST calls of GitHub per credential and group since it started: totals that
 // only grow from report to report while `since` stays, and the console takes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

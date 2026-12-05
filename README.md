@@ -117,9 +117,9 @@ A configuration file says what the Mac is:
   smaller ones keep passing starts within the hold, 10 minutes and one smaller job's length, about 22 minutes with
   10-minute jobs, plus however long GitHub takes to hand it back. Main-branch and deploy jobs too: they wait up to
   the hold, 10 minutes and one job's length, where they used to hold the host until they fit. A restart forgets
-  the 10 minutes and may add one more such wait. A
-  Runner older than this one refuses a configuration file that names `hold_seconds`: set it only once the host runs
-  this version, and take it out before going back. `codefusion-runner status` and the console's report
+  the 10 minutes and may add one more such wait. The console's report carries the value in force as `holdSeconds`.
+  A Runner older than this one refuses a configuration file that names `hold_seconds`: set it only once the host
+  runs this version, and take it out before going back. `codefusion-runner status` and the console's report
   (`waitingJobs`) name each job in line: its size, since when it waits, what it lacks, and whether it holds the host.
 - Optional, for a host with a small disk, in GB of 2^30 bytes at the file system of `state_dir`: `disk_hold_gb` (no
   job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped, and no job

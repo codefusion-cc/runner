@@ -400,6 +400,12 @@ pub struct Status {
     /// it. Left out by a Runner from before it said it; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_overcommit_percent: Option<u32>,
+    /// How long a job GitHub assigned that cannot start yet holds the host, in whole seconds, as the host runs with
+    /// it: the file's `hold_seconds`, 0 to 300, or 120 where it leaves it out. Read from the host's settings file at
+    /// start; the console's `settings` command does not change it. Left out by a Runner from before it said it; a
+    /// console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_seconds: Option<u64>,
     /// Whether the console's pause is in effect on the host.
     pub paused: bool,
     /// The host's readings.
