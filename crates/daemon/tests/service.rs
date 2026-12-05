@@ -1731,8 +1731,7 @@ async fn a_paused_host_that_starts_again_takes_no_job_before_the_console_answers
 
     rig.console.pause(false);
     rig.console.reports_down(false);
-    rig.settles("room offered again", || rig.github.offers_room(REPO))
-        .await;
+    room_again(&rig, &[&["self-hosted", "cf-2g"]]).await;
     // The job was queued while the Mac offered no room: it is held until the Runner looks at the queue again.
     rig.later(Duration::from_secs(130));
     rig.service.look_at_queue().await;
@@ -7261,8 +7260,7 @@ async fn hold(rig: &Rig, labels: &[&[&str]]) -> Vec<i64> {
         .collect();
     rig.machines
         .with_host(|host| host.set(|reading| reading.available_bytes = 64 << 30));
-    rig.settles("room offered again", || rig.github.offers_room(REPO))
-        .await;
+    room_again(rig, labels).await;
     for &job in &jobs {
         assert_eq!(
             rig.github.job_state(job),
@@ -7271,6 +7269,29 @@ async fn hold(rig: &Rig, labels: &[&[&str]]) -> Vec<i64> {
         );
     }
     jobs
+}
+
+/// Waits until the Mac offers GitHub room again, and the scale sets of these labels count it from now: another scale
+/// set's polls can offer it first, and a clock moved on before their listener stamps the room starts their two
+/// minutes after the move.
+async fn room_again(rig: &Rig, labels: &[&[&str]]) {
+    rig.settles("room offered again, on the jobs' own scale sets too", || {
+        rig.github.offers_room(REPO)
+            && rig
+                .service
+                .sets()
+                .iter()
+                .filter(|set| {
+                    set.repo == REPO && labels.iter().any(|labels| same_labels(&set.labels, labels))
+                })
+                .all(|set| set.room_since.is_some())
+    })
+    .await;
+}
+
+/// Whether a scale set's labels are these, in any order.
+fn same_labels(set: &[String], labels: &[&str]) -> bool {
+    set.len() == labels.len() && labels.iter().all(|label| set.iter().any(|l| l == label))
 }
 
 /// The labels of the test's scale set, as GitHub registers them.
@@ -7609,8 +7630,7 @@ async fn a_paused_mac_starts_nothing_for_a_job_that_waits() {
     assert!(rig.standing().is_empty());
 
     rig.console.pause(false);
-    rig.settles("room offered again", || rig.github.offers_room(REPO))
-        .await;
+    room_again(&rig, &[&["self-hosted", "cf-2g"]]).await;
     rig.service.look_at_queue().await;
     assert_eq!(
         own_runners(&rig),
