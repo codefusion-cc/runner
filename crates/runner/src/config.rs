@@ -117,6 +117,11 @@ pub struct Config {
     /// which GitHub takes back a job no Actions runner took; left out for 120.
     #[serde(default)]
     pub hold_seconds: Option<u32>,
+    /// With `cpu_overcommit_percent` above 100: no machine starts past the CPUs CI may use while the running machines'
+    /// vCPUs waited for the host's CPUs more than this share of the time, a whole percent from 10 to 100 (stops
+    /// nothing). Left out for 40. Experimental: README's "Experimental settings".
+    #[serde(default)]
+    pub overcommit_wait_percent: Option<u32>,
     /// The free disk under which no job starts, in GB of 2^30 bytes (`3`), at the file system of the state folder
     /// and at that of `job_disk_dir` when it is set: at least 1 and under each file system's size. Left out for 25.
     /// Set alone, it also lowers `disk_stop_gb` to itself when that is higher.
@@ -453,6 +458,16 @@ impl Config {
                 "hold_seconds: {seconds} is over {hold_most}, after which GitHub takes back a job no Actions runner took"
             ));
         }
+        if self
+            .overcommit_wait_percent
+            .is_some_and(|percent| !Settings::OVERCOMMIT_WAIT_LIMITS.contains(&percent))
+        {
+            return Err(format!(
+                "overcommit_wait_percent: a whole number from {} to {} (stops nothing)",
+                Settings::OVERCOMMIT_WAIT_LIMITS.start(),
+                Settings::OVERCOMMIT_WAIT_LIMITS.end()
+            ));
+        }
         for (key, gb, most) in [
             ("ci_memory_gb", &self.ci_memory_gb, CI_MEMORY_GB_MAX),
             ("disk_hold_gb", &self.disk_hold_gb, DISK_GB_MAX),
@@ -643,6 +658,12 @@ impl Config {
                 "cpu_overcommit_percent: a trusted host runs one machine on its CPUs; say 100 or leave it out".into(),
             );
         }
+        if self.overcommit_wait_percent.is_some() {
+            return Err(
+                "overcommit_wait_percent: a trusted host runs one machine on its CPUs and never past them; leave it out"
+                    .into(),
+            );
+        }
         if !self.docker_repos.is_empty() {
             return Err("docker_repos: a trusted host gives no job Docker".into());
         }
@@ -695,6 +716,7 @@ impl Config {
             ci_cpus: self.ci_cpus,
             cpu_overcommit_percent: self.cpu_overcommit_percent,
             hold_wait: self.hold_seconds.map(|seconds| Millis::secs(seconds.into())),
+            overcommit_wait_percent: self.overcommit_wait_percent,
             disk_hold_bytes: gb_bytes(self.disk_hold_gb.as_ref()),
             disk_evict_bytes: gb_bytes(self.disk_stop_gb.as_ref()),
             job_disk_bytes: gb_bytes(self.job_disk_gb.as_ref()),
@@ -953,6 +975,10 @@ mod tests {
             (
                 |v| v["cpu_overcommit_percent"] = 101.into(),
                 "cpu_overcommit_percent",
+            ),
+            (
+                |v| v["overcommit_wait_percent"] = 45.into(),
+                "overcommit_wait_percent",
             ),
             (
                 |v| v["public_repos"] = serde_json::json!(["codefusion-cc/codefusion"]),
@@ -1766,6 +1792,58 @@ mod tests {
         ] {
             assert!(with(|v| v["ci_cpus"] = cpus.clone()).is_err(), "{cpus}");
         }
+    }
+
+    #[test]
+    fn the_cpu_wait_limit_is_a_whole_percent_from_10_to_100() {
+        assert_eq!(
+            Config::parse(WHOLE)
+                .expect("config")
+                .limits()
+                .overcommit_wait_percent,
+            None,
+            "the budget's 40 unless set"
+        );
+        for percent in [10, 11, 45, 99, 100] {
+            assert_eq!(
+                with(|v| v["overcommit_wait_percent"] = percent.into())
+                    .map(|c| c.limits().overcommit_wait_percent),
+                Ok(Some(percent)),
+            );
+        }
+        for percent in [0, 1, 9, 101, 1000] {
+            let error = with(|v| v["overcommit_wait_percent"] = percent.into()).expect_err("refused");
+            assert_eq!(
+                error, "overcommit_wait_percent: a whole number from 10 to 100 (stops nothing)",
+                "{percent}"
+            );
+        }
+        for percent in [
+            serde_json::json!(-1),
+            serde_json::json!(45.5),
+            serde_json::json!("45"),
+            serde_json::json!(true),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert!(
+                with(|v| v["overcommit_wait_percent"] = percent.clone()).is_err(),
+                "{percent}"
+            );
+        }
+        // The budget takes what the file says, and refuses what it would not.
+        let facts = cf_budget::HostFacts {
+            total_bytes: 64 << 30,
+            cores: 8,
+        };
+        let limited = |percent| {
+            cf_budget::Settings::for_headless(facts, 0).limited(&Limits {
+                overcommit_wait_percent: Some(percent),
+                ..Limits::default()
+            })
+        };
+        assert_eq!(limited(10).map(|s| s.overcommit_wait_percent), Ok(10));
+        assert_eq!(limited(100).map(|s| s.overcommit_wait_percent), Ok(100));
+        assert!(limited(9).is_err() && limited(101).is_err());
     }
 
     #[test]

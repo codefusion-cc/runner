@@ -191,6 +191,15 @@ impl FakeVms {
         });
     }
 
+    /// The vm-host read that the machine's vCPUs waited this much for the host's CPUs at `at` (milliseconds of the
+    /// clock the budget counts by), as a real one does at each publish.
+    pub fn host_cpu_wait(&self, job: &str, host_cpu: Psi, at: u64) {
+        self.with(job, |vm| {
+            vm.state.host_cpu = Some(host_cpu);
+            vm.state.host_cpu_at = Some(at);
+        });
+    }
+
     /// The machine's own disks take this much of the host's disk, as a macOS machine's vm-host reads its clones.
     pub fn scratch(&self, job: &str, bytes: u64) {
         self.with(job, |vm| vm.state.scratch_bytes = Some(bytes));
@@ -402,6 +411,7 @@ impl Vms for FakeVms {
                 cpu_load: None,
                 pressure_peak: None,
                 host_cpu: None,
+                host_cpu_at: None,
                 host_cpu_peak: None,
                 disk_read_bytes: None,
                 disk_written_bytes: None,

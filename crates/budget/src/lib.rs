@@ -44,7 +44,8 @@ pub use budget::{
 };
 pub use fake::FakeHost;
 pub use host::{
-    Battery, CPU_WINDOW, Host, HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal,
+    Battery, CPU_WAIT_FRESH, CPU_WAIT_READINGS, CPU_WAIT_REOPEN, CPU_WAIT_SETTLE, CPU_WINDOW, Host,
+    HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal,
 };
 pub use level::{Hold, Level, Trouble};
 pub use settings::{

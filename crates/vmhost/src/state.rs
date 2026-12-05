@@ -137,6 +137,11 @@ pub struct JobState {
     /// ([`cf_vmm::Vm::cpu_pressure`]): the guest cannot see this, it only finds its time gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu: Option<Psi>,
+    /// When [`JobState::host_cpu`] was read, in milliseconds of the host's clock that runs on through sleep
+    /// (`cf_clock::now().elapsed`, the budget's), so the daemon can tell a reading from one it saw before and one too
+    /// old to count. `None` with no reading, and from a vm-host from before it said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_at: Option<u64>,
     /// The worst of [`JobState::host_cpu`] over the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu_peak: Option<Psi>,

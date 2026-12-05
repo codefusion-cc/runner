@@ -456,6 +456,29 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
   host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before
   going back to one.
+- `overcommit_wait_percent` (10 to 100, 40 unless set): with `cpu_overcommit_percent` above 100, a machine that takes
+  the vCPUs past the CPUs also waits while the running machines' vCPUs waited for the host's CPUs more than this share
+  of the time. Each vm-host reads its machine's wait from the kernel (`cpu.pressure` of its cgroup, the share of the
+  last 10 seconds) about every 10 seconds; each machine counts with the mean of its readings of the last 30 seconds,
+  once it has two, and the machines are weighed by their vCPUs. A machine in its first 10 seconds is left out, and so
+  is what it reads in its first 20 (its boot's stall). The figure counts only while the machines that said have at
+  least half the vCPUs of the others: a reading that is missing or older than 30 seconds stops nothing, and with no
+  machine running nothing is stopped. Once over the limit, the host opens again only when the figure falls 5 points
+  under it, so a wait that hovers at the limit does not open and close it at every look; with no figure it is open.
+  A container host's machines (`"sandbox": "container"`) read no wait yet, so there it stops nothing. Both this and
+  the 90% busy rule must allow a start. A job put first (`first_labels`) is held to the busy rule only. A job that
+  waits for it keeps its place, holds no other size back, and starts at the first look after the wait falls to the
+  reopen figure, 5 points under the limit; a change of settings keeps a closed host closed unless it changes this
+  limit or ends the overcommit. The console's sizes say `cpus-waiting`, and the host's report carries the figure
+  (`host.cpuWait`, in hundredths of a percent, with why and where it opens again while it is over the limit) and the
+  limit (`status.overcommitWaitPercent`, 100 where the host does not overcommit). 100 stops nothing. 40 is a first
+  figure, to be corrected from `host.cpuWait` beside the jobs each host runs at once. Of 2,550 job records, 290 Google
+  jobs have an OVH baseline; by each job's peak wait over its life, under 30% they took 1.03 times the OVH median, 30
+  to 45% 1.34, 45 to 60% 1.40 with 7% not green, 60 to 75% 1.88 with 15% not green, over 75% 2.1 with two of three
+  failed. The rule judges a 30-second mean across the running machines, which can never pass the highest of their
+  peaks and usually runs under it, so the limit sits under the bucket where jobs slow down. Without an overcommit it
+  changes nothing, so going back to 100 needs no other edit; a trusted host refuses it. An older Runner refuses a
+  file that names it, so take it out before going back to one.
 
 ## Build and try it
 
