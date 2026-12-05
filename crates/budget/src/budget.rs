@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use thiserror::Error;
 
-use crate::level::{Watch, person_there, profile_for};
+use crate::level::{Watch, disk_low, person_there, profile_for, under_stop};
 use crate::{
     CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, OVERCOMMIT_WAIT, Profile, Settings,
     SettingsError, Size, Trouble,
@@ -931,13 +931,11 @@ impl Budget {
     }
 
     /// Whether the disk keeps `bytes` free above the hold ([`Settings::disk_hold_bytes`]) on the newest reading,
-    /// with what the system frees as soon as it is needed: room for a job whose disk may grow by that much.
+    /// with what the system frees as soon as it is needed, and is not under the stop
+    /// ([`Settings::disk_evict_bytes`]): room for a job whose disk may grow by that much.
     pub fn disk_room(&self, now: Now, bytes: u64) -> Result<(), Refusal> {
         let reading = self.watch.fresh(&self.settings, now).ok_or(Refusal::Blind)?;
-        let free = reading
-            .disk_free_bytes
-            .saturating_add(reading.disk_reclaimable_bytes);
-        if free < self.settings.disk_hold_bytes.saturating_add(bytes) {
+        if disk_low(&self.settings, reading, bytes) {
             return Err(Refusal::Trouble(Trouble::DiskLow));
         }
         Ok(())
@@ -1415,7 +1413,7 @@ impl Budget {
         let reading = self.watch.fresh(&self.settings, now)?;
         if self.watch.memory_emergency(&self.settings, now) {
             Some(EvictionCause::Memory)
-        } else if reading.disk_free_bytes < self.settings.disk_evict_bytes {
+        } else if under_stop(&self.settings, reading) {
             Some(EvictionCause::Disk)
         } else {
             None
