@@ -20,13 +20,14 @@ const UNUSABLE: &str = "2026-12-02T21:59:30Z WARN  cf_daemon::service the settin
 const GAVE_UP: &str = "2026-12-02T22:55:00Z WARN  cf_daemon::service new settings were not taken up; the Runner goes on with the ones it has until the file changes again waited=55m";
 
 const BEFORE: &str = r#"{"machine":"mini-vm","image":"image-2026.11.01-1"}"#;
-const CONSOLE_WRITES: &str = "console writes ";
+const OTHER_WRITES: &str = "other writes ";
 
 /// A Mac with a Runner installed: its launchd file, settings file, state folder and log, and a `PATH` whose `sleep`
 /// adds the next of `events` to the log (one per call; an empty one adds nothing, and one that starts with
-/// [`CONSOLE_WRITES`] writes the rest into the settings file, as the console's settings command has the Runner do) and
+/// [`OTHER_WRITES`] writes the rest into the settings file, as a person, the App key's take-out or a Runner older than
+/// the console's own file taking the console's settings does) and
 /// whose `curl` writes empty files. Its `check` refuses a file whose `disk_stop_gb` is above 25, and first puts
-/// `console-writes` in the state folder, when there is one, over the settings file.
+/// `other-writes` in the state folder, when there is one, over the settings file.
 struct Mac {
     _root: tempfile::TempDir,
     home: PathBuf,
@@ -92,7 +93,7 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
     executable(
         &runner,
         &format!(
-            "#!/bin/bash\ncase $1 in\n  version) echo 'codefusion-runner 0.1.0+test';;\n  help) echo '  macos-image install <folder>'; exit 1;;\n  check) [ ! -f \"$(dirname \"$0\")/../console-writes\" ] || mv \"$(dirname \"$0\")/../console-writes\" {config:?}; stop=$(/usr/bin/plutil -extract disk_stop_gb raw -o - \"$3\" 2>/dev/null) || exit 0; [ \"$stop\" -le 25 ] || {{ echo 'disk_stop_gb: above disk_hold_gb'; exit 1; }};;\n  *) exit 0;;\nesac\n",
+            "#!/bin/bash\ncase $1 in\n  version) echo 'codefusion-runner 0.1.0+test';;\n  help) echo '  macos-image install <folder>'; exit 1;;\n  check) [ ! -f \"$(dirname \"$0\")/../other-writes\" ] || mv \"$(dirname \"$0\")/../other-writes\" {config:?}; stop=$(/usr/bin/plutil -extract disk_stop_gb raw -o - \"$3\" 2>/dev/null) || exit 0; [ \"$stop\" -le 25 ] || {{ echo 'disk_stop_gb: above disk_hold_gb'; exit 1; }};;\n  *) exit 0;;\nesac\n",
             config = config.to_str().unwrap(),
         ),
     );
@@ -103,7 +104,7 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
     executable(
         &bin.join("sleep"),
         &format!(
-            "#!/bin/bash\nevents={events:?}\nline=$(head -1 \"$events\")\ntail -n +2 \"$events\" > \"$events.rest\" && mv \"$events.rest\" \"$events\"\ncase $line in\n  '') ;;\n  '{CONSOLE_WRITES}'*) printf '%s' \"${{line#{CONSOLE_WRITES}}}\" > {config:?};;\n  *) printf '%s\\n' \"$line\" >> {log:?};;\nesac\n",
+            "#!/bin/bash\nevents={events:?}\nline=$(head -1 \"$events\")\ntail -n +2 \"$events\" > \"$events.rest\" && mv \"$events.rest\" \"$events\"\ncase $line in\n  '') ;;\n  '{OTHER_WRITES}'*) printf '%s' \"${{line#{OTHER_WRITES}}}\" > {config:?};;\n  *) printf '%s\\n' \"$line\" >> {log:?};;\nesac\n",
             events = events_file.to_str().unwrap(),
             log = log.to_str().unwrap(),
             config = config.to_str().unwrap(),
@@ -164,6 +165,16 @@ impl Mac {
 
     fn settings_now(&self) -> serde_json::Value {
         serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap()
+    }
+
+    /// The console's own settings file, in the state folder.
+    fn console_file(&self) -> PathBuf {
+        self.log
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("console-settings.json")
     }
 
     fn backup(&self, name: &str) -> bool {
@@ -511,41 +522,111 @@ fn settings_the_file_already_holds_change_nothing_and_end_at_once() {
 }
 
 #[test]
-fn settings_never_put_back_over_a_file_the_console_changed_since() {
-    let console = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
-    let mac = mac(&[&format!("{CONSOLE_WRITES}{console}"), UNUSABLE]);
+fn settings_never_put_back_over_a_file_that_changed_since() {
+    let newer = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
+    let mac = mac(&[&format!("{OTHER_WRITES}{newer}"), UNUSABLE]);
     let output = mac.settings(&["disk_stop_gb=10"]);
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
     let line = last(&output);
     assert!(
         line.starts_with("the Runner would not start on the new file: ")
-            && line.contains("the file changed again since the swap"),
+            && line.contains(
+                "the file changed again since the swap (a person, the App key's take-out or an older Runner?), so it stays"
+            ),
         "{}",
         said(&output)
     );
     assert_eq!(
         fs::read_to_string(&mac.config).unwrap(),
-        console,
-        "the console's file stays"
+        newer,
+        "the newer file stays"
     );
     assert!(mac.backup("before-settings"), "the one before is kept");
 }
 
 #[test]
-fn settings_never_swap_over_a_file_the_console_changed_while_they_ran() {
-    let console = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
+fn settings_never_swap_over_a_file_that_changed_while_they_ran() {
+    let newer = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
     let mac = mac(&[NEW_SETTINGS, STARTS]);
     fs::write(
-        mac.log.parent().unwrap().parent().unwrap().join("console-writes"),
-        console,
+        mac.log.parent().unwrap().parent().unwrap().join("other-writes"),
+        newer,
     )
     .unwrap();
     let output = mac.settings(&["disk_stop_gb=10"]);
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
     assert_eq!(
         last(&output),
-        "not changed: the file changed while this ran (the console's settings?); run it again"
+        "not changed: the file changed while this ran (a person, the App key's take-out or an older Runner?); run it again"
     );
-    assert_eq!(fs::read_to_string(&mac.config).unwrap(), console);
+    assert_eq!(fs::read_to_string(&mac.config).unwrap(), newer);
     assert!(!mac.backup("next") && !mac.backup("before-settings"));
+}
+
+/// The console's own settings win over the file's: each key given that they hold is said, with the console's value and
+/// the new file's, and the console's file is never written. A key the console does not hold is not named.
+#[test]
+fn settings_say_each_key_given_that_the_consoles_own_settings_hold() {
+    let host = mac_with(&[NEW_SETTINGS, STARTS], serde_json::json!({"max_jobs": 3}), false);
+    let console = host.console_file();
+    let held = r#"{"max_jobs": 2, "idle_minutes": 20}"#;
+    fs::write(&console, held).unwrap();
+    let output = host.settings(&["max_jobs=4", "disk_stop_gb=10"]);
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("the console set"))
+        .collect();
+    assert_eq!(
+        lines,
+        ["max_jobs: the console set 2; the host's 4 applies once the console clears it"],
+        "{}",
+        said(&output)
+    );
+    assert_eq!(
+        last(&output),
+        "done: the Runner started again on max_jobs=4 disk_stop_gb=10"
+    );
+    assert_eq!(
+        fs::read_to_string(&console).unwrap(),
+        held,
+        "the console's file is never written"
+    );
+    assert_eq!(
+        host.settings_now()["max_jobs"],
+        4,
+        "the file takes it all the same"
+    );
+
+    // A console file no Runner can read is said, never a reason to stop.
+    for unread in [
+        "{\"max_jobs\": 2",
+        "",
+        "{\"max_jobs\": 2}\n{\"max_jobs\": 3}",
+        "[1]",
+        "null",
+    ] {
+        let broken = mac(&[NEW_SETTINGS, STARTS]);
+        fs::write(broken.console_file(), unread).unwrap();
+        let output = broken.settings(&["disk_stop_gb=10"]);
+        assert_eq!(output.status.code(), Some(0), "{unread:?}: {}", said(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(
+                "the console's settings are no JSON object; the Runner keeps them aside when it starts"
+            ),
+            "{unread:?}: {}",
+            said(&output)
+        );
+    }
+
+    // Without a console file nothing is said of it.
+    let bare = mac(&[NEW_SETTINGS, STARTS]);
+    let output = bare.settings(&["max_jobs=4"]);
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("console"),
+        "{}",
+        said(&output)
+    );
 }

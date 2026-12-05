@@ -136,7 +136,8 @@ A configuration file says what the Mac is:
 - `scripts/settings-mac.sh key=<json> ...` changes settings this way on a Mac, such as
   `scripts/settings-mac.sh disk_stop_gb=10 job_disk_gb=24` (`key=` removes one): it changes a copy, has `check` accept
   it, swaps it in and waits for the Runner to start again on it. A file the Runner would not start on goes back, unless
-  it changed again meanwhile. Settings the file already holds change nothing.
+  it changed again meanwhile. Settings the file already holds change nothing. Each key given that the console's own
+  settings hold is said, as `host-setup.sh` says them: the file's value applies once the console clears its own.
 - The console's `settings` command never writes this file. Its changes go into `console-settings.json` in `state_dir`
   (this user's alone, written whole), which the Runner reads over this file when it starts: a key there wins, and
   taking it out there (`null` from the console) brings this file's value back. A change is taken only when a Runner
