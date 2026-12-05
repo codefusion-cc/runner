@@ -3762,31 +3762,45 @@ async fn end_recorded(
     if record.scale_set_id != set_id || record.repo != repo {
         // The scale set was made anew: its sessions went with the one before.
         tracing::info!(set = %name, "a session recorded of a scale set GitHub has no more is forgotten");
-        forget_ended(book, name, &record.session_id, Ok(()));
+        if let Err(error) = book.remove_session(name, &record.session_id) {
+            tracing::warn!(set = %name, %error, "the forgotten session's record stays");
+        }
         return None;
     }
     tracing::info!(set = %name, "a session a Runner before left open is ended before a new one opens");
-    let ended = tokio::time::timeout(
+    match tokio::time::timeout(
         RECORDED_END_WITHIN,
         client.delete_session(set_id, &record.session_id),
     )
-    .await;
-    let why = match &ended {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) if error.is_not_found() => None,
-        Ok(Err(error)) => Some(format!(
-            "the session a Runner before left open could not be ended: {error}"
-        )),
-        Err(_) => Some(format!(
-            "GitHub did not end the session a Runner before left open within {} s",
-            RECORDED_END_WITHIN.as_secs()
-        )),
-    };
-    match ended {
-        Ok(result) => forget_ended(book, name, &record.session_id, result),
-        Err(_) => tracing::info!(set = %name, "the recorded session stays recorded"),
+    .await
+    {
+        Ok(result) => {
+            let why = match &result {
+                Err(error) if !error.is_not_found() => Some(format!(
+                    "the session a Runner before left open could not be ended: {error}"
+                )),
+                _ => None,
+            };
+            forget_ended(book, name, &record.session_id, result);
+            why
+        }
+        Err(_) => {
+            tracing::info!(set = %name, "the recorded session stays recorded");
+            Some(format!(
+                "GitHub did not end the session a Runner before left open within {} s",
+                RECORDED_END_WITHIN.as_secs()
+            ))
+        }
     }
-    why
+}
+
+/// What a scale set's listener remembers between its tries to open a session, for the console's page.
+#[derive(Default)]
+struct Waiting {
+    /// Since when it tries while GitHub refuses it a session because one of before is open.
+    since: Option<i64>,
+    /// Why the session a Runner before recorded may still be open.
+    unended: Option<String>,
 }
 
 /// Words for how long a session of before has been waited for.
@@ -3825,9 +3839,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
     };
     let (first, longest, healthy) = shared.config.backoff;
     let session_stop = stop.clone();
-    // Since when GitHub refuses this scale set a session because one of before is open, and why the one a Runner
-    // before recorded could not be ended: what the console's page says while the listener waits.
-    let waiting: Arc<Mutex<(Option<i64>, Option<String>)>> = Arc::default();
+    let waiting: Arc<Mutex<Waiting>> = Arc::default();
     supervise(
         stop,
         Backoff::new(first, longest, healthy),
@@ -3849,11 +3861,11 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                 })
                 .await;
                 let tried = secs(shared.clock.now());
-                waiting.lock().expect("waiting").0.get_or_insert(tried);
+                waiting.lock().expect("waiting").since.get_or_insert(tried);
                 let unended = end_recorded(&shared.sessions, &client, &name, &repo, set.id).await;
-                waiting.lock().expect("waiting").1 = unended;
+                waiting.lock().expect("waiting").unended = unended;
                 let session = client.open_session(set.id).await?;
-                *waiting.lock().expect("waiting") = (None, None);
+                *waiting.lock().expect("waiting") = Waiting::default();
                 let session_id = session.session_id();
                 // Recorded before anything else, so that a Runner that dies from here on leaves it to the next one.
                 if let Err(error) = shared.sessions.write(&name, &SessionRecord::new(&repo, set.id, &session_id)) {
@@ -3944,14 +3956,14 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
             let mut waiting = waiting.lock().expect("waiting");
             let said = if matches!(error, cf_scaleset::Error::SessionExists) {
                 // Counted from the first try to open one, the end of a recorded session included.
-                let since = *waiting.0.get_or_insert(now);
+                let since = *waiting.since.get_or_insert(now);
                 let mut said = format!("{error} (waited {} so far)", waited_words(now - since));
-                if let Some(why) = &waiting.1 {
+                if let Some(why) = &waiting.unended {
                     said.push_str(&format!("; {why}"));
                 }
                 said
             } else {
-                waiting.0 = None;
+                waiting.since = None;
                 error.to_string()
             };
             let mut state = state.lock().expect("set");

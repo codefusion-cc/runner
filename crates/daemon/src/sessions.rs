@@ -153,7 +153,7 @@ impl SessionBook {
     }
 
     /// Forgets the scale set `name`'s record. One that is not there is forgotten already.
-    pub fn remove(&self, name: &str) -> std::io::Result<()> {
+    fn remove(&self, name: &str) -> std::io::Result<()> {
         let Some(path) = self.path(name) else {
             return Ok(());
         };
