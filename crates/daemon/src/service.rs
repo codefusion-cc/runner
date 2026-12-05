@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
 use crate::first::{self, First};
+use crate::github_cache::Kept;
 use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
 use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
@@ -273,6 +274,9 @@ struct Read {
     problems: Vec<String>,
     /// The repositories this Mac serves, with the installation that gives each.
     repos: Vec<(Repo, i64)>,
+    /// The installations whose repositories come from the list kept on disk ([`crate::github_cache`]), with when it
+    /// was read: no later look stands on them as on a list it read.
+    kept: BTreeMap<i64, SystemTime>,
 }
 
 /// One look's reading of the jobs GitHub has queued: the sets this host would serve for them that main does not
@@ -364,6 +368,9 @@ pub struct ServiceParts<H, V> {
     /// The Runners App's key the host still holds, until the console's scale set calls answered it; none on a host
     /// that goes through the console alone. `app` signs with it too.
     pub held_key: Option<HeldKey>,
+    /// Where the installations' lists of repositories are kept across starts ([`crate::github_cache`]); none to
+    /// keep them in memory only.
+    pub github_cache: Option<PathBuf>,
 }
 
 struct Shared<H, V> {
@@ -392,6 +399,12 @@ struct Shared<H, V> {
     queue_looks: Mutex<QueueLooks>,
     /// The installations GitHub refused for its rate limit, whose calls wait for its reset.
     limits: Mutex<Limits>,
+    /// The installations' lists of repositories as last read, kept across starts.
+    kept: Kept,
+    /// What GitHub answered about the repositories of a kept list when asked with no token.
+    strangers: Mutex<Strangers>,
+    /// What the last look said of the kept lists it served from, for the status on the machine.
+    kept_said: Mutex<Option<String>>,
     results: Mutex<Vec<CommandResult>>,
     /// Registrations GitHub would not remove, and when each is tried again.
     refused: Mutex<BTreeMap<String, Instant>>,
@@ -678,6 +691,33 @@ fn held_back(what: &str, limit: &Limit) -> String {
     )
 }
 
+/// A moment as a person reads it within the hour: `17:02Z`.
+pub fn clock_time(seconds: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(seconds)
+        .map(|at| format!("{:02}:{:02}Z", at.hour(), at.minute()))
+        .unwrap_or_else(|_| "00:00Z".to_string())
+}
+
+/// What GitHub answered when asked with no token ([`Service::still_private`]).
+#[derive(Debug, Default)]
+struct Strangers {
+    /// Whether each repository of a kept list was public when last asked, and when.
+    answers: BTreeMap<String, (bool, SystemTime)>,
+    /// Until when the address's limit for such calls holds further questions back, once it refused one.
+    until: Option<SystemTime>,
+}
+
+/// How long a repository's visibility, asked of GitHub with no token, stands for a kept list
+/// ([`Service::still_private`]).
+const VISIBILITY_KEEP: Duration = Duration::from_secs(30 * 60);
+
+/// The most repositories one look asks the visibility of: GitHub allows an address 60 calls an hour with no token,
+/// and the Runner's updates ask for releases on the same allowance.
+const VISIBILITY_ASKS: usize = 10;
+
+/// How long one such question may take.
+const VISIBILITY_WAIT: Duration = Duration::from_secs(10);
+
 /// A moment as the console reads it.
 pub fn iso(seconds: i64) -> String {
     OffsetDateTime::from_unix_timestamp(seconds)
@@ -825,6 +865,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         // Before any listener opens: a host the console paused, or held on the machine, stays closed.
         parts.machines.pause(paused || !holds.is_empty());
         let app_key_said = parts.config.app_key_said.clone();
+        let kept = Kept::open(parts.github_cache, parts.app.api());
         Service {
             shared: Arc::new(Shared {
                 app: parts.app,
@@ -844,6 +885,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 queue_cursor: AtomicUsize::new(0),
                 queue_looks: Mutex::new(QueueLooks::default()),
                 limits: Mutex::new(Limits::default()),
+                kept,
+                strangers: Mutex::new(Strangers::default()),
+                kept_said: Mutex::new(None),
                 refused: Mutex::new(BTreeMap::new()),
                 sweeping: AsyncMutex::new(()),
                 console_paused: Mutex::new(paused),
@@ -997,6 +1041,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 })
                 .collect(),
             coming: shared.machines.coming(),
+            github: shared.kept_said.lock().expect("kept said").clone(),
             sizes: snapshot
                 .rooms
                 .iter()
@@ -1845,6 +1890,106 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         Ok(size)
     }
 
+    /// The repositories of a kept list as they may be served now. One that was private when the list was read and
+    /// whose being served hangs on it (a host serves a public repository only when `public_repos` names it) is
+    /// asked of GitHub with no token, on no installation's rate limit: one public now goes on as public, for the
+    /// host's rules to refuse; one GitHub does not say of is left out of this look, and said. Each answer stands for
+    /// [`VISIBILITY_KEEP`], and one look asks [`VISIBILITY_ASKS`] at most across its installations (`asked`). Once
+    /// GitHub refused such a question for its limit, none is asked until that limit resets.
+    async fn still_private(
+        &self,
+        repos: Vec<Repo>,
+        asked: &mut usize,
+        problems: &mut Vec<String>,
+    ) -> Vec<Repo> {
+        let shared = &self.shared;
+        let policy = &shared.config.policy;
+        let mut kept = Vec::with_capacity(repos.len());
+        for mut repo in repos {
+            let hangs_on_it = repo.private
+                && policy.serves(&repo)
+                && !policy.serves(&Repo {
+                    private: false,
+                    ..repo.clone()
+                });
+            if !hangs_on_it {
+                kept.push(repo);
+                continue;
+            }
+            let now = shared.clock.now();
+            let (known, held_until) = {
+                let strangers = shared.strangers.lock().expect("strangers");
+                let known = strangers
+                    .answers
+                    .get(&repo.full_name)
+                    .filter(|(_, at)| now.duration_since(*at).is_ok_and(|age| age < VISIBILITY_KEEP))
+                    .map(|(public, _)| *public);
+                (known, strangers.until.filter(|until| *until > now))
+            };
+            let public = match (known, held_until) {
+                (Some(public), _) => Ok(public),
+                (None, Some(until)) => Err(format!(
+                    "GitHub's limit for calls with no token holds until {}",
+                    clock_time(secs(until))
+                )),
+                (None, None) if *asked >= VISIBILITY_ASKS => Err("not asked in this look".to_string()),
+                (None, None) => {
+                    *asked += 1;
+                    let asking = async {
+                        cf_ghapp::Releases::new(
+                            shared.app.api(),
+                            &repo.full_name,
+                            cf_ghapp::RetryPolicy {
+                                retries: 0,
+                                ..Default::default()
+                            },
+                        )?
+                        .is_public()
+                        .await
+                    };
+                    let answer = match tokio::time::timeout(VISIBILITY_WAIT, asking).await {
+                        Ok(Err(error)) if error.is_rate_limited() => {
+                            // The address's allowance for strangers, which the Runner's updates share: no more
+                            // questions until it resets.
+                            let until = crate::retry_at(
+                                now,
+                                error.retry_after(),
+                                shared.config.discover_every,
+                                (shared.config.jitter)(),
+                            );
+                            shared.strangers.lock().expect("strangers").until = Some(until);
+                            Err(error.to_string())
+                        }
+                        Ok(answer) => answer.map_err(|error| error.to_string()),
+                        Err(_) => Err("GitHub did not answer".to_string()),
+                    };
+                    if let Ok(public) = answer {
+                        shared
+                            .strangers
+                            .lock()
+                            .expect("strangers")
+                            .answers
+                            .insert(repo.full_name.clone(), (public, now));
+                    }
+                    answer
+                }
+            };
+            match public {
+                Ok(false) => kept.push(repo),
+                Ok(true) => {
+                    tracing::warn!(repo = %repo.full_name, "private in the kept list and public now: judged as public");
+                    repo.private = false;
+                    kept.push(repo);
+                }
+                Err(why) => problems.push(format!(
+                    "{}: not served until GitHub shows it is still private ({why})",
+                    repo.full_name
+                )),
+            }
+        }
+        kept
+    }
+
     /// What GitHub shows of the repositories this Mac serves: the scale sets their workflows ask for (none when
     /// the Mac wants none), the repositories that could not be read, and what went wrong. It only reads. An
     /// error: GitHub did not even list the App's installations.
@@ -1867,18 +2012,33 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 return Err(error);
             }
         };
+        let listed_ids: BTreeSet<i64> = installations.iter().map(|i| i.id).collect();
+        let mut kept: BTreeMap<i64, SystemTime> = BTreeMap::new();
+        let mut kept_said: Vec<String> = Vec::new();
+        let mut visibility_asked = 0;
         for installation in installations {
+            // The error says whether it was GitHub's rate limit: only then may a kept list stand in.
             let listed = match self.limit_of(Some(installation.id)) {
-                Some(limit) => Err(held_back(&format!("installation {}", installation.id), &limit)),
+                Some(limit) => Err((
+                    held_back(&format!("installation {}", installation.id), &limit),
+                    true,
+                )),
                 None => shared.app.repositories(installation.id).await.map_err(|error| {
                     self.note_limit(Some(installation.id), &error);
-                    format!("installation {}: {error}", installation.id)
+                    (
+                        format!("installation {}: {error}", installation.id),
+                        error.is_rate_limited(),
+                    )
                 }),
             };
             let repos = match listed {
-                Ok(repos) => repos,
-                Err(problem) => {
-                    problems.push(problem);
+                Ok(repos) => {
+                    shared
+                        .kept
+                        .keep(installation.id, &repos, shared.clock.now(), &listed_ids);
+                    repos
+                }
+                Err((problem, limited)) => {
                     // Whichever repositories it has keep their scale sets, and those the last look found keep
                     // their place.
                     unread.extend(
@@ -1889,13 +2049,47 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             .values()
                             .map(|s| s.state.lock().expect("set").repo.clone()),
                     );
-                    if let Some(last) = shared.main.lock().expect("main").as_ref() {
+                    let mut read_before = false;
+                    if let Some(last) = shared.main.lock().expect("main").as_ref()
+                        && !last.kept.contains_key(&installation.id)
+                    {
                         for (repo, of) in last.repos.iter().filter(|(_, of)| *of == installation.id) {
                             unread.insert(repo.full_name.clone());
                             served.push((repo.clone(), *of));
+                            read_before = true;
                         }
                     }
-                    continue;
+                    // With no list of this run, the list kept on disk, for a rate limit alone: any other refusal
+                    // says nothing of when GitHub answers, or that the repositories are still the App's.
+                    let from_disk = if read_before || !limited {
+                        Err(None)
+                    } else {
+                        shared.kept.list(installation.id, shared.clock.now())
+                    };
+                    match from_disk {
+                        Ok((repos, read_at)) => {
+                            let until = self.limit_of(Some(installation.id)).map(|limit| limit.until);
+                            let said = format!(
+                                "installation {}: serving from a list read at {}; GitHub's limit resets at {}",
+                                installation.id,
+                                clock_time(secs(read_at)),
+                                until.map_or_else(|| "its next look".into(), |at| clock_time(secs(at))),
+                            );
+                            tracing::warn!(installation = installation.id, "{said}");
+                            problems.push(said.clone());
+                            kept_said.push(said);
+                            kept.insert(installation.id, read_at);
+                            self.still_private(repos, &mut visibility_asked, &mut problems)
+                                .await
+                        }
+                        Err(why) => {
+                            problems.push(match why {
+                                Some(why) => format!("{problem}; {why}"),
+                                None => problem,
+                            });
+                            continue;
+                        }
+                    }
                 }
             };
             for repo in repos {
@@ -1979,11 +2173,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 }
             }
         }
+        *shared.kept_said.lock().expect("kept said") = (!kept_said.is_empty()).then(|| kept_said.join("; "));
         Ok(Read {
             wanted,
             unread,
             problems,
             repos: served,
+            kept,
         })
     }
 

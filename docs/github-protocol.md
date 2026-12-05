@@ -121,7 +121,15 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   repositories were not read and when they will be. A rate-limited 403 is never read as a missing permission:
   variables refused so keep the sets they made, and a repository is never served with empty ones. A Runner started
   again while the limit holds serves the scale sets GitHub still has under its name for the repositories it could
-  not read, until a look reads them.
+  not read, until a look reads them. When the first call, the installation's list of repositories, is the one refused
+  for the rate limit (and for nothing else: a 401, a 403 that refuses access, a 404, a 5xx or no answer stay as they
+  were), the Runner takes the list it kept in `<state>/github-cache.json` from its last read, if that was at most 90
+  minutes ago: the limit resets hourly, and 90 minutes covers one reset missed. The list goes through the host's rules
+  as a list read from GitHub does, and only the scale sets GitHub still has under the host's name are served. A
+  repository the list says is private and that the host would not serve as public is asked again with no token
+  (`GET /repos/{repo}`, on the address's own limit for strangers): one GitHub shows, or does not answer about, is not
+  served. The console's `discoveryError` and `codefusion-runner status` say `serving from a list read at 17:02Z;
+  GitHub's limit resets at 17:25Z`.
 - Every REST answer names the installation's rate limit (`x-ratelimit-remaining`, `-limit`, `-reset`); the Runner
   keeps what the answer to the latest call of each installation said (`GitHubApp::rate_budgets`, a refusal for the
   limit as none left until its wait is over, never undone by an answer to a call sent before it) and reports it as
