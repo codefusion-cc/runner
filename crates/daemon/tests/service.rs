@@ -3897,15 +3897,16 @@ async fn a_machine_that_went_with_its_start_unheard_gets_no_second_machine_from_
     until("a machine for the job", || rig.standing().len() == 1).await;
     let runner = rig.standing()[0].clone();
     let set = rig.github.scale_sets()[0].id;
-    rig.github.fail(
-        &format!("POST /svc/_apis/runtime/runnerscalesets/{set}/sessions"),
-        Reply::status_json(503, &json!({"message": "busy"})),
-        6,
-    );
+    // No session opens again until the machine is gone. Each refused one waits the console's Retry-After (a second
+    // at least) in real time, so a count of refusals would only guess how long that takes.
+    let sessions = format!("POST /svc/_apis/runtime/runnerscalesets/{set}/sessions");
+    rig.github
+        .fail_until_recovered(&sessions, Reply::status_json(503, &json!({"message": "busy"})));
     rig.github.start_job(&runner);
     rig.github.lose_session(set);
     rig.parts.vms.end(job_name(&runner), End::Ok);
     until("the machine to be gone", || rig.standing().is_empty()).await;
+    rig.github.recover(&sessions);
     until("a session again", || {
         rig.github.scale_sets().iter().any(|s| s.has_session)
     })
@@ -4555,6 +4556,9 @@ async fn a_machine_past_its_idle_limit_whose_start_was_lost_keeps_its_job() {
     );
     rig.github.complete_job(&runner, "succeeded");
     rig.parts.vms.end(job_name(&runner), End::Ok);
+    // With no session, the end is the sweep's to hear, once `RESULT_WAIT` passed: passed here, not round by round.
+    rig.later(RESULT_WAIT + Duration::from_secs(1));
+    pass(&rig.machines, RESULT_WAIT.as_secs() + 1);
     until("the job's end at the console", || {
         heard(&rig, &runner) == (true, true)
     })
