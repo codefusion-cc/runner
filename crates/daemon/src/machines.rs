@@ -642,7 +642,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             }
             let slot = match (alive, size) {
                 (true, Some(size)) => {
-                    let grant = inner.budget.adopt_in_turn(size, &turn_of_kind(record.capped()));
+                    // With the vCPUs it was started with: the console may have changed its size's since.
+                    let grant = if record.cpus == 0 {
+                        inner.budget.adopt_in_turn(size, &turn_of_kind(record.capped()))
+                    } else {
+                        inner.budget.adopt_booked(size, record.cpus)
+                    };
                     inner.grants.insert(grant.slot, grant);
                     if let Some(kind) = record.capped() {
                         inner.capped.insert(grant.slot, kind);
@@ -780,9 +785,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         self.lock().deaf = true;
     }
 
-    /// New numbers for the budget.
+    /// New numbers for the budget, from its next decision on. Machines that run keep what they were granted and
+    /// nothing is stopped; with less room, nothing new starts until what runs fits. The scalers ask again at once.
     pub fn set_settings(&self, settings: Settings) -> Result<(), cf_budget::SettingsError> {
-        self.lock().budget.set_settings(settings)
+        self.lock().budget.set_settings(settings)?;
+        self.ring();
+        Ok(())
     }
 
     /// Reads the Mac, lets the budget and every machine's lifecycle see the time that passed, and does what they

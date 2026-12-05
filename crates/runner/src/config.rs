@@ -42,6 +42,18 @@ pub enum Class {
     Trusted,
 }
 
+/// The most the console's `settings` command may give CI on this host ([`Config::console_limits`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleLimits {
+    /// The most memory for CI, in GB as `ci_memory_gb` says it.
+    #[serde(default)]
+    pub ci_memory_gb: Option<serde_json::Number>,
+    /// The most CPUs for CI.
+    #[serde(default)]
+    pub ci_cpus: Option<u32>,
+}
+
 /// The configuration file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +150,11 @@ pub struct Config {
     /// the sizes left out keep the host's defaults.
     #[serde(default)]
     pub vcpus: BTreeMap<String, u32>,
+    /// How far the console's `settings` command may raise CI's memory and CPUs here (`{"ci_memory_gb": 40,
+    /// "ci_cpus": 12}`); it may always lower them. Each left out is bounded by this file's own value, or by the
+    /// budget's default when the file sets none: the rest of the host stays its own.
+    #[serde(default)]
+    pub console_limits: Option<ConsoleLimits>,
     /// The git checkout that belongs to the Runner alone, which the console's `update` fetches, checks out at a
     /// commit and builds in. Without it the Runner is updated by hand: a person's checkout is never touched.
     #[serde(default)]
@@ -439,8 +456,20 @@ impl Config {
                 Settings::CPU_OVERCOMMIT.end()
             ));
         }
+        let ceiling = self.console_limits.clone().unwrap_or_default();
+        if ceiling
+            .ci_cpus
+            .is_some_and(|cpus| !(1..=CI_CPUS_MAX).contains(&cpus))
+        {
+            return Err(format!("console_limits: ci_cpus between 1 and {CI_CPUS_MAX}"));
+        }
         for (key, gb, most) in [
             ("ci_memory_gb", &self.ci_memory_gb, CI_MEMORY_GB_MAX),
+            (
+                "console_limits: ci_memory_gb",
+                &ceiling.ci_memory_gb,
+                CI_MEMORY_GB_MAX,
+            ),
             ("disk_hold_gb", &self.disk_hold_gb, DISK_GB_MAX),
             ("disk_stop_gb", &self.disk_stop_gb, DISK_GB_MAX),
             ("job_disk_gb", &self.job_disk_gb, JOB_DISK_GB_MAX),
@@ -798,7 +827,7 @@ fn plain_absolute(path: &Path) -> bool {
             .any(|part| part == std::path::Component::ParentDir)
 }
 
-fn gb_bytes(gb: Option<&serde_json::Number>) -> Option<u64> {
+pub fn gb_bytes(gb: Option<&serde_json::Number>) -> Option<u64> {
     // In range by the check: a finite number above 0 and at most DISK_GB_MAX, far inside a u64.
     gb.and_then(serde_json::Number::as_f64)
         .map(|gb| (gb * cf_budget::GIB as f64).floor() as u64)

@@ -15,7 +15,7 @@ use cf_daemon::names::job_name;
 use cf_daemon::testing::{
     CrashingStore, FakeSettings, FakeUpdate, FakeVms, ReportLog, TestMachines, TestParts, pass, settings_for,
 };
-use cf_daemon::update::{SettingsChange, SettingsLook};
+use cf_daemon::update::{Changed, SettingsChange, SettingsLook};
 use cf_daemon::{
     Claim, Console, HeldKey, HostExtras, JobReport, KEY_NOT_ASKED, Nudge, OutboxReports, RESULT_WAIT,
     Reports, Roster, Service, ServiceConfig, ServiceParts, Slots,
@@ -5640,19 +5640,16 @@ async fn a_settings_command_is_written_to_the_file_and_the_runner_starts_again_o
     assert_eq!(result["ok"], json!(true), "{result}");
     assert_eq!(
         result["message"],
-        json!(
-            "the new settings are in the settings file; the Runner starts again on them once no machine stands"
-        )
+        json!("the new settings are kept; the Runner starts again on them once no machine stands")
     );
     assert_eq!(
         rig.settings.changes(),
-        vec![SettingsChange {
-            max_jobs: Some(Some(2)),
-            idle_minutes: Some(None),
-            min_free_memory_percent: Some(Some(8)),
-            deadline_minutes: Some(Some(90)),
-            ..SettingsChange::default()
-        }]
+        vec![SettingsChange::of([
+            ("max_jobs", Some(json!(2))),
+            ("idle_minutes", None),
+            ("min_free_memory_percent", Some(json!(8))),
+            ("deadline_minutes", Some(json!(90))),
+        ])]
     );
     // The machine of the running job stands until its job is over; then the Runner starts again.
     until("the hold", || last_status(&rig.console)["open"] == json!(false)).await;
@@ -5674,6 +5671,10 @@ async fn a_settings_command_the_runner_cannot_take_says_why_and_changes_nothing(
             "memory per job: each job gets the memory its label names, cf-2g to cf-8g",
         ),
         (json!({"maxJobs": 2.5}), "jobs at once: a whole number"),
+        (
+            json!({"repos": []}),
+            "repositories: an empty list would serve every private repository; send null for the host's own",
+        ),
         (json!({}), "the command changes no setting"),
         (json!({"maxJobs": 40}), "max_jobs: between 1 and 32"),
     ] {
@@ -5739,6 +5740,9 @@ async fn the_report_says_the_commands_the_runner_does_and_its_limits() {
         report["limits"],
         json!({
             "maxJobs": null,
+            // The CPUs of CI's machines, and the vCPUs of each size, which the test Mac books one apiece.
+            "ciCpus": 14,
+            "vcpus": {"cf-2g": 1, "cf-4g": 1, "cf-6g": 1, "cf-8g": 1},
             // The 5 GiB floor of a 64 GiB dedicated Mac, 7.8125% of its memory, to two places.
             "minFreeMemoryPercent": 7.81,
             "maxJobHours": 6.0,
@@ -5748,6 +5752,86 @@ async fn the_report_says_the_commands_the_runner_does_and_its_limits() {
             "repos": [],
         }),
         "a dedicated Mac waits for no person"
+    );
+}
+
+/// A headless Linux host that is not trusted reports its CPU overcommit, 100 while it has none, so the console offers
+/// it there alone; a trusted host, which books its vCPUs 1:1, reports its limits as before, without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_host_that_may_overcommit_reports_its_cpu_overcommit() {
+    let headless = || Settings::for_headless(cf_daemon::testing::TEST_MAC, 8);
+    let limited = |percent| {
+        headless()
+            .limited(&cf_budget::Limits {
+                cpu_overcommit_percent: Some(percent),
+                ..cf_budget::Limits::default()
+            })
+            .expect("a headless host takes it")
+    };
+    for (settings, said) in [
+        (headless(), Some(json!(100))),
+        (limited(150), Some(json!(150))),
+        (headless().one_at_a_time(8), None),
+    ] {
+        let mut rig = Rig::with_settings(settings).await;
+        rig.stop_pump().await;
+        let limits = rig.report()["limits"].clone();
+        assert_eq!(limits.get("cpuOvercommitPercent").cloned(), said, "{limits}");
+        let mut keys: Vec<&str> = limits
+            .as_object()
+            .expect("limits")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut before = vec![
+            "ciCpus",
+            "labels",
+            "maxJobHours",
+            "maxJobs",
+            "minFreeMemoryPercent",
+            "onlyLabels",
+            "repos",
+            "vcpus",
+        ];
+        if said.is_some() {
+            before.push("cpuOvercommitPercent");
+            before.sort_unstable();
+        }
+        assert_eq!(keys, before, "{limits}");
+    }
+}
+
+/// The console's CPU overcommit reaches the settings file as the other settings do, and the file's refusal is said
+/// back with nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_command_sets_and_clears_the_cpu_overcommit_and_says_the_files_refusal() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let why = "a CPU overcommit of 150% on a host that books vCPUs 1:1 (a Mac, or a trusted host)";
+    rig.settings.refuse_next(why);
+    for (args, ok, message) in [
+        (json!({"cpuOvercommitPercent": 150}), false, why),
+        (
+            json!({"cpuOvercommitPercent": 150.5}),
+            false,
+            "CPU overcommit: a whole percent",
+        ),
+        (
+            json!({"cpuOvercommitPercent": null}),
+            true,
+            "the new settings are kept; the Runner starts again on them once no machine stands",
+        ),
+    ] {
+        assert_eq!(
+            settings_command(&rig, args.clone()).await,
+            (json!(ok), json!(message)),
+            "{args}"
+        );
+    }
+    assert_eq!(
+        rig.settings.changes(),
+        vec![SettingsChange::of([("cpu_overcommit_percent", None)])]
     );
 }
 
@@ -7938,4 +8022,157 @@ async fn a_killed_vm_hosts_macos_folder_is_removed_while_the_image_fails_but_not
     rig.later(Duration::from_secs(31));
     looked(&runner);
     assert!(jobs.job("job-2").exists(), "swept a store others may write");
+}
+
+// ---- the console's settings, applied at once ----
+
+/// The budget's numbers with at most `machines` machines at once.
+fn at_most(settings: &Settings, machines: u32) -> Settings {
+    settings
+        .clone()
+        .limited(&cf_budget::Limits {
+            max_machines: Some(machines),
+            ..cf_budget::Limits::default()
+        })
+        .expect("a budget")
+}
+
+/// Sends the console's `settings` command and says its result as `(ok, message)`.
+async fn settings_command(rig: &Rig, args: Value) -> (Value, Value) {
+    let id = rig.console.queue_command("settings", Some(args));
+    until("the command's result", || {
+        !results_of(&rig.console, &id).is_empty()
+    })
+    .await;
+    let result = results_of(&rig.console, &id)[0].clone();
+    (result["ok"].clone(), result["message"].clone())
+}
+
+/// A budget's number the files take at once applies at the next admission, with no start and nothing stopped:
+/// fewer machines at once admit nothing new while the running machine is over them, and more admit at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_settings_change_applies_at_once_and_stops_nothing() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let first = rig.job_running().await;
+    let before = rig.machines.settings();
+    let fewer = at_most(&before, 1);
+    rig.settings.applies(Changed::Live(Box::new(fewer.clone())));
+    assert_eq!(
+        settings_command(&rig, json!({"maxJobs": 1})).await,
+        (
+            json!(true),
+            json!("the new settings apply now; machines that run keep what they were given")
+        )
+    );
+    assert_eq!(rig.machines.settings(), fewer);
+    assert!(!rig.service.restart_requested(), "no start");
+    assert_eq!(rig.standing(), vec![first.clone()], "the running machine stays");
+    assert_eq!(rig.machines.snapshot().budget.slots.len(), 1);
+    until("no room offered", || !rig.github.offers_room(REPO)).await;
+    let waits = rig.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
+    for _ in 0..3 {
+        rig.service.discover().await;
+        assert_eq!(
+            rig.standing(),
+            vec![first.clone()],
+            "nothing new while one is all it may run"
+        );
+        assert!(!rig.github.offers_room_for(waits));
+    }
+
+    // More again: the job that waits gets a machine at the next decision, the first one still runs.
+    rig.settings.applies(Changed::Live(Box::new(before.clone())));
+    assert_eq!(
+        settings_command(&rig, json!({"maxJobs": null})).await.0,
+        json!(true)
+    );
+    assert_eq!(rig.machines.settings(), before);
+    rig.settles("room for the job that waits", || {
+        rig.github.offers_room_for(waits)
+    })
+    .await;
+    rig.github.github_looks();
+    rig.settles("a machine for the job that waited", || rig.standing().len() == 2)
+        .await;
+    assert!(rig.standing().contains(&first));
+    assert!(!rig.service.restart_requested());
+    assert_eq!(
+        last_status(&rig.console)["open"],
+        json!(true),
+        "no hold for a start"
+    );
+}
+
+/// What the files took but the budget refuses is said, the budget keeps its numbers, and the Runner starts again on
+/// the files, which now say other settings than run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_the_budget_refuses_are_said_and_the_budget_keeps_its_own() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let before = rig.machines.settings();
+    let mut wrong = before.clone();
+    wrong.cpu_overcommit_percent = 150;
+    rig.settings.applies(Changed::Live(Box::new(wrong)));
+    let (ok, message) = settings_command(&rig, json!({"cpuOvercommitPercent": 150})).await;
+    assert_eq!(ok, json!(true));
+    assert_eq!(
+        message,
+        json!(
+            "the new settings are kept; the Runner starts again on them once no machine stands, as they could not apply at once: a CPU overcommit of 150% on a host that books vCPUs 1:1 (a Mac, or a trusted host)"
+        )
+    );
+    assert_eq!(rig.machines.settings(), before);
+    rig.settles("the restart", || rig.service.restart_requested())
+        .await;
+}
+
+/// The same settings again change nothing and say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_the_runner_runs_with_already_change_nothing() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let before = rig.machines.settings();
+    rig.settings.applies(Changed::Unchanged);
+    assert_eq!(
+        settings_command(&rig, json!({"maxJobs": 2})).await,
+        (json!(true), json!("the Runner runs with these settings already"))
+    );
+    assert_eq!(rig.machines.settings(), before);
+    assert!(!rig.service.restart_requested());
+}
+
+/// Where each setting comes from, the host's value under the console's, and why the console's file is kept aside
+/// reach the report's limits as the files say them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_says_where_each_setting_comes_from() {
+    let mut rig = Rig::new(2).await;
+    rig.stop_pump().await;
+    let limits = rig.report()["limits"].clone();
+    for key in ["sources", "hostValues", "consoleSettingsNotApplied"] {
+        assert!(
+            limits.get(key).is_none(),
+            "nothing said: {key} left out: {limits}"
+        );
+    }
+    rig.settings.tells(cf_daemon::update::SettingsSaid {
+        sources: [
+            ("maxJobs".to_string(), "console".to_string()),
+            ("repos".to_string(), "host".to_string()),
+            ("ciCpus".to_string(), "default".to_string()),
+        ]
+        .into(),
+        host_values: [("maxJobs".to_string(), json!(3))].into(),
+        not_applied: Some("max_jobs: between 1 and 32".into()),
+    });
+    let limits = rig.report()["limits"].clone();
+    assert_eq!(
+        limits["sources"],
+        json!({"maxJobs": "console", "repos": "host", "ciCpus": "default"})
+    );
+    assert_eq!(limits["hostValues"], json!({"maxJobs": 3}));
+    assert_eq!(
+        limits["consoleSettingsNotApplied"],
+        json!("max_jobs: between 1 and 32")
+    );
 }

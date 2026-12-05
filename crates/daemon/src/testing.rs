@@ -804,8 +804,8 @@ impl Events for EventLog {
     }
 }
 
-/// A settings file a test changes: what it says now, how often it was looked at, the changes written into it, and
-/// why the next change is refused, when it is.
+/// Settings a test changes: what the files say now, how often they were looked at, the changes taken, how the next
+/// one applies, why it is refused, when it is, and what the report is told of where each setting comes from.
 #[derive(Debug)]
 pub struct FakeSettings(Mutex<FakeFile>);
 
@@ -815,6 +815,8 @@ struct FakeFile {
     looks: usize,
     changes: Vec<crate::update::SettingsChange>,
     refuse: Option<String>,
+    applies: crate::update::Changed,
+    said: crate::update::SettingsSaid,
 }
 
 impl Default for FakeSettings {
@@ -824,29 +826,41 @@ impl Default for FakeSettings {
             looks: 0,
             changes: Vec::new(),
             refuse: None,
+            applies: crate::update::Changed::AtStart,
+            said: crate::update::SettingsSaid::default(),
         }))
     }
 }
 
 impl FakeSettings {
-    /// From now on the file says `look`.
+    /// From now on the files say `look`.
     pub fn says(&self, look: crate::update::SettingsLook) {
         self.0.lock().expect("settings").look = look;
     }
 
-    /// How often the file was looked at.
+    /// How often the files were looked at.
     pub fn looks(&self) -> usize {
         self.0.lock().expect("settings").looks
     }
 
-    /// The changes written into the file, in order.
+    /// The changes taken, in order.
     pub fn changes(&self) -> Vec<crate::update::SettingsChange> {
         self.0.lock().expect("settings").changes.clone()
     }
 
-    /// The next change is refused for `why`, and nothing is written.
+    /// The next change is refused for `why`, and nothing is taken.
     pub fn refuse_next(&self, why: &str) {
         self.0.lock().expect("settings").refuse = Some(why.to_string());
+    }
+
+    /// From now on a change taken applies so: at once with these numbers, or at the next start (the default).
+    pub fn applies(&self, applies: crate::update::Changed) {
+        self.0.lock().expect("settings").applies = applies;
+    }
+
+    /// From now on the report is told this of where each setting comes from.
+    pub fn tells(&self, said: crate::update::SettingsSaid) {
+        self.0.lock().expect("settings").said = said;
     }
 }
 
@@ -857,17 +871,31 @@ impl crate::update::SettingsFile for FakeSettings {
         file.look.clone()
     }
 
-    /// A change written makes the file say other settings, named by how many were written.
-    fn change(&self, change: &crate::update::SettingsChange) -> Result<bool, String> {
+    /// A change that applies at the next start makes the files say other settings, named by how many were taken.
+    fn change(&self, change: &crate::update::SettingsChange) -> Result<crate::update::Changed, String> {
         let mut file = self.0.lock().expect("settings");
         if let Some(why) = file.refuse.take() {
             return Err(why);
         }
         file.changes.push(change.clone());
+        if file.applies == crate::update::Changed::AtStart {
+            file.look = crate::update::SettingsLook::Changed {
+                id: format!("change-{}", file.changes.len()),
+            };
+        }
+        Ok(file.applies.clone())
+    }
+
+    /// The files say other settings, as after a change that applies at the next start.
+    fn not_taken_live(&self) {
+        let mut file = self.0.lock().expect("settings");
         file.look = crate::update::SettingsLook::Changed {
-            id: format!("change-{}", file.changes.len()),
+            id: format!("not-live-{}", file.changes.len()),
         };
-        Ok(true)
+    }
+
+    fn said(&self) -> crate::update::SettingsSaid {
+        self.0.lock().expect("settings").said.clone()
     }
 }
 

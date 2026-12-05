@@ -20,9 +20,9 @@ pub const KEY_FILE: &str = "app.pem";
 /// file a link in its place named.
 const REMEMBERED: &str = "app-key-file";
 
-/// Held while a settings file is read, changed and put back, by the key's take-out and by the console's settings
-/// (`ConfigFile::change`): each on a thread of its own, one would undo the other's change. A Runner started beside
-/// it waits for the state folder's lock (`only_runner`) before it changes the file.
+/// Held while a settings file is read, changed and put back by the key's take-out, and while the console's settings
+/// are read, checked against it and written (`ConfigFile::change`): one change at a time in this program. A Runner
+/// started beside it waits for the state folder's lock (`only_runner`) before it changes the file.
 static CHANGING: Mutex<()> = Mutex::new(());
 
 /// One change of the settings file at a time in this program: held from the read to the write.
@@ -162,7 +162,7 @@ pub fn take_out(path: &Path, when: When) -> Result<Option<TakenOut>, String> {
         }
         None => Key::Missing,
     };
-    let app_dir_kept = match write_settings(path, &file, |next| Config::load(next).map(|_| ())) {
+    let app_dir_kept = match write_settings(path, &file) {
         Ok(()) => None,
         // The key is still there: nothing is taken out, and it serves on.
         Err(why) if matches!(key, Key::Kept { .. }) => return Err(why),
@@ -233,19 +233,15 @@ fn taken_out_here(state_dir: &Path, key_file: &Path) -> bool {
 }
 
 /// Puts `file` in place of the settings file at `path` in one step, once `check` took it: it is written to a file of
-/// its own beside it (`<path>.next`, for this user alone), checked there and renamed over it. Refused by `check`,
+/// its own beside it (`<path>.next`, for this user alone), checked there and renamed over it. Refused as a configuration,
 /// the settings file is left as it was and the error names it, not the file beside it.
-pub fn write_settings(
-    path: &Path,
-    file: &serde_json::Value,
-    check: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+fn write_settings(path: &Path, file: &serde_json::Value) -> Result<(), String> {
     let said = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
     let mut written = serde_json::to_string_pretty(file).map_err(|error| said(&error))?;
     written.push('\n');
     let next = path.with_extension("json.next");
     cf_secret::replace_private(&next, written.as_bytes()).map_err(|error| said(&error))?;
-    if let Err(why) = check(&next) {
+    if let Err(why) = Config::load(&next).map(|_| ()) {
         let _ = std::fs::remove_file(&next);
         return Err(why.replace(&next.display().to_string(), &path.display().to_string()));
     }

@@ -183,6 +183,20 @@ merged_config() {
     end'
 }
 
+# What the console's settings ($2, the Runner's console-settings.json) hold over the host's configuration ($1), one
+# line per setting: the console's value and the host's, which applies again once the console clears its own. Nothing
+# for a console that sets nothing. This script never writes the console's file.
+console_overrides() {
+  jq -n -r --argjson host "$1" --argjson console "$2" '
+    if ($console | type) != "object" then "the console'"'"'s settings are no JSON object; the Runner keeps them aside when it starts"
+    else $console | to_entries[] | . as {key: $key, value: $value} |
+      # A key the Runner knows is a plain name; any other is said as JSON, so it never reaches the terminal raw.
+      "\($key | if test("^[a-z_]{1,40}$") then . else tojson end): the console set \($value | tojson); the host'"'"'s \(
+        if $host | has($key) then $host[$key] | tojson else "default" end
+      ) applies once the console clears it"
+    end'
+}
+
 # The image an enrolled host's configuration names ($1), on standard output, while it is of the kind its sandbox runs,
 # whose names start with $2; nothing for one of the other kind, so a host moved between machines and containers
 # installs the newest of its new kind.
@@ -743,6 +757,15 @@ write_config() {
     trap - ERR
     merged_config "$now" "$last" "$owned" "$given" 2>&1
   ) || fail "${wanted#jq: error (at <unknown>): }"
+  # The console's own settings stay as they are, and each one that holds over the host's is said.
+  local console_file=$state/console-settings.json overrides line
+  if [[ -f $console_file ]]; then
+    overrides=$(
+      trap - ERR
+      console_overrides "$wanted" "$(user_file "$console_file" 2>/dev/null | head -c 65537 | jq -c . 2>/dev/null || echo null)" 2>/dev/null
+    ) || overrides="the console's settings are no JSON; the Runner keeps them aside when it starts"
+    while IFS= read -r line; do say "$line"; done <<<"$overrides"
+  fi
   # All four are sorted and on one line, so equal ones are equal strings.
   if [[ $now != "$wanted" || $last != "$given" ]]; then
     if [[ $now != "$wanted" ]]; then
