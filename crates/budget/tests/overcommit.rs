@@ -55,12 +55,7 @@ const SHOWN: u64 = CPU_WINDOW.0 / 1000;
 fn grants(settings: Settings, busy: Option<u32>, sizes: &[Size]) -> Vec<Result<u32, Refusal>> {
     let total = settings.total_bytes;
     let mut budget = Budget::new(settings).expect("settings the budget takes");
-    let read = |budget: &mut Budget, from, to| {
-        watch(budget, from, to, |reading| {
-            reading.available_bytes = total;
-            reading.cpu_busy_percent = busy;
-        });
-    };
+    let read = |budget: &mut Budget, from, to| read_busy(budget, from, to, total, busy);
     read(&mut budget, 0, 60);
     let mut at = 60;
     sizes
@@ -176,12 +171,7 @@ fn a_burst_on_an_idle_host_goes_past_the_cpus_only_once_the_reading_shows_its_ma
     let settings = roomy(6, 2, Some(150));
     let total = settings.total_bytes;
     let mut budget = Budget::new(settings).unwrap();
-    let read = |budget: &mut Budget, from, to| {
-        watch(budget, from, to, |reading| {
-            reading.available_bytes = total;
-            reading.cpu_busy_percent = Some(0);
-        });
-    };
+    let read = |budget: &mut Budget, from, to| read_busy(budget, from, to, total, Some(0));
     read(&mut budget, 0, 60);
     for _ in 0..3 {
         let grant = budget.claim(secs(60), G2).unwrap();
@@ -348,10 +338,7 @@ fn side_by_side_counts_the_booked_cpus_and_free_counts_the_spare_cores() {
         for _ in 0..running {
             budget.adopt(G2);
         }
-        watch(&mut budget, 0, 60, |reading| {
-            reading.available_bytes = total;
-            reading.cpu_busy_percent = busy;
-        });
+        read_busy(&mut budget, 0, 60, total, busy);
         (budget.free(secs(60)).of(G2), budget.fits(secs(60), G2))
     };
     assert_eq!(free(off.clone(), 0, Some(0)), (3, Ok(())));
@@ -371,18 +358,12 @@ fn a_full_host_says_its_cores_are_busy_and_not_that_none_are_left() {
     let settings = roomy(6, 2, Some(150));
     let total = settings.total_bytes;
     let mut budget = Budget::new(settings).unwrap();
-    watch(&mut budget, 0, 60, |reading| {
-        reading.available_bytes = total;
-        reading.cpu_busy_percent = Some(60);
-    });
+    read_busy(&mut budget, 0, 60, total, Some(60));
     for _ in 0..3 {
         let grant = budget.claim(secs(60), G2).unwrap();
         budget.confirm(grant.slot).unwrap();
     }
-    watch(&mut budget, 61, 60 + SHOWN, |reading| {
-        reading.available_bytes = total;
-        reading.cpu_busy_percent = Some(60);
-    });
+    read_busy(&mut budget, 61, 60 + SHOWN, total, Some(60));
     let at = 60 + SHOWN;
     assert_eq!(
         budget.fits(secs(at), G2),
@@ -391,10 +372,7 @@ fn a_full_host_says_its_cores_are_busy_and_not_that_none_are_left() {
         })
     );
     // The cores calm down: the same machine fits, and nothing that runs was touched while they were busy.
-    watch(&mut budget, at + 1, at + 2, |reading| {
-        reading.available_bytes = total;
-        reading.cpu_busy_percent = Some(20);
-    });
+    read_busy(&mut budget, at + 1, at + 2, total, Some(20));
     assert_eq!(budget.slots(), 3);
     assert_eq!(budget.fits(secs(at + 2), G2), Ok(()));
     // A reading that no longer says how busy the cores are starts nothing past them.

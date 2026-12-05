@@ -1070,12 +1070,7 @@ proptest! {
         let cpus = settings.away.cpus;
         let booked = u64::from(cpus) * u64::from(percent) / 100;
         let mut budget = Budget::new(settings.clone()).unwrap();
-        let read = |budget: &mut Budget, from, to| {
-            watch(budget, from, to, |reading| {
-                reading.available_bytes = total;
-                reading.cpu_busy_percent = busy;
-            });
-        };
+        let read = |budget: &mut Budget, from, to| read_busy(budget, from, to, total, busy);
         read(&mut budget, 0, 60);
         let mut at = 60;
         // When each granted machine began, and its vCPUs.

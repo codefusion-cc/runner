@@ -22,8 +22,7 @@ pub mod parse;
 mod read;
 
 pub use convert::{
-    CPU_WINDOW, CpuWindow, Raw, Supply, Trip, TripKind, Zone, cpu_percent, pressure_of, reading, swapouts_of,
-    thermal_of,
+    CpuWindow, Raw, Supply, Trip, TripKind, Zone, cpu_percent, pressure_of, reading, swapouts_of, thermal_of,
 };
 pub use host::LinuxHost;
 pub use parse::{CpuTicks, Psi, Swap};

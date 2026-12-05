@@ -1,9 +1,9 @@
 //! How busy the cores were over the last few seconds (`CpuWindow`), from counts of `/proc/stat` taken at each reading:
 //! what the CPU overcommit decides by, so an unknown never reads as idle.
 
-use cf_budget::Millis;
+use cf_budget::{CPU_WINDOW, Millis};
+use cf_host_linux::CpuWindow;
 use cf_host_linux::parse::CpuTicks;
-use cf_host_linux::{CPU_WINDOW, CpuWindow};
 
 fn ticks(busy: u64, idle: u64) -> Option<CpuTicks> {
     Some(CpuTicks { busy, idle })

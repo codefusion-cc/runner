@@ -421,9 +421,10 @@ fn admit_with(
         });
     }
     let after_cpus = committed_cpus.saturating_add(cpus);
-    if cpus > room.cpus || after_cpus > room.booked {
+    let too_big = cpus > room.cpus;
+    if too_big || after_cpus > room.booked {
         return Err(Refusal::Cpus {
-            cap: if cpus > room.cpus { room.cpus } else { room.booked },
+            cap: if too_big { room.cpus } else { room.booked },
             committed: committed_cpus,
         });
     }
