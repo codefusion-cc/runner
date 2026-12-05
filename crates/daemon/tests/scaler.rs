@@ -1691,3 +1691,171 @@ async fn a_place_whose_job_was_taken_back_without_new_counts_holds_the_host_two_
     h.scaler.scale(Some(&stats(1))).await.unwrap();
     assert_eq!(h.machines.snapshot().waiting, 0, "new counts give the place back");
 }
+
+/// How long the cf-2g jobs of [`a_cf6g_passed_by_cf2g_jobs`] run.
+const LOAD_JOB_S: u64 = 10 * 60;
+
+/// What a cf-6g's scale set offered GitHub at one poll while room was made again for it, beside what the budget
+/// could start of the size then.
+#[derive(Debug)]
+struct Offer {
+    second: u64,
+    offered: usize,
+    open: usize,
+}
+
+/// The mini under a steady cf-2g load of another scale set, three 10-minute jobs a third apart, and a cf-6g job its
+/// own scale set is assigned once the load is steady: smaller jobs pass it until room is made again, past
+/// [`cf_daemon::PLACE_LIMIT`]. The scale set polls every 5 s. With `take_back`, GitHub takes the job back after 5
+/// minutes in line, and hands it here again at the first poll that offers room for it. Says what each poll offered
+/// while room was made again, and after how many seconds the cf-6g's machine started.
+async fn a_cf6g_passed_by_cf2g_jobs(take_back: bool) -> (Vec<Offer>, Option<u64>) {
+    let h = harness_on(support::world::mini(), Options::default()).await;
+    let mut cf6g = h.scaler_of_size(cf_budget::Size::G6);
+    let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
+    let load = support::world::Load::thirds(cf_budget::Size::G2, LOAD_JOB_S);
+    let mut steady = support::world::Steady::start(&mut w, &load, true).await;
+    let job = pull_job(REPO, 2);
+    let capacity = cf6g.scale(Some(&assigned(vec![job.clone()], 1))).await.unwrap();
+    assert_eq!(capacity, 1, "its place in line");
+    assert_eq!(h.machines.snapshot().waiting, 1, "a full host: it waits");
+    let (mut came, mut away) = (0, false);
+    let mut offers = Vec::new();
+    for second in 1..=3 * LOAD_JOB_S {
+        steady.pass(&w, 1);
+        if second % 5 == 0 {
+            if take_back && !away && second - came >= 300 {
+                let taken_back = Message {
+                    completed: vec![completed("", "canceled", job.clone())],
+                    statistics: counts(0),
+                    ..Message::default()
+                };
+                cf6g.scale(Some(&taken_back)).await.unwrap();
+                away = true;
+            }
+            let offered = cf6g.scale(None).await.unwrap();
+            if !h.hosts.started().is_empty() {
+                return (offers, Some(second));
+            }
+            if h.machines.makes_room_again(cf_budget::Size::G6) {
+                offers.push(Offer {
+                    second,
+                    offered,
+                    open: h.machines.open_slots(cf_budget::Size::G6),
+                });
+            }
+            if away && offered > 0 {
+                cf6g.scale(Some(&assigned(vec![job.clone()], 1))).await.unwrap();
+                (came, away) = (second, false);
+            }
+        }
+        steady.settle(&mut w).await;
+    }
+    (offers, None)
+}
+
+/// The longest a cf-6g passed by the cf-2g jobs of [`a_cf6g_passed_by_cf2g_jobs`] waits: the hold, ten minutes passed,
+/// and one of their jobs.
+fn bound() -> u64 {
+    cf_budget::HOLD_WAIT.0 / 1000 + cf_daemon::PASSED_LIMIT.0 / 1000 + LOAD_JOB_S
+}
+
+/// What the polls offered while room was made again: at least the job's place, and never more than it and what the
+/// budget could start.
+fn offered_its_place_and_no_more(offers: &[Offer]) {
+    assert!(!offers.is_empty(), "room was never made again");
+    for offer in offers {
+        assert!(
+            offer.offered >= 1,
+            "past the place limit its scale set offered GitHub nothing: {offer:?}"
+        );
+        assert!(
+            offer.offered <= 1 + offer.open,
+            "offered more than the budget could start: {offer:?}"
+        );
+    }
+}
+
+// added: a cf-6g that smaller jobs pass is past the place limit by the time room is made again for it; its scale set
+// still offers GitHub its place while that room is made, and it starts within the bound.
+#[tokio::test]
+async fn a_cf6g_passed_past_the_place_limit_keeps_its_offer_while_room_is_made_again() {
+    let (offers, started) = a_cf6g_passed_by_cf2g_jobs(false).await;
+    offered_its_place_and_no_more(&offers);
+    assert!(
+        offers[0].second >= cf_daemon::PLACE_LIMIT.as_secs(),
+        "room made again before the place limit: {offers:?}"
+    );
+    let after = started.expect("the cf-6g job never started");
+    assert!(after <= bound(), "the cf-6g job waited {after} s");
+}
+
+// added: the same with GitHub taking the job back every 5 minutes: handed here again at the next poll that offers
+// room for it, it starts within the bound.
+#[tokio::test]
+async fn a_cf6g_taken_back_past_the_place_limit_is_offered_room_again_and_starts() {
+    let (offers, started) = a_cf6g_passed_by_cf2g_jobs(true).await;
+    offered_its_place_and_no_more(&offers);
+    let after = started.unwrap_or_else(|| panic!("the cf-6g job never started: {offers:?}"));
+    assert!(after <= bound(), "the cf-6g job waited {after} s");
+}
+
+// added: the place is spared only while room is made again. A cf-6g that never fits beside a cf-4g on the mini is past
+// the place limit at 10:00 and offered nothing, as on main; room is made again at 12:00 and its place is offered for
+// the 30 minutes of it; at 42:00 that room ends and the place is past the limit again.
+#[tokio::test]
+async fn a_place_past_the_place_limit_is_offered_only_while_room_is_made_again_for_its_size() {
+    let mut h = harness_on(support::world::mini(), Options::default()).await;
+    let mut cf6g = h.scaler_of_size(cf_budget::Size::G6);
+    let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
+    let runner = w.running_sized(cf_budget::Size::G4).await;
+    w.parts
+        .vms
+        .usage(cf_daemon::names::job_name(&runner), support::world::MINI_PEAK, 0);
+    w.parts.vms.resident(
+        cf_daemon::names::job_name(&runner),
+        Some(support::world::MINI_HELD),
+    );
+    h.machines
+        .with_host(|host| host.set(|r| r.available_bytes = 5 * cf_budget::GIB));
+    pass(&h.machines, 1);
+    let capacity = cf6g
+        .scale(Some(&assigned(vec![pull_job(REPO, 2)], 1)))
+        .await
+        .unwrap();
+    assert_eq!(capacity, 1, "its place in line");
+    let mut at = 0;
+    let mut offered_at = async |h: &mut Harness, cf6g: &mut TestScaler, second: u64| {
+        h.clock.advance(Duration::from_secs(second - at));
+        pass(&h.machines, second - at);
+        at = second;
+        cf6g.scale(None).await.unwrap()
+    };
+    assert_eq!(offered_at(&mut h, &mut cf6g, 599).await, 1, "9:59");
+    assert_eq!(
+        offered_at(&mut h, &mut cf6g, 600).await,
+        0,
+        "10:00: past the place limit"
+    );
+    assert_eq!(offered_at(&mut h, &mut cf6g, 719).await, 0, "11:59: no room made");
+    assert!(!h.machines.makes_room_again(cf_budget::Size::G6));
+    assert_eq!(
+        offered_at(&mut h, &mut cf6g, 720).await,
+        1,
+        "12:00: room made again"
+    );
+    assert!(h.machines.makes_room_again(cf_budget::Size::G6));
+    assert_eq!(
+        h.machines.open_slots(cf_budget::Size::G6),
+        0,
+        "no more than its place"
+    );
+    assert_eq!(offered_at(&mut h, &mut cf6g, 2519).await, 1, "41:59");
+    assert_eq!(
+        offered_at(&mut h, &mut cf6g, 2520).await,
+        0,
+        "42:00: the room ended"
+    );
+    assert!(!h.machines.makes_room_again(cf_budget::Size::G6));
+    assert!(h.hosts.started().is_empty());
+}

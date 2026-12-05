@@ -2440,6 +2440,10 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         self.lock().offer.short[size.index()] == Some(PLACE)
     }
 
+    fn makes_room_again(&self, size: Size) -> bool {
+        self.lock().making.makes_room_again(size)
+    }
+
     fn withdraw_offer(&self, set: &SetKey) {
         let mut inner = self.lock();
         inner.standing.remove(set);

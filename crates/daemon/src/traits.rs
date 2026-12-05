@@ -90,6 +90,12 @@ pub trait Slots: Send + Sync {
         false
     }
 
+    /// Whether room is made again for `size`, whose jobs were passed for ten minutes: a place in line of the size is
+    /// past [`crate::scaler::PLACE_LIMIT`] by then, and still counts for as long as that room is made.
+    fn makes_room_again(&self, _size: Size) -> bool {
+        false
+    }
+
     /// The poll scale set `set` is about to send offers no room, for its own reasons, or none follows: the room its
     /// last poll offered is the others' again.
     fn withdraw_offer(&self, _set: &SetKey) {}

@@ -94,6 +94,11 @@ impl Making {
         self.room.map(|room| room.size)
     }
 
+    /// Whether room is made again for `size` now: its jobs were passed for [`PASSED_LIMIT`].
+    pub fn makes_room_again(&self, size: Size) -> bool {
+        self.room.is_some_and(|room| room.again && room.size == size)
+    }
+
     /// The size the console names this host to make room for, or none. Says whether that changed.
     pub fn name(&mut self, size: Option<Size>) -> bool {
         let changed = std::mem::replace(&mut self.named, size) != size;
