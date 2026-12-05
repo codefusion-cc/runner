@@ -18,7 +18,9 @@ use cf_console_client::{
     Stalls, Status, Update,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
-use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
+use cf_scaleset::{
+    Backoff, MessageSession, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise,
+};
 use cf_workflows::{LabelSet, TRUSTED_LABEL, self_hosted_with};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -36,6 +38,7 @@ use crate::rate_limit::{Limit, Limits};
 use crate::roster::{Roster, Runner};
 use crate::scaler::{Room, Scaler, ScalerConfig, Start, reconcile, start_runner};
 use crate::secs;
+use crate::sessions::{Recorded, SessionBook, SessionRecord};
 use crate::test_run::{self, Admission, TestRun, Waited};
 use crate::traits::{Capped, Claim, EventKind, Hosts, Slots, Ticket};
 use crate::update::{Pending, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, commit_from_args};
@@ -364,6 +367,9 @@ pub struct ServiceParts<H, V> {
     /// The Runners App's key the host still holds, until the console's scale set calls answered it; none on a host
     /// that goes through the console alone. `app` signs with it too.
     pub held_key: Option<HeldKey>,
+    /// The folder where each open message session is recorded ([`crate::sessions`]), so that the Runner that starts
+    /// next ends one this Runner could not; none to record nothing.
+    pub sessions: Option<PathBuf>,
 }
 
 struct Shared<H, V> {
@@ -376,6 +382,11 @@ struct Shared<H, V> {
     config: ServiceConfig,
     extras: Box<dyn Fn() -> HostExtras + Send + Sync>,
     serving: Mutex<BTreeMap<String, Serving>>,
+    /// The message sessions open at GitHub, by scale set name, from their opening until one ends them: the listener
+    /// that opened one, or the stop ([`Service::end_sessions`]), whichever takes it out of here first.
+    open: Mutex<BTreeMap<String, MessageSession>>,
+    /// Where the open sessions are recorded for the Runner that starts next.
+    sessions: SessionBook,
     /// A scale set client per repository that was ever served, for removing what is left there.
     clients: Mutex<BTreeMap<String, ScaleSetClient>>,
     discovery_error: Mutex<Option<String>>,
@@ -836,6 +847,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 config: parts.config,
                 extras: parts.extras,
                 serving: Mutex::new(BTreeMap::new()),
+                open: Mutex::new(BTreeMap::new()),
+                sessions: parts.sessions.map_or_else(SessionBook::none, SessionBook::in_dir),
                 clients: Mutex::new(BTreeMap::new()),
                 discovery_error: Mutex::new(None),
                 not_serving: Mutex::new(None),
@@ -2309,7 +2322,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     pub async fn retire(&self, wait: Duration, leave: bool) -> Vec<String> {
         let shared = &self.shared;
         shared.machines.drain();
-        self.close_all().await;
+        self.end_sessions().await;
         shared.machines.hear_no_more();
         shared.machines.stop_all();
         let deadline = Instant::now() + wait;
@@ -3639,31 +3652,151 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
-    /// Closes every scale set's session at GitHub, one after the other.
-    async fn close_all(&self) {
-        let names: Vec<String> = self
-            .shared
-            .serving
-            .lock()
-            .expect("serving")
-            .keys()
-            .cloned()
+    /// Ends every scale set's listener and every open session at GitHub, all at once. The sessions are ended here,
+    /// not left to the listeners: one busy with a message, stuck, or gone after a panic would otherwise keep its
+    /// session open, and GitHub refuses the next Runner's for some 25 minutes. Every end is given
+    /// [`SESSIONS_END_WITHIN`] in all, however slow GitHub or the console is, so a stop with 30 s to go (a spot VM's
+    /// notice) always gets that far; a session not ended by then stays recorded, and the Runner that starts next
+    /// ends it. The listeners get [`LISTENERS_END_WITHIN`] to finish a message in hand; none is cut short.
+    async fn end_sessions(&self) {
+        let serving = std::mem::take(&mut *self.shared.serving.lock().expect("serving"));
+        for serving in serving.values() {
+            serving.stop.trigger();
+        }
+        let open = std::mem::take(&mut *self.shared.open.lock().expect("open"));
+        let began = tokio::time::Instant::now();
+        let ends: Vec<_> = open
+            .into_iter()
+            .map(|(name, session)| (name, tokio::spawn(async move { session.close().await })))
             .collect();
-        for name in names {
-            self.close(&name).await;
+        for (name, mut end) in ends {
+            match tokio::time::timeout_at(began + SESSIONS_END_WITHIN, &mut end).await {
+                Ok(Ok(result)) => self.ended(&name, result),
+                Ok(Err(error)) => {
+                    tracing::warn!(set = %name, %error, "the session's end failed; the Runner that starts next ends it");
+                }
+                Err(_) => {
+                    end.abort();
+                    tracing::warn!(
+                        set = %name, within = ?SESSIONS_END_WITHIN,
+                        "GitHub did not end the session in time; the Runner that starts next ends it"
+                    );
+                }
+            }
+        }
+        for (name, serving) in serving {
+            if tokio::time::timeout_at(began + LISTENERS_END_WITHIN, serving.task)
+                .await
+                .is_err()
+            {
+                tracing::warn!(set = %name, "a listener did not end in time");
+            }
         }
     }
 
-    /// Stops taking jobs, closes every session at GitHub and tells the console once more. Machines are left as
+    /// What became of the end of the session of the scale set `name`: once GitHub ended it, or had it no more, its
+    /// record goes; else it stays for the Runner that starts next.
+    fn ended(&self, name: &str, result: Result<(), cf_scaleset::Error>) {
+        forget_ended(&self.shared.sessions, name, result);
+    }
+
+    /// Stops taking jobs, ends every session at GitHub and tells the console once more. Machines are left as
     /// they are.
     pub async fn shutdown(&self) {
         self.shared.machines.drain();
         self.shared.ending.store(true, Ordering::SeqCst);
-        self.close_all().await;
+        self.end_sessions().await;
         self.sweep().await;
         if self.shared.console.is_some() {
             let _ = tokio::time::timeout(Duration::from_secs(10), self.report()).await;
         }
+    }
+}
+
+/// How long a stop waits in all for GitHub to end the Runner's sessions, all at once: a delete takes about a second
+/// through the console, and a spot VM's notice is 30 s, in which the sweep and the last report come after.
+pub const SESSIONS_END_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long a stop waits in all for the listeners to finish the message each has in hand.
+const LISTENERS_END_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a start waits for GitHub to end a session a Runner before left recorded, retries included, before it
+/// opens a new one anyway.
+pub const RECORDED_END_WITHIN: Duration = Duration::from_secs(10);
+
+/// Forgets the record of the session of the scale set `name` once GitHub ended it or had it no more; else keeps it,
+/// so that the next try, or the Runner that starts next, ends it.
+fn forget_ended(book: &SessionBook, name: &str, result: Result<(), cf_scaleset::Error>) {
+    match result {
+        Ok(()) => tracing::info!(set = %name, "the session is closed"),
+        Err(error) if error.is_not_found() => {
+            tracing::info!(set = %name, "the session was closed already");
+        }
+        Err(error) => {
+            tracing::info!(set = %name, %error, "the session could not be closed; it stays recorded and expires by itself");
+            return;
+        }
+    }
+    if let Err(error) = book.remove(name) {
+        tracing::warn!(set = %name, %error, "the closed session's record stays");
+    }
+}
+
+/// Ends the session of the scale set `name` (GitHub's `set_id`) that a Runner before recorded and could not end,
+/// before a new one opens: GitHub refuses a new one while it lasts. Bounded by [`RECORDED_END_WITHIN`]; whatever
+/// GitHub answers, the start goes on. Says why when the recorded session may still be open.
+async fn end_recorded(
+    book: &SessionBook,
+    client: &ScaleSetClient,
+    name: &str,
+    set_id: i64,
+) -> Option<String> {
+    let record = match book.read(name) {
+        Recorded::Nothing => return None,
+        Recorded::Unusable(why) => {
+            tracing::warn!(set = %name, %why, "a session record that is no record is set aside");
+            if let Err(error) = book.remove(name) {
+                tracing::warn!(set = %name, %error, "the session record that is no record stays");
+            }
+            return None;
+        }
+        Recorded::Session(record) => record,
+    };
+    if record.scale_set_id != set_id {
+        // The scale set was made anew: its sessions went with the one before.
+        tracing::info!(set = %name, "a session recorded of a scale set GitHub has no more is forgotten");
+        forget_ended(book, name, Ok(()));
+        return None;
+    }
+    tracing::info!(set = %name, "a session a Runner before left open is ended before a new one opens");
+    let ended = tokio::time::timeout(
+        RECORDED_END_WITHIN,
+        client.delete_session(set_id, &record.session_id),
+    )
+    .await;
+    let why = match &ended {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) if error.is_not_found() => None,
+        Ok(Err(error)) => Some(format!(
+            "the session a Runner before left open could not be ended: {error}"
+        )),
+        Err(_) => Some(format!(
+            "GitHub did not end the session a Runner before left open within {} s",
+            RECORDED_END_WITHIN.as_secs()
+        )),
+    };
+    match ended {
+        Ok(result) => forget_ended(book, name, result),
+        Err(_) => tracing::info!(set = %name, "the recorded session stays recorded"),
+    }
+    why
+}
+
+/// Words for how long a session of before has been waited for.
+fn waited_words(secs: i64) -> String {
+    match secs.max(0) {
+        s if s < 120 => format!("{s} s"),
+        s => format!("{} min", s / 60),
     }
 }
 
@@ -3695,12 +3828,16 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
     };
     let (first, longest, healthy) = shared.config.backoff;
     let session_stop = stop.clone();
+    // Since when GitHub refuses this scale set a session because one of before is open, and why the one a Runner
+    // before recorded could not be ended: what the console's page says while the listener waits.
+    let waiting: Arc<Mutex<(Option<i64>, Option<String>)>> = Arc::default();
     supervise(
         stop,
         Backoff::new(first, longest, healthy),
         || {
             let (shared, client, state, bell) = (shared.clone(), client.clone(), state.clone(), bell.clone());
             let (name, labels, repo, stop) = (name.clone(), labels.clone(), repo.clone(), session_stop.clone());
+            let waiting = waiting.clone();
             async move {
                 let set = client.ensure_scale_set(&name, &labels).await?;
                 state.lock().expect("set").id = set.id;
@@ -3714,7 +3851,16 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                     machines.answered(runner, answer);
                 })
                 .await;
+                let unended = end_recorded(&shared.sessions, &client, &name, set.id).await;
+                waiting.lock().expect("waiting").1 = unended;
                 let session = client.open_session(set.id).await?;
+                *waiting.lock().expect("waiting") = (None, None);
+                let session_id = session.session_id();
+                // Recorded before anything else, so that a Runner that dies from here on leaves it to the next one.
+                if let Err(error) = shared.sessions.write(&name, &SessionRecord::new(&repo, set.id, &session_id)) {
+                    tracing::warn!(set = %name, %error, "the open session could not be recorded");
+                }
+                shared.open.lock().expect("open").insert(name.clone(), session.clone());
                 tracing::info!(set = %name, "a session is open: the Runner listens for this scale set's jobs");
                 let slots: Arc<dyn Slots> = if first::goes_first(&shared.config.policy.first_labels, &labels) {
                     tracing::info!(
@@ -3779,20 +3925,38 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                 drop(scaler);
                 // No poll offers room until the next session's first.
                 state.lock().expect("set").room_since = None;
-                match session.close().await {
-                    Ok(()) => tracing::info!(set = %name, "the session is closed"),
-                    Err(error) => {
-                        tracing::info!(set = %name, %error, "the session could not be closed; it expires by itself");
+                // Unless the stop took it to end it with the others.
+                let ours = {
+                    let mut open = shared.open.lock().expect("open");
+                    match open.get(&name) {
+                        Some(listed) if listed.session_id() == session_id => open.remove(&name),
+                        _ => None,
                     }
+                };
+                if ours.is_some() {
+                    forget_ended(&shared.sessions, &name, session.close().await);
                 }
                 listened
             }
         },
         |error, wait| {
             tracing::warn!(set = %name, %error, wait = ?wait, "a listener failed; it starts again");
+            let now = secs(shared.clock.now());
+            let mut waiting = waiting.lock().expect("waiting");
+            let said = if matches!(error, cf_scaleset::Error::SessionExists) {
+                let since = *waiting.0.get_or_insert(now);
+                let mut said = format!("{error} (waited {} so far)", waited_words(now - since));
+                if let Some(why) = &waiting.1 {
+                    said.push_str(&format!("; {why}"));
+                }
+                said
+            } else {
+                waiting.0 = None;
+                error.to_string()
+            };
             let mut state = state.lock().expect("set");
-            state.error = Some(error.to_string());
-            state.error_at = Some(secs(shared.clock.now()));
+            state.error = Some(said);
+            state.error_at = Some(now);
         },
     )
     .await;

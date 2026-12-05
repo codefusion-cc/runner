@@ -643,6 +643,7 @@ fn parts_with(
         status: Some(cf_daemon::holds::status_file(folder)),
         settings: Some(settings.clone()),
         held_key: None,
+        sessions: Some(cf_daemon::sessions::sessions_dir(folder)),
     }
 }
 
@@ -8734,4 +8735,423 @@ async fn a_paused_host_drops_the_queued_sets_of_a_repository_it_no_longer_serves
         rig.service.sets().is_empty()
     })
     .await;
+}
+
+// ---- the sessions a stop ends, and those a start finds ----
+
+/// A host serving two repositories, each with its scale set and its session, the pump stopped.
+async fn two_sessions() -> Rig {
+    const OTHER: &str = "org/other";
+    let mut rig = Rig::new(3).await;
+    rig.github.add_repo(OTHER, true);
+    rig.github.set_workflow(OTHER, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    until("a session for each repository's scale set", || {
+        let sets = rig.github.scale_sets();
+        sets.len() == 2 && sets.iter().all(|s| s.has_session)
+    })
+    .await;
+    rig.stop_pump().await;
+    rig
+}
+
+/// A stop leaves no session open at GitHub, and ends them all at once: GitHub taking 3 s for each delete does not
+/// make two of them take 6.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_leaves_no_session_open_and_ends_them_all_at_once() {
+    let rig = two_sessions().await;
+    rig.github.delay(
+        "DELETE /svc/_apis/runtime/runnerscalesets/",
+        Duration::from_secs(3),
+        2,
+    );
+    let began = std::time::Instant::now();
+    rig.service.shutdown().await;
+    let took = began.elapsed();
+    assert!(
+        rig.github.scale_sets().iter().all(|s| !s.has_session),
+        "a session stayed open: {:?}",
+        rig.github.scale_sets()
+    );
+    assert!(took < Duration::from_millis(5500), "the stop took {took:?}");
+}
+
+/// The record of the open session of the scale set `name`, as the Runner left it on disk: none when there is none.
+fn recorded(rig: &Rig, name: &str) -> Option<Value> {
+    let path = cf_daemon::sessions::sessions_dir(rig.folder.path()).join(format!("{name}.json"));
+    let bytes = std::fs::read(path).ok()?;
+    Some(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// The id of the session GitHub has open for the scale set `set`, if any, as the Runner recorded it.
+fn recorded_session(rig: &Rig, name: &str) -> Option<String> {
+    recorded(rig, name).and_then(|record| record["sessionId"].as_str().map(str::to_string))
+}
+
+/// Requests to end a session of the scale set `set` that reached GitHub.
+fn session_deletes(rig: &Rig, set: i64) -> Vec<String> {
+    let prefix = format!("DELETE /svc/_apis/runtime/runnerscalesets/{set}/sessions/");
+    rig.github
+        .requests()
+        .into_iter()
+        .filter(|r| r.line.starts_with(&prefix))
+        .map(|r| r.line)
+        .collect()
+}
+
+/// Whatever GitHub answers a stop's deletes, the stop ends within its bound and in order, and a session GitHub did not
+/// end stays recorded for the Runner that starts next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_within_its_bound_whatever_github_answers() {
+    // Each row: what GitHub does with the delete, whether the session is gone after the stop.
+    type Fault = Box<dyn Fn(&FakeGithub, i64)>;
+    let rows: Vec<(&str, Fault, bool)> = vec![
+        ("answers at once", Box::new(|_, _| {}), true),
+        (
+            "answers slowly",
+            Box::new(|github, _| {
+                github.delay(
+                    "DELETE /svc/_apis/runtime/runnerscalesets/",
+                    Duration::from_secs(3),
+                    1,
+                );
+            }),
+            true,
+        ),
+        (
+            "had it no more (404)",
+            Box::new(|github, set| github.lose_session(set)),
+            true,
+        ),
+        (
+            "fails (500)",
+            Box::new(|github, _| {
+                github.fail_until_recovered(
+                    "DELETE /svc/_apis/runtime/runnerscalesets/",
+                    Reply::text(500, "broken"),
+                );
+            }),
+            false,
+        ),
+        (
+            "never answers",
+            Box::new(|github, _| {
+                github.delay(
+                    "DELETE /svc/_apis/runtime/runnerscalesets/",
+                    Duration::from_secs(60),
+                    1,
+                );
+            }),
+            false,
+        ),
+    ];
+    for (what, fault, ended) in rows {
+        let rig = Rig::with_session().await;
+        let set = rig.github.scale_sets()[0].clone();
+        let session = recorded_session(&rig, &set.name).expect("the open session is recorded");
+        fault(&rig.github, set.id);
+        let reports = rig.console.reports().len();
+        let began = std::time::Instant::now();
+        rig.service.shutdown().await;
+        let took = began.elapsed();
+        assert!(
+            took < cf_daemon::SESSIONS_END_WITHIN + Duration::from_millis(1500),
+            "{what}: the stop took {took:?}"
+        );
+        assert!(
+            rig.console.reports().len() > reports,
+            "{what}: the last report was sent"
+        );
+        let last = rig.console.reports().last().cloned().expect("a last report");
+        assert_eq!(last["status"]["reason"], json!("draining"), "{what}");
+        // One delete, not one from the listener and one from the stop; a 500 is tried again as every call is.
+        if what != "fails (500)" {
+            assert_eq!(session_deletes(&rig, set.id).len(), 1, "{what}");
+        }
+        if ended {
+            assert!(!rig.github.scale_sets()[0].has_session, "{what}");
+            assert_eq!(
+                recorded(&rig, &set.name),
+                None,
+                "{what}: the record went with the session"
+            );
+        } else {
+            assert_eq!(
+                recorded_session(&rig, &set.name),
+                Some(session),
+                "{what}: the record stays for the Runner that starts next"
+            );
+        }
+        rig.github.recover("DELETE /svc/_apis/runtime/runnerscalesets/");
+    }
+}
+
+/// A session that opens while the stop is under way is ended too: the listener asked for it just before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_opened_a_moment_before_the_stop_is_ended_too() {
+    let mut rig = Rig::new(2).await;
+    rig.console.slow_next("session/open", Duration::from_millis(500));
+    rig.service.discover().await;
+    until("the listener's open waits at the console", || {
+        rig.console.slowed() == 1
+    })
+    .await;
+    rig.stop_pump().await;
+    rig.service.shutdown().await;
+    until("the opened session is ended", || {
+        rig.github.scale_sets().iter().all(|s| !s.has_session)
+    })
+    .await;
+    let set = rig.github.scale_sets()[0].clone();
+    assert_eq!(session_opens(&rig), [1], "it did open");
+    assert_eq!(recorded(&rig, &set.name), None);
+}
+
+/// A stop while the listener waits in GitHub's long poll does not wait for the poll to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_the_long_poll_ends_the_session_at_once() {
+    let rig = Rig::with_session().await;
+    rig.github.set_poll_timeout(Duration::from_secs(60));
+    let polls = rig.github.count("/messages");
+    until("a long poll waits", || rig.github.count("/messages") > polls).await;
+    let began = std::time::Instant::now();
+    rig.service.shutdown().await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(2), "the stop took {took:?}");
+    assert!(!rig.github.scale_sets()[0].has_session);
+}
+
+/// One scale set whose session GitHub will not end does not keep the other's from ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_scale_sets_whose_one_delete_fails_still_end_the_other() {
+    let rig = two_sessions().await;
+    let sets = rig.github.scale_sets();
+    let (broken, fine) = (&sets[0], &sets[1]);
+    rig.github.fail_until_recovered(
+        &format!(
+            "DELETE /svc/_apis/runtime/runnerscalesets/{}/sessions/",
+            broken.id
+        ),
+        Reply::text(500, "broken"),
+    );
+    rig.service.shutdown().await;
+    let after = rig.github.scale_sets();
+    let has = |id: i64| after.iter().find(|s| s.id == id).expect("set").has_session;
+    assert!(!has(fine.id), "the other is ended");
+    assert!(has(broken.id), "GitHub kept this one");
+    assert_eq!(recorded(&rig, &fine.name), None);
+    assert!(
+        recorded_session(&rig, &broken.name).is_some(),
+        "recorded for the next start"
+    );
+}
+
+/// A Runner that died with its session open (power lost, killed, its stop ran out of time): the next one ends that
+/// session first, then opens its own at once, without waiting for GitHub to drop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_ends_the_session_a_runner_before_left_open_and_opens_its_own() {
+    let mut rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    let old = recorded_session(&rig, &set.name).expect("recorded");
+    rig.restart().await;
+    rig.service.discover().await;
+    until("a session of the new Runner's own", || {
+        recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+            && rig.github.scale_sets()[0].has_session
+    })
+    .await;
+    assert_eq!(
+        session_deletes(&rig, set.id),
+        [format!(
+            "DELETE /svc/_apis/runtime/runnerscalesets/{}/sessions/{old}",
+            set.id
+        )]
+    );
+    assert_eq!(session_opens(&rig), [2], "no open was refused");
+    assert_eq!(rig.service.sets()[0].error, None);
+}
+
+/// A Runner that died once GitHub had ended its session but before the record went: the next one's delete finds
+/// nothing (404), which is fine, and the record goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_recorded_session_github_has_no_more_forgets_it_and_opens_its_own() {
+    let mut rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    let record = recorded(&rig, &set.name).expect("recorded");
+    let old = recorded_session(&rig, &set.name).expect("recorded");
+    rig.service.shutdown().await;
+    assert!(!rig.github.scale_sets()[0].has_session);
+    rig.restart_after(|rig| {
+        let dir = cf_daemon::sessions::sessions_dir(rig.folder.path());
+        std::fs::write(dir.join(format!("{}.json", set.name)), record.to_string()).expect("the record back");
+    })
+    .await;
+    rig.service.discover().await;
+    until("a session of the new Runner's own", || {
+        recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+    })
+    .await;
+    assert_eq!(
+        session_deletes(&rig, set.id).len(),
+        2,
+        "the stop's, then the start's that found nothing"
+    );
+    assert_eq!(rig.service.sets()[0].error, None);
+}
+
+/// A recorded session the start cannot end does not keep the start from going on: the open is tried as before, and
+/// what the console's page says names both why the open waits and why the end failed. A failure that passes is
+/// tried again within the start's bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_session_the_start_cannot_end_does_not_keep_it_from_going_on() {
+    // Each row: GitHub's answer to the delete, how many times, whether the session ends at the start.
+    let rows: Vec<(&str, u16, usize, bool)> = vec![
+        ("refused (401)", 401, usize::MAX, false),
+        ("refused (403)", 403, usize::MAX, false),
+        ("failing (500)", 500, usize::MAX, false),
+        ("failing once (500), then ended", 500, 1, true),
+    ];
+    for (what, status, times, ends) in rows {
+        let mut rig = Rig::with_session().await;
+        let set = rig.github.scale_sets()[0].clone();
+        let old = recorded_session(&rig, &set.name).expect("recorded");
+        let matcher = format!(
+            "DELETE /svc/_apis/runtime/runnerscalesets/{}/sessions/{old}",
+            set.id
+        );
+        rig.restart_after(|rig| rig.github.fail(&matcher, Reply::text(status, "no"), times))
+            .await;
+        rig.service.discover().await;
+        if ends {
+            until("a session of the new Runner's own", || {
+                recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+            })
+            .await;
+            assert_eq!(rig.service.sets()[0].error, None, "{what}");
+            continue;
+        }
+        until("the page says why the listener waits", || {
+            rig.service.sets()[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still open") && error.contains("could not be ended"))
+        })
+        .await;
+        let error = rig.service.sets()[0].error.clone().expect("error");
+        assert!(error.contains("waited "), "{what}: {error}");
+        // Once GitHub drops the old session, the listener's next try opens a session as before.
+        rig.github.recover(&matcher);
+        rig.github.lose_session(set.id);
+        until("a session of the new Runner's own", || {
+            recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+                && rig.github.scale_sets()[0].has_session
+        })
+        .await;
+        assert_eq!(rig.service.sets()[0].error, None, "{what}");
+    }
+}
+
+/// A record that is no record (cut short, empty, not JSON, of a newer shape) is set aside, and the start goes on as
+/// a Runner that found none: it waits for GitHub to drop the old session, then opens its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_is_no_record_is_set_aside_and_never_keeps_the_runner_from_starting() {
+    type Damage = Box<dyn Fn(&str) -> Vec<u8>>;
+    let rows: Vec<(&str, Damage)> = vec![
+        ("empty", Box::new(|_| vec![])),
+        (
+            "cut short",
+            Box::new(|whole| whole.as_bytes()[..whole.len() / 2].to_vec()),
+        ),
+        ("not JSON", Box::new(|_| b"\xff\xfe garbage".to_vec())),
+        (
+            "of a newer shape",
+            Box::new(|whole| whole.replace("\"shape\":1", "\"shape\":2").into_bytes()),
+        ),
+    ];
+    for (what, bad) in rows {
+        let mut rig = Rig::with_session().await;
+        let set = rig.github.scale_sets()[0].clone();
+        let old = recorded_session(&rig, &set.name).expect("recorded");
+        rig.restart_after(|rig| {
+            let path =
+                cf_daemon::sessions::sessions_dir(rig.folder.path()).join(format!("{}.json", set.name));
+            let whole = std::fs::read_to_string(&path).expect("record");
+            std::fs::write(&path, bad(&whole)).expect("damaged");
+        })
+        .await;
+        rig.service.discover().await;
+        until("the page says a session of before is still open", || {
+            rig.service.sets()[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still open"))
+        })
+        .await;
+        assert!(
+            session_deletes(&rig, set.id).is_empty(),
+            "{what}: nothing named a session to end"
+        );
+        rig.github.lose_session(set.id);
+        until("a session of the new Runner's own", || {
+            recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+        })
+        .await;
+    }
+}
+
+/// A Runner that died after GitHub opened its session but before it recorded it leaves nothing to end: the next one
+/// waits for GitHub to drop that session as every Runner did before, says so with how long it has waited, and opens
+/// its own once GitHub did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_no_record_waits_for_the_old_session_as_before_and_says_how_long() {
+    let mut rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    rig.restart_after(|rig| {
+        std::fs::remove_dir_all(cf_daemon::sessions::sessions_dir(rig.folder.path())).expect("no records");
+    })
+    .await;
+    rig.service.discover().await;
+    until("two refusals", || {
+        session_opens(&rig)[0] >= 3
+            && rig.service.sets()[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still open"))
+    })
+    .await;
+    let error = rig.service.sets()[0].error.clone().expect("error");
+    assert!(
+        error.starts_with("a previous session of this machine is still open; it expires shortly (waited "),
+        "{error}"
+    );
+    assert!(!error.contains("could not be ended"), "{error}");
+    until("the console's page says it", || {
+        rig.console.reports().last().is_some_and(|report| {
+            report["status"]["scaleSets"][0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("(waited "))
+        })
+    })
+    .await;
+    assert!(session_deletes(&rig, set.id).is_empty(), "nothing to end");
+    rig.github.lose_session(set.id);
+    until("a session of the new Runner's own", || {
+        rig.github.scale_sets()[0].has_session && recorded_session(&rig, &set.name).is_some()
+    })
+    .await;
+    until("the page clears", || rig.service.sets()[0].error.is_none()).await;
+}
+
+/// A Runner that finds no record starts as every Runner did: it asks GitHub to end nothing before it opens its
+/// session, and opens it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_no_record_asks_github_nothing_more_than_before() {
+    let rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    assert_eq!(session_opens(&rig), [1]);
+    assert!(session_deletes(&rig, set.id).is_empty());
+    assert!(
+        recorded_session(&rig, &set.name).is_some(),
+        "the one thing new: the open session is recorded"
+    );
 }

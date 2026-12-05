@@ -25,6 +25,7 @@ mod records;
 mod roster;
 mod scaler;
 mod service;
+pub mod sessions;
 pub mod test_run;
 #[doc(hidden)]
 pub mod testing;
@@ -56,7 +57,8 @@ pub use scaler::{
 };
 pub use service::{
     Console, HeldKey, HostExtras, KEY_NOT_ASKED, LoggedReports, NAME_KEPT_UNANSWERED, Nudge, OutboxReports,
-    STALL_WARN_AFTER, Service, ServiceConfig, ServiceParts, SetState, iso, job_event,
+    RECORDED_END_WITHIN, SESSIONS_END_WITHIN, STALL_WARN_AFTER, Service, ServiceConfig, ServiceParts,
+    SetState, iso, job_event,
 };
 pub use traits::{
     Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Jobs, Refusal, Registry, RunnerSpec,

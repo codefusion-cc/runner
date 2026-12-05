@@ -93,6 +93,11 @@ impl MessageSession {
         self.inner.scale_set_id
     }
 
+    /// GitHub's id of the session.
+    pub fn session_id(&self) -> String {
+        self.snapshot().0
+    }
+
     fn snapshot(&self) -> (String, String, Secret<String>) {
         let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         (s.session_id.clone(), s.queue_url.clone(), s.token.clone())

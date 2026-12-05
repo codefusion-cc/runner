@@ -419,8 +419,9 @@ impl ScaleSetClient {
         Ok(refreshed)
     }
 
-    /// Ends a session.
-    pub(crate) async fn delete_session(&self, scale_set_id: i64, session_id: &str) -> Result<(), Error> {
+    /// Ends a session of a scale set by its id, one this client's session opened or one a Runner before recorded.
+    /// A session GitHub has no more is ended already: `Ok`, or an error whose [`Error::is_not_found`] says so.
+    pub async fn delete_session(&self, scale_set_id: i64, session_id: &str) -> Result<(), Error> {
         let console = match self.admin() {
             Ok(console) => console,
             Err(host) => return host.delete_session(self, scale_set_id, session_id).await,
