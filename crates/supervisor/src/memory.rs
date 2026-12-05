@@ -41,4 +41,10 @@ impl Peak {
         };
         self.0
     }
+
+    /// The peak so far, `None` before any known reading.
+    #[must_use]
+    pub fn get(self) -> Option<u64> {
+        self.0
+    }
 }

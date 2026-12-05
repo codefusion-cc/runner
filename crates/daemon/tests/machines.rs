@@ -172,6 +172,32 @@ async fn a_jobs_peak_without_cache_is_reported_as_the_guest_said_it_and_never_ab
 }
 
 #[tokio::test]
+async fn a_peak_without_cache_from_a_guest_with_no_kernel_peak_stays_and_never_passes_the_machines_size() {
+    // A kernel without `memory.peak` reports a peak of 0, as does a job that forges it: (what the guest said,
+    // what the console is told).
+    for (said, told) in [
+        (Some(300 * MIB), Some(300 * MIB)),
+        (Some(u64::MAX), Some(SIZE.vm_bytes())),
+        (None, None),
+    ] {
+        let mut w = World::new(2);
+        let runner = w.start().await;
+        let job = job_name(&runner).to_string();
+        w.github(EventKind::Started, &runner, "");
+        w.parts.vms.usage(&job, 0, 3 * MIB);
+        w.parts.vms.no_cache_peak(&job, said);
+        pass(&w.m, 5);
+        w.parts.vms.end(&job, End::Ok);
+        w.github(EventKind::Completed, &runner, "succeeded");
+        pass(&w.m, 2);
+        let reports = w.reports();
+        let done = reports.last().expect("the completion");
+        assert_eq!(done.machine.memory_peak_bytes, Some(0), "{said:?}");
+        assert_eq!(done.machine.memory_peak_no_cache_bytes, told, "{said:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_jobs_load_and_stalls_show_while_it_runs_and_its_worst_stalls_at_its_end() {
     let log = Log::start();
     let mut settings = cf_daemon::testing::settings_for(2);

@@ -500,8 +500,8 @@ pub fn run(
         say(&format!("trusted gate: {}", read_verdict(path)));
     }
     let mut summary_usage = usage();
-    summary_usage.memory_peak_no_cache_bytes =
-        watch.no_cache_peak.see(summary_usage.memory_peak_no_cache_bytes);
+    // Read after the workload ended, when its own memory is already free: only the heartbeats' readings count.
+    summary_usage.memory_peak_no_cache_bytes = watch.no_cache_peak.get();
     kill_job();
 
     let mut report = String::new();

@@ -51,7 +51,8 @@ pub struct Ending {
     /// The most memory the job held.
     pub memory_peak_bytes: Option<u64>,
     /// The most memory the job held without the page cache the kernel can drop, sampled at each heartbeat
-    /// ([`cf_guest_proto::Usage::memory_peak_no_cache_bytes`]); never more than `memory_peak_bytes`.
+    /// ([`cf_guest_proto::Usage::memory_peak_no_cache_bytes`]); never more than `memory_peak_bytes` when
+    /// the guest read one, nor the machine's size.
     #[serde(default)]
     pub memory_peak_no_cache_bytes: Option<u64>,
     /// The most the job had on its disk.

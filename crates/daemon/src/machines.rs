@@ -1229,14 +1229,13 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         let usage = summary
             .map(|s| &s.usage)
             .or(job.last.as_ref().and_then(|s| s.usage.as_ref()));
+        let vm_bytes = job.last.as_ref().map(|s| s.vm_bytes);
         job.record.ended = Some(Ending {
             kind: kind.name().to_string(),
             at: self.wall(),
             boot_ms: job.last.as_ref().and_then(|s| s.boot_ms),
             memory_peak_bytes: usage.map(|u| u.memory_peak_bytes),
-            // The guest's word, which a job can forge: a sample never exceeds the kernel's own peak.
-            memory_peak_no_cache_bytes: usage
-                .and_then(|u| Some(u.memory_peak_no_cache_bytes?.min(u.memory_peak_bytes))),
+            memory_peak_no_cache_bytes: usage.and_then(|u| no_cache_peak(u, vm_bytes)),
             disk_peak_bytes: summary.map(|s| s.disk_peak_bytes),
             cpu_usec: usage.map(|u| u.cpu_usec),
             wall_ms: summary.map(|s| s.wall_ms),
@@ -1963,6 +1962,15 @@ fn reported_job(record: &Record) -> Option<GithubJob> {
         completed_at: ended.map(|ending| ending.at),
         inferred: false,
     })
+}
+
+/// The most a job held without its droppable page cache, as its guest said it. The guest's word, and so is its
+/// kernel peak: a job can forge both, so the machine's size bounds the sample, and the kernel's peak does too when
+/// the guest could read it (a kernel without `memory.peak` reports 0, which must not turn a known sample into 0).
+fn no_cache_peak(usage: &cf_guest_proto::Usage, vm_bytes: Option<u64>) -> Option<u64> {
+    let said = usage.memory_peak_no_cache_bytes?;
+    let kernel = Some(usage.memory_peak_bytes).filter(|&peak| peak > 0);
+    Some([kernel, vm_bytes].into_iter().flatten().fold(said, u64::min))
 }
 
 fn facts(record: &Record) -> MachineFacts {

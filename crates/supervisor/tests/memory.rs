@@ -59,6 +59,7 @@ fn a_missing_or_malformed_stat_is_unknown_and_never_zero_cache() {
 #[test]
 fn the_peak_is_the_largest_reading_not_the_last() {
     let mut peak = Peak::default();
+    assert_eq!(peak.get(), None, "a job shorter than a heartbeat has no reading");
     assert_eq!(peak.see(None), None, "nothing known yet");
     assert_eq!(peak.see(Some(300 * MIB)), Some(300 * MIB));
     assert_eq!(peak.see(Some(900 * MIB)), Some(900 * MIB));
@@ -70,6 +71,7 @@ fn the_peak_is_the_largest_reading_not_the_last() {
     );
     assert_eq!(peak.see(Some(0)), Some(900 * MIB));
     assert_eq!(peak.see(Some(900 * MIB + 1)), Some(900 * MIB + 1));
+    assert_eq!(peak.get(), Some(900 * MIB + 1), "looking changes nothing");
 }
 
 proptest! {
