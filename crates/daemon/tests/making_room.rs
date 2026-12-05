@@ -481,11 +481,8 @@ async fn a_mac_the_console_names_still_waits_ten_minutes_before_offering_a_place
     );
 }
 
-// added: a pool host that overcommits its CPUs makes room for two minutes at most, as long as its budget lets any
-// job that waits hold it; then the other sizes start again and GitHub may hand the job to a host with room.
-#[tokio::test]
-async fn a_pool_host_that_overcommits_makes_room_for_two_minutes_at_most() {
-    let log = Log::start();
+/// [`gcp`] at 200% overcommit, its idle cores saying so, with three cf-4g machines running.
+async fn gcp_overcommitting_with_three_cf4g() -> World {
     let settings = cf_budget::Settings::for_headless(
         cf_budget::HostFacts {
             total_bytes: 15_600 * cf_budget::MIB,
@@ -503,6 +500,15 @@ async fn a_pool_host_that_overcommits_makes_room_for_two_minutes_at_most() {
     for _ in 0..3 {
         w.running_sized(Size::G4).await;
     }
+    w
+}
+
+// added: a pool host that overcommits its CPUs makes room for two minutes at most, as long as its budget lets any
+// job that waits hold it; then the other sizes start again and GitHub may hand the job to a host with room.
+#[tokio::test]
+async fn a_pool_host_that_overcommits_makes_room_for_two_minutes_at_most() {
+    let log = Log::start();
+    let w = gcp_overcommitting_with_three_cf4g().await;
     w.m.make_room_for(Some(Size::G6));
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
@@ -516,5 +522,18 @@ async fn a_pool_host_that_overcommits_makes_room_for_two_minutes_at_most() {
     pass(&w.m, 2);
     assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"), "2 min");
     assert_eq!(log.lines("two minutes on a host that overcommits").len(), 1);
+    w.m.withdraw(cf6g);
+}
+
+// added: on a pool host that overcommits, no room is made for a job that already waited two minutes when the console
+// names its size: it holds the host no longer, and room made for it would.
+#[tokio::test]
+async fn a_pool_host_that_overcommits_makes_no_room_for_a_job_past_two_minutes() {
+    let w = gcp_overcommitting_with_three_cf4g().await;
+    let (cf6g, _) = waits(w.m.claim(Size::G6, None));
+    pass(&w.m, 121);
+    w.m.make_room_for(Some(Size::G6));
+    pass(&w.m, 1);
+    assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
     w.m.withdraw(cf6g);
 }

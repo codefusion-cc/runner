@@ -123,7 +123,8 @@ impl Making {
                     ))
                 } else if now.elapsed.since(room.since) >= MAKE_ROOM_LIMIT {
                     Some((true, "room was made for half an hour and is still not there"))
-                } else if budget.settings().overcommits() && now.elapsed.since(room.since) >= OVERCOMMIT_WAIT
+                } else if budget.settings().overcommits() && past(Some(room.since), OVERCOMMIT_WAIT)
+                    || waiter.is_some_and(|waiter| overdue(budget, now, waiter.slot))
                 {
                     Some((
                         true,
@@ -161,6 +162,7 @@ impl Making {
                     Some(first) if held_back(budget.settings(), first.why) => line.find(|waiter| {
                         may_make(budget.settings(), named, waiter.size)
                             && worth(budget.settings(), &status, waiter.size)
+                            && !overdue(budget, now, waiter.slot)
                     }),
                     _ => None,
                 };
@@ -242,6 +244,15 @@ impl Making {
 /// a headless host only for the one the console names (`named`).
 fn may_make(settings: &Settings, named: Option<Size>, size: Size) -> bool {
     !settings.headless || named == Some(size)
+}
+
+/// Whether the job that waits under `slot` holds the host no longer: on a host that overcommits its CPUs, it waited
+/// [`OVERCOMMIT_WAIT`], and room made for it would hold the host for it.
+fn overdue(budget: &Budget, now: Now, slot: cf_budget::SlotId) -> bool {
+    budget.settings().overcommits()
+        && budget
+            .waited(now, slot)
+            .is_some_and(|waited| waited >= OVERCOMMIT_WAIT)
 }
 
 /// Whether what keeps a machine out is what the Mac's own machines, or the jobs in line, hold: room that making room

@@ -303,3 +303,63 @@ fn read_busy_started(
     .map(|(_, grant)| grant.slot)
     .collect()
 }
+
+#[test]
+fn only_a_host_that_books_a_vcpu_past_its_cpus_counts_as_overcommitting() {
+    // 2 CPUs at 120% book 2.4, rounded down to 2: no vCPU past them, so a job that waits holds the host as at 100.
+    let at = |cpus: u32, percent: u32| {
+        Settings::for_headless(
+            HostFacts {
+                total_bytes: 16 * GIB,
+                cores: 8,
+            },
+            0,
+        )
+        .limited(&Limits {
+            ci_cpus: Some(cpus),
+            cpu_overcommit_percent: Some(percent),
+            ..Limits::default()
+        })
+        .unwrap()
+        .overcommits()
+    };
+    assert!(!at(2, 100));
+    assert!(!at(2, 120));
+    assert!(!at(2, 149));
+    assert!(at(2, 150));
+    assert!(at(8, 113));
+    assert!(!at(8, 112));
+}
+
+#[test]
+fn a_job_put_first_that_lacks_only_cpus_is_fitted_with_its_extra_machine() {
+    // Six machines at once at most, six running with 12 vCPUs, two of them just started: a job put first may take
+    // a seventh, with its 4 vCPUs on top of the CPUs it is given. On cores 100% busy, with the 8 young vCPUs at half
+    // a core, that is 1200 of 1080: only the cores keep it out.
+    let mut settings = gcp(200);
+    settings.max_machines = Some(6);
+    let total = settings.total_bytes;
+    let (mut budget, _) = full_cpus(settings, 0);
+    for _ in 0..2 {
+        let grant = budget.claim(secs(60), G2).unwrap();
+        budget.confirm(grant.slot).unwrap();
+    }
+    let at = 61;
+    read_busy(&mut budget, at, at, total, Some(100));
+    let first = cf_budget::Turn {
+        first: true,
+        ..cf_budget::Turn::default()
+    };
+    let Assigned::Waits { slot, why } = budget.assign_in_turn(secs(at), G6, first) else {
+        panic!("the cf-6g put first should wait for the cores");
+    };
+    assert_eq!(
+        why,
+        Refusal::CpusBusy {
+            busy_percent: Some(100)
+        }
+    );
+    // It holds nobody up: a claim meets the count of machines, not the job in line.
+    assert_eq!(budget.claim(secs(at), G2), Err(Refusal::Machines { cap: 6 }));
+    assert_eq!(budget.withdraw(slot), Ok(G6));
+}

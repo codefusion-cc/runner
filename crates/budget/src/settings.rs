@@ -873,11 +873,12 @@ impl Settings {
         admit(self, &self.away, self.total_bytes, &[], size)
     }
 
-    /// Whether the owner let this host book more vCPUs than its CPUs ([`Settings::cpu_overcommit_percent`] above
-    /// 100). Only then does a job that waits hold the host for [`OVERCOMMIT_WAIT`] at most, and one that lacks only
-    /// CPUs not at all; a host at 100 keeps every job that waits first in line until it starts.
+    /// Whether this host books more vCPUs than its CPUs: [`Settings::cpu_overcommit_percent`] above 100 by at least
+    /// one whole vCPU once rounded down ([`Settings::booked_cpus`]). Only then does a job that waits hold the host for
+    /// [`OVERCOMMIT_WAIT`] at most, and one that lacks only CPUs not at all; a host that books no vCPU past its CPUs
+    /// keeps every job that waits first in line until it starts.
     pub fn overcommits(&self) -> bool {
-        self.cpu_overcommit_percent > 100
+        self.booked_cpus(self.away.cpus) > self.away.cpus
     }
 
     /// The most the vCPUs of all machines may add up to where CI may use `cpus`: those CPUs, overcommitted by

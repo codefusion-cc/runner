@@ -1200,6 +1200,14 @@ impl Budget {
         self.assigned_first(now, Some(size)).map_or(Ok(()), Err)
     }
 
+    /// How long the assigned job that waits under `slot` has waited, or `None` when none waits under it.
+    pub fn waited(&self, now: Now, slot: SlotId) -> Option<Millis> {
+        self.waiting
+            .iter()
+            .find(|waiter| waiter.slot == slot)
+            .map(|waiter| now.elapsed.since(waiter.since))
+    }
+
     /// Whether a slot of `size` may be granted while room is made ([`Budget::make_room`]).
     fn made_for(&self, size: Size) -> Result<(), Refusal> {
         match self.making_room {
@@ -1295,9 +1303,15 @@ impl Budget {
             busy_percent: None,
             unshown: 0,
         };
+        // One put first is fitted with one machine more than the counts allow ([`Budget::admits_first`]): so here.
+        let (settings, limits) = if waiter.turn.first {
+            self.raised(limits, waiter.size)
+        } else {
+            (self.settings.clone(), *limits)
+        };
         admit_with(
-            &self.settings,
-            limits,
+            &settings,
+            &limits,
             reading.available_bytes,
             &self.charges(),
             waiter.size,
