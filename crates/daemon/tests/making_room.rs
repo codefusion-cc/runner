@@ -9,7 +9,7 @@
 
 mod support;
 
-use cf_budget::{GIB, Millis, Size};
+use cf_budget::{GIB, HOLD_WAIT, Millis, Size, Turn};
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
 use cf_daemon::{Claim, EventKind, PASSED_LIMIT, Slots, Ticket};
@@ -427,48 +427,121 @@ const JOB_S: u64 = 10 * 60;
 /// the first three started a third of a job apart. A cf-6g job is assigned once the load is steady. Says after how
 /// many seconds the cf-6g job got its machine, or none within `within` seconds.
 async fn steady_cf4g_and_one_cf6g(w: &mut World, within: u64) -> Option<u64> {
-    steady_and_one_cf6g(w, Size::G4, within, |_, _| {}).await
+    let load = Load::thirds(Size::G4, JOB_S);
+    under_load(w, &load, &[(Size::G6, Turn::default())], within, |_, _, _| {}).await[0]
 }
 
-/// [`steady_cf4g_and_one_cf6g`] with a load of `load` jobs, and `each` told every second the cf-6g job waits.
-async fn steady_and_one_cf6g(
-    w: &mut World,
-    load: Size,
-    within: u64,
-    mut each: impl FnMut(&World, u64),
-) -> Option<u64> {
-    // (runner, when its job ends)
-    let mut running: Vec<(String, u64)> = Vec::new();
-    let mut waiting: Vec<Ticket> = Vec::new();
-    for at in 0..3 {
-        running.push((w.running_sized(load).await, at * JOB_S / 3 + JOB_S));
-        pass(&w.m, JOB_S / 3);
+/// A steady load: jobs of `size`, each running `job_s` and followed at once by the next, the first ones started
+/// `phases` seconds in.
+struct Load {
+    size: Size,
+    job_s: u64,
+    phases: Vec<u64>,
+}
+
+impl Load {
+    /// Three, a third of a job apart.
+    fn thirds(size: Size, job_s: u64) -> Load {
+        Load {
+            size,
+            job_s,
+            phases: vec![0, job_s / 3, 2 * job_s / 3],
+        }
     }
-    let mut now = JOB_S;
-    let cf6g = match w.m.claim(Size::G6, None) {
-        Claim::Waits { ticket, .. } => ticket,
-        other => panic!("a full host started the cf-6g job: {other:?}"),
-    };
+}
+
+/// Where one of the larger jobs is.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// GitHub has it back.
+    Away,
+    /// In line here.
+    Waits(Ticket),
+    /// Its slot is ready: it starts at once.
+    Ready(Ticket),
+    /// Its machine started.
+    Started,
+}
+
+impl Place {
+    /// The job GitHub hands here again.
+    fn handed(claim: Claim) -> Place {
+        match claim {
+            Claim::Waits { ticket, .. } => Place::Waits(ticket),
+            Claim::Start(ticket) => Place::Ready(ticket),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The host under `load`. Once it is steady, at second `load.job_s`, a job of each of `larger` is assigned in its
+/// turn, in that order, and each runs as long as a job of the load once started. Every second one of them waits,
+/// `each` may act on the world and on their places. Says after how many seconds each got its machine, or none
+/// within `within` seconds.
+async fn under_load(
+    w: &mut World,
+    load: &Load,
+    larger: &[(Size, Turn)],
+    within: u64,
+    mut each: impl FnMut(&mut World, u64, &mut [Place]),
+) -> Vec<Option<u64>> {
+    // (runner, when its job ends, whether the next job of the load follows it)
+    let mut running: Vec<(String, u64, bool)> = Vec::new();
+    let mut waiting: Vec<Ticket> = Vec::new();
+    let mut at = 0;
+    for &phase in &load.phases {
+        pass(&w.m, phase - at);
+        at = phase;
+        running.push((w.running_sized(load.size).await, phase + load.job_s, true));
+    }
+    pass(&w.m, load.job_s - at);
+    let mut now = load.job_s;
+    let mut places: Vec<Place> = larger
+        .iter()
+        .map(
+            |(size, turn)| match w.m.claim_in_turn(*size, None, turn.clone()) {
+                Claim::Waits { ticket, .. } => Place::Waits(ticket),
+                other => panic!("a full host started the {} job: {other:?}", size.label()),
+            },
+        )
+        .collect();
+    let mut started = vec![None; larger.len()];
     for second in 0..within {
         pass(&w.m, 1);
         now += 1;
-        if w.m.ready(cf6g) {
-            return Some(second);
+        for ((place, started), (size, _)) in places.iter_mut().zip(&mut started).zip(larger) {
+            if let Place::Waits(ticket) = *place
+                && w.m.ready(ticket)
+            {
+                *place = Place::Ready(ticket);
+            }
+            if let Place::Ready(ticket) = *place {
+                let runner = w.start_as(ticket, *size).await.expect("starts");
+                w.github(EventKind::Started, &runner, "");
+                running.push((runner, now + load.job_s, false));
+                (*place, *started) = (Place::Started, Some(second));
+            }
         }
-        each(w, second);
-        let (over, on): (Vec<_>, Vec<_>) = running.into_iter().partition(|(_, end)| *end <= now);
+        if started.iter().all(Option::is_some) {
+            break;
+        }
+        each(w, second, &mut places);
+        let (over, on): (Vec<_>, Vec<_>) = running.into_iter().partition(|(_, end, _)| *end <= now);
         running = on;
-        for (runner, _) in over {
+        for (runner, _, next) in over {
             w.parts.vms.end(job_name(&runner), End::Ok);
             w.github(EventKind::Completed, &runner, "succeeded");
             pass(&w.m, 2);
             now += 2;
-            // The next cf-4g job is assigned at once.
-            match w.m.claim(load, None) {
+            if !next {
+                continue;
+            }
+            // The next job of the load is assigned at once.
+            match w.m.claim(load.size, None) {
                 Claim::Start(ticket) => {
-                    let runner = w.start_as(ticket, load).await.expect("starts");
+                    let runner = w.start_as(ticket, load.size).await.expect("starts");
                     w.github(EventKind::Started, &runner, "");
-                    running.push((runner, now + JOB_S));
+                    running.push((runner, now + load.job_s, true));
                 }
                 Claim::Waits { ticket, .. } => waiting.push(ticket),
                 other => panic!("{other:?}"),
@@ -477,16 +550,22 @@ async fn steady_and_one_cf6g(
         let mut still = Vec::new();
         for ticket in waiting {
             if w.m.ready(ticket) {
-                let runner = w.start_as(ticket, load).await.expect("starts");
+                let runner = w.start_as(ticket, load.size).await.expect("starts");
                 w.github(EventKind::Started, &runner, "");
-                running.push((runner, now + JOB_S));
+                running.push((runner, now + load.job_s, true));
             } else {
                 still.push(ticket);
             }
         }
         waiting = still;
     }
-    None
+    started
+}
+
+/// The longest a job passed by a load of jobs `job_s` long waits on the mini, as long as GitHub leaves it here: the
+/// hold, [`PASSED_LIMIT`], and a job of the load that started just before room was made again.
+fn bound(job_s: u64) -> u64 {
+    HOLD_WAIT.0 / 1000 + PASSED_LIMIT.0 / 1000 + job_s
 }
 
 // added: one host of a pool that the console does not name never offers a place in line: it would win the job from
@@ -533,10 +612,7 @@ async fn the_pool_host_the_console_names_starts_the_cf6g_job_within_ten_minutes_
     w.m.make_room_for(Some(Size::G6));
     let cf6g = steady_cf4g_and_one_cf6g(&mut w, 3 * JOB_S).await;
     let after = cf6g.expect("the cf-6g job never started");
-    assert!(
-        after <= PASSED_LIMIT.0 / 1000 + JOB_S,
-        "the cf-6g job waited {after} s"
-    );
+    assert!(after <= bound(JOB_S), "the cf-6g job waited {after} s");
 }
 
 /// The mini under three cf-2g jobs of [`JOB_S`] that end a third of a job apart, each followed at once by the next:
@@ -546,12 +622,17 @@ async fn on_a_mac_a_cf6g_job_passed_by_cf2g_jobs_that_keep_coming_starts_within_
  {
     let log = Log::start();
     let mut w = World::on(mini());
-    let cf6g = steady_and_one_cf6g(&mut w, Size::G2, 3 * JOB_S, |_, _| {}).await;
+    let load = Load::thirds(Size::G2, JOB_S);
+    let cf6g = under_load(
+        &mut w,
+        &load,
+        &[(Size::G6, Turn::default())],
+        3 * JOB_S,
+        |_, _, _| {},
+    )
+    .await[0];
     let after = cf6g.expect("the cf-6g job never started");
-    assert!(
-        after <= PASSED_LIMIT.0 / 1000 + JOB_S,
-        "the cf-6g job waited {after} s"
-    );
+    assert!(after <= bound(JOB_S), "the cf-6g job waited {after} s");
     assert!(
         after > PASSED_LIMIT.0 / 1000,
         "passed for ten minutes first, waited {after} s"
@@ -566,17 +647,186 @@ async fn a_job_handed_here_again_into_a_place_past_its_hold_still_starts_within_
  {
     let mut w = World::on(mini());
     let mut newer = None;
-    let cf6g = steady_and_one_cf6g(&mut w, Size::G2, 3 * JOB_S, |w, second| match second {
+    let load = Load::thirds(Size::G2, JOB_S);
+    let larger = [(Size::G6, Turn::default())];
+    let cf6g = under_load(&mut w, &load, &larger, 3 * JOB_S, |w, second, _| match second {
         150 => newer = Some(waits(w.m.claim(Size::G6, None)).0),
         160 => w.m.withdraw(newer.take().expect("a newer place")),
         _ => {}
     })
-    .await;
+    .await[0];
+    let after = cf6g.expect("the cf-6g job never started");
+    assert!(after <= bound(JOB_S), "the cf-6g job waited {after} s");
+}
+
+// added: the worst case: two jobs of the load start just before room is made again, so it waits for the hold, ten
+// minutes, and their whole length.
+#[tokio::test]
+async fn a_cf6g_job_passed_by_cf2g_jobs_that_started_just_before_room_is_made_again_waits_the_whole_bound() {
+    let mut w = World::on(mini());
+    let job_s = 15 * 60;
+    let load = Load {
+        size: Size::G2,
+        job_s,
+        phases: vec![400, 715, 715],
+    };
+    let cf6g = under_load(
+        &mut w,
+        &load,
+        &[(Size::G6, Turn::default())],
+        3 * job_s,
+        |_, _, _| {},
+    )
+    .await[0];
     let after = cf6g.expect("the cf-6g job never started");
     assert!(
-        after <= PASSED_LIMIT.0 / 1000 + JOB_S,
-        "the cf-6g job waited {after} s"
+        after <= bound(job_s),
+        "the cf-6g job waited {after} s, over {}",
+        bound(job_s)
     );
+    assert!(
+        after + 30 >= bound(job_s),
+        "the cf-6g job waited {after} s, well within {}",
+        bound(job_s)
+    );
+}
+
+// added: GitHub takes the job back after five minutes in line each time, and hands it here again after `gap`. The
+// size's ten minutes run on across each take-back, and room made again waits for the job to come back.
+#[tokio::test]
+async fn a_cf6g_job_github_takes_back_every_five_minutes_still_starts_within_the_bound_and_the_gap() {
+    for gap in [120, 240, 540] {
+        let mut w = World::on(mini());
+        let load = Load::thirds(Size::G2, JOB_S);
+        let (mut came, mut back) = (0, None);
+        let cf6g = under_load(
+            &mut w,
+            &load,
+            &[(Size::G6, Turn::default())],
+            6 * JOB_S,
+            |w, second, places| match (places[0], back) {
+                (Place::Waits(ticket), _) if second - came >= 300 => {
+                    w.m.withdraw(ticket);
+                    places[0] = Place::Away;
+                    back = Some(second + gap);
+                }
+                (Place::Away, Some(at)) if second >= at => {
+                    places[0] = Place::handed(w.m.claim(Size::G6, None));
+                    (came, back) = (second, None);
+                }
+                _ => {}
+            },
+        )
+        .await[0];
+        let after = cf6g.unwrap_or_else(|| panic!("with a gap of {gap} s the cf-6g job never started"));
+        assert!(
+            after <= bound(JOB_S) + gap,
+            "with a gap of {gap} s the cf-6g job waited {after} s"
+        );
+    }
+}
+
+// added: a deploy or main-branch job (`Turn::urgent`) is passed as any job is: on a host that does not overcommit,
+// one larger than what runs starts within the same bound, where main held the host for it until it fit.
+#[tokio::test]
+async fn an_urgent_cf6g_job_passed_by_cf2g_jobs_starts_within_the_bound() {
+    let mut w = World::on(mini());
+    let load = Load::thirds(Size::G2, JOB_S);
+    let urgent = Turn {
+        urgent: true,
+        repo: "acme/web".into(),
+        ..Turn::default()
+    };
+    let cf6g = under_load(&mut w, &load, &[(Size::G6, urgent)], 3 * JOB_S, |_, _, _| {}).await[0];
+    let after = cf6g.expect("the cf-6g job never started");
+    assert!(
+        after > HOLD_WAIT.0 / 1000 + PASSED_LIMIT.0 / 1000,
+        "passed first, waited {after} s"
+    );
+    assert!(after <= bound(JOB_S), "the cf-6g job waited {after} s");
+}
+
+// added: two sizes passed at once have room made for them one after the other, the first in line first.
+#[tokio::test]
+async fn two_sizes_passed_at_once_have_room_made_one_after_the_other() {
+    let mut w = World::on(mini());
+    // No cf-2g job ends within the first two minutes, so both are passed.
+    let load = Load {
+        size: Size::G2,
+        job_s: JOB_S,
+        phases: vec![130, 330, 530],
+    };
+    let larger = [(Size::G4, Turn::default()), (Size::G6, Turn::default())];
+    let started = under_load(&mut w, &load, &larger, 4 * JOB_S, |_, _, _| {}).await;
+    let (cf4g, cf6g) = (
+        started[0].expect("the cf-4g job"),
+        started[1].expect("the cf-6g job"),
+    );
+    assert!(
+        cf4g > HOLD_WAIT.0 / 1000 + PASSED_LIMIT.0 / 1000,
+        "the cf-4g job was passed first: {cf4g} s"
+    );
+    assert!(cf4g <= bound(JOB_S), "the cf-4g job waited {cf4g} s");
+    assert!(cf6g > cf4g, "the cf-6g job after it: {cf6g} s");
+    assert!(cf6g <= cf4g + JOB_S, "the cf-6g job waited {cf6g} s");
+}
+
+// added: room made again that does not come in half an hour is given up, and none is made for half an hour more.
+#[tokio::test]
+async fn room_made_again_for_half_an_hour_rests_half_an_hour_then_is_made_again() {
+    let log = Log::start();
+    let (w, _) = mini_with_a_cf4g().await;
+    let (cf6g, _) = waits(w.m.claim(Size::G6, None));
+    let making = |w: &World| w.m.snapshot().room(Size::G2).why == Some("making-room");
+    // Made at second 1 for the hold, and again at 12:00, once passed for ten minutes.
+    pass(&w.m, 719);
+    assert!(!making(&w), "11:59");
+    pass(&w.m, 1);
+    assert!(making(&w), "12:00");
+    pass(&w.m, 1799);
+    assert!(making(&w), "41:59");
+    pass(&w.m, 1);
+    assert!(!making(&w), "42:00");
+    assert_eq!(
+        log.lines("half an hour"),
+        [
+            "no more room is made for this size: the others start again size=\"cf-6g\" why=\"room was made for half an hour and is still not there\""
+        ]
+    );
+    pass(&w.m, 1799);
+    assert!(!making(&w), "rested 29:59");
+    pass(&w.m, 1);
+    assert!(making(&w), "rested 30:00");
+    w.m.withdraw(cf6g);
+}
+
+// added: a restart loses the sizes passed and the room made; the job, handed here again, waits at most one more
+// hold, ten minutes and a job of the load from the restart, whenever the restart comes.
+#[tokio::test]
+async fn a_restart_while_a_size_is_passed_costs_one_more_hold_and_ten_minutes_at_most() {
+    for restart in (130..=790).step_by(60) {
+        let mut w = World::on(mini());
+        let load = Load::thirds(Size::G2, JOB_S);
+        let cf6g = under_load(
+            &mut w,
+            &load,
+            &[(Size::G6, Turn::default())],
+            4 * JOB_S,
+            |w, second, places| {
+                if second == restart {
+                    w.restart();
+                    places[0] = Place::handed(w.m.claim(Size::G6, None));
+                }
+            },
+        )
+        .await[0];
+        let after =
+            cf6g.unwrap_or_else(|| panic!("after a restart at {restart} s the cf-6g job never started"));
+        assert!(
+            after <= restart + bound(JOB_S),
+            "after a restart at {restart} s the cf-6g job waited {after} s"
+        );
+    }
 }
 
 // added: once a cf-6g job that was passed has gone for good, nothing is held back, and its size counts as passed no
