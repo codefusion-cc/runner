@@ -359,6 +359,27 @@ fn ended(state: &JobState) -> (End, String) {
     (ended.end, ended.message.clone().unwrap_or_default())
 }
 
+/// Waits for job-1 to run, then sends `stop` once and returns when it was answered. The wait only asks the state: a
+/// stop sent while the job boots is a real one, which ends it before its machine starts.
+fn stop_once_running(layout: &Layout, stop: &Request) -> Instant {
+    let since = Instant::now();
+    while control::ask(layout, "job-1", &Request::State, Duration::from_secs(1))
+        .map(|state| state.stage)
+        .ok()
+        != Some(Stage::Running)
+    {
+        assert!(since.elapsed() < Duration::from_secs(5), "never running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let answer = control::ask(layout, "job-1", stop, Duration::from_secs(1)).expect("an answer to the stop");
+    assert_eq!(
+        answer.stage,
+        Stage::Running,
+        "the stop came to a job that was running"
+    );
+    Instant::now()
+}
+
 #[test]
 fn a_guest_that_powers_off_ends_the_job_ok_with_its_share_read_only_and_everything_of_it_gone() {
     let job = job();
@@ -532,19 +553,11 @@ fn a_stop_from_the_daemon_ends_the_job_with_its_reason_and_a_cancel_as_cancelled
     }]);
     let layout = job.layout.clone();
     let asker = std::thread::spawn(move || {
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(5) {
-            let stop = Request::Stop {
-                reason: StopReason::EvictedDisk,
-                grace_ms: 0,
-            };
-            if let Ok(state) = control::ask(&layout, "job-1", &stop, Duration::from_secs(1))
-                && state.stage == Stage::Running
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let stop = Request::Stop {
+            reason: StopReason::EvictedDisk,
+            grace_ms: 0,
+        };
+        stop_once_running(&layout, &stop);
     });
     let state = job
         .run(&vmm, Duration::from_secs(60), &AtomicBool::new(false))
@@ -1014,20 +1027,11 @@ fn a_machine_whose_process_cannot_be_found_is_killed_and_the_job_fails() {
 fn a_stop_gives_the_guest_the_grace_it_names() {
     let ask = |layout: Layout, grace_ms: u64| {
         std::thread::spawn(move || {
-            let since = Instant::now();
-            while since.elapsed() < Duration::from_secs(5) {
-                let stop = Request::Stop {
-                    reason: StopReason::EvictedDisk,
-                    grace_ms,
-                };
-                if let Ok(state) = control::ask(&layout, "job-1", &stop, Duration::from_secs(1))
-                    && state.stage == Stage::Running
-                {
-                    return Instant::now();
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            panic!("never running");
+            let stop = Request::Stop {
+                reason: StopReason::EvictedDisk,
+                grace_ms,
+            };
+            stop_once_running(&layout, &stop)
         })
     };
     let long = MacWaits {
