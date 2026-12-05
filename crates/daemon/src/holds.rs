@@ -101,6 +101,9 @@ pub struct LocalStatus {
     pub coming: usize,
     /// How many more machines of each size fit now; none for a size the host never runs.
     pub sizes: Vec<StatusSize>,
+    /// The jobs GitHub assigned that wait in line for room, first in line first. Left out while none waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line: Vec<StatusWaiting>,
 }
 
 impl LocalStatus {
@@ -131,6 +134,20 @@ pub struct StatusSize {
     pub size: String,
     /// How many more fit now; none for a size the host never runs.
     pub free: Option<u32>,
+}
+
+/// One job in line in [`LocalStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusWaiting {
+    /// Its size's label.
+    pub size: String,
+    /// When it began to wait, RFC 3339.
+    pub since: String,
+    /// What keeps it out, in the budget's word; none when it starts at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacks: Option<String>,
+    /// Whether no machine of any size starts past it.
+    pub holds: bool,
 }
 
 /// A moment as the holds and the status write it: RFC 3339, UTC, to the millisecond.

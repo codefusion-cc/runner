@@ -14,8 +14,8 @@ use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
     Activity, Answer, Client, Command, CommandResult, DockerStatus, GithubCallTotals, GithubRateLimit,
     HeldJobs, HostStatus, JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS,
-    MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage,
-    ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update,
+    MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob, RunnerStatus,
+    RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update, WaitingJob,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
 use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use crate::adapters::SetRegistry;
 use crate::first::{self, First};
 use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
-use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
+use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize, StatusWaiting};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
 use crate::names::{ServePolicy, scale_set_name};
 use crate::queued::{Bounds, Look, Queued, QueuedSet};
@@ -1003,6 +1003,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 .map(|room| StatusSize {
                     size: room.size.label().to_string(),
                     free: room.free,
+                })
+                .collect(),
+            line: snapshot
+                .line
+                .iter()
+                .map(|job| StatusWaiting {
+                    size: job.size.label().to_string(),
+                    since: local::moment(job.since),
+                    lacks: job.lacks.map(str::to_string),
+                    holds: job.holds,
                 })
                 .collect(),
         };
@@ -2623,6 +2633,17 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     .collect(),
                 commands: self.commands(),
                 held_jobs: self.held_report(),
+                waiting_jobs: snapshot
+                    .line
+                    .iter()
+                    .take(MAX_WAITING_JOBS)
+                    .map(|job| WaitingJob {
+                        size: job.size.label().to_string(),
+                        since: iso(secs(job.since)),
+                        lacks: job.lacks.map(str::to_string),
+                        holds: job.holds,
+                    })
+                    .collect(),
                 github_rate_limits: shared
                     .app
                     .rate_budgets()

@@ -2872,6 +2872,46 @@ async fn jobs_that_wait_while_nothing_runs_tell_the_console_what_keeps_the_first
     assert_eq!(idle(&rig).1, json!("nothing runs and no job starts: memory"));
 }
 
+// added: the console hears each job that waits in line here: its size, since when, what it lacks in the words of
+// `sizes`, and whether it holds the host, which it does for two minutes at most.
+#[tokio::test]
+async fn the_report_names_each_job_in_line_with_its_size_since_what_it_lacks_and_whether_it_holds_the_host() {
+    let rig = Rig::with_session().await;
+    let line = |rig: &Rig| rig.report()["status"]["waitingJobs"].clone();
+    assert_eq!(line(&rig), Value::Null, "left out while none waits");
+    // A cf-2g runs: a cf-4g has no room beside it under the 4 GB of machines, which ours hold.
+    let Claim::Start(running) = rig.machines.claim(Size::G2, None) else {
+        panic!("the cf-2g job waits");
+    };
+    let since = cf_daemon::iso(
+        i64::try_from(
+            rig.clock
+                .now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_secs(),
+        )
+        .expect("seconds"),
+    );
+    let Claim::Waits { ticket, why } = rig.machines.claim(Size::G4, None) else {
+        panic!("the cf-4g job got a machine");
+    };
+    assert_eq!(why, "full");
+    let job = |holds: bool| json!([{"size": "cf-4g", "since": since, "lacks": "full", "holds": holds}]);
+    assert_eq!(line(&rig), job(true));
+    // `report` lets a second pass each time: 1 min 59 s in all.
+    pass(&rig.machines, 117);
+    assert_eq!(line(&rig), job(true), "1 min 59 s");
+    assert_eq!(
+        line(&rig),
+        job(false),
+        "2 min: it keeps its place and holds the host no more"
+    );
+    rig.machines.withdraw(ticket);
+    assert_eq!(line(&rig), Value::Null);
+    rig.machines.release(running);
+}
+
 /// One thing that happens to a Mac serving two repositories whose jobs take the same size. A number picks among
 /// what is there at that moment.
 #[derive(Debug, Clone)]
