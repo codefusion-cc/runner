@@ -143,6 +143,35 @@ async fn a_job_that_succeeds_is_reported_once_with_what_was_measured_and_leaves_
 }
 
 #[tokio::test]
+async fn a_jobs_peak_without_cache_is_reported_as_the_guest_said_it_and_never_above_its_peak() {
+    // (what the guest said, what the console is told); the kernel's peak is 700 MiB.
+    for (said, told) in [
+        (Some(300 * MIB), Some(300 * MIB)),
+        (None, None),
+        (Some(0), Some(0)),
+        (Some(700 * MIB), Some(700 * MIB)),
+        // A job can forge what its guest says; the sample is never more than the kernel's own peak.
+        (Some(700 * MIB + 1), Some(700 * MIB)),
+        (Some(u64::MAX), Some(700 * MIB)),
+    ] {
+        let mut w = World::new(2);
+        let runner = w.start().await;
+        let job = job_name(&runner).to_string();
+        w.github(EventKind::Started, &runner, "");
+        w.parts.vms.usage(&job, 700 * MIB, 3 * MIB);
+        w.parts.vms.no_cache_peak(&job, said);
+        pass(&w.m, 5);
+        w.parts.vms.end(&job, End::Ok);
+        w.github(EventKind::Completed, &runner, "succeeded");
+        pass(&w.m, 2);
+        let reports = w.reports();
+        let done = reports.last().expect("the completion");
+        assert_eq!(done.machine.memory_peak_bytes, Some(700 * MIB), "{said:?}");
+        assert_eq!(done.machine.memory_peak_no_cache_bytes, told, "{said:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_jobs_load_and_stalls_show_while_it_runs_and_its_worst_stalls_at_its_end() {
     let log = Log::start();
     let mut settings = cf_daemon::testing::settings_for(2);

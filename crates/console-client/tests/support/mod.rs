@@ -182,6 +182,7 @@ pub fn event(n: usize) -> JobEvent {
             origin: "claimed".into(),
             boot_ms: Some(2100),
             memory_peak_bytes: None,
+            memory_peak_no_cache_bytes: None,
             disk_peak_bytes: None,
             cpu_usec: None,
             wall_ms: None,

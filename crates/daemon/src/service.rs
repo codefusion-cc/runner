@@ -700,6 +700,7 @@ pub fn job_event(report: &JobReport) -> cf_console_client::JobEvent {
             origin: machine.origin.clone(),
             boot_ms: machine.boot_ms,
             memory_peak_bytes: machine.memory_peak_bytes,
+            memory_peak_no_cache_bytes: machine.memory_peak_no_cache_bytes,
             disk_peak_bytes: machine.disk_peak_bytes,
             cpu_usec: machine.cpu_usec,
             wall_ms: machine.wall_ms,

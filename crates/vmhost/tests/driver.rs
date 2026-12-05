@@ -93,6 +93,7 @@ fn usage() -> Usage {
         pids: 5,
         memory_file_bytes: 0,
         pressure: None,
+        memory_peak_no_cache_bytes: None,
     }
 }
 

@@ -136,6 +136,8 @@ pub struct MachineFacts {
     pub boot_ms: Option<u64>,
     /// The most memory the job held.
     pub memory_peak_bytes: Option<u64>,
+    /// The most it held without the page cache the kernel can drop, sampled.
+    pub memory_peak_no_cache_bytes: Option<u64>,
     /// The most the job had on its disk.
     pub disk_peak_bytes: Option<u64>,
     /// CPU time, in microseconds.
@@ -1232,6 +1234,9 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             at: self.wall(),
             boot_ms: job.last.as_ref().and_then(|s| s.boot_ms),
             memory_peak_bytes: usage.map(|u| u.memory_peak_bytes),
+            // The guest's word, which a job can forge: a sample never exceeds the kernel's own peak.
+            memory_peak_no_cache_bytes: usage
+                .and_then(|u| Some(u.memory_peak_no_cache_bytes?.min(u.memory_peak_bytes))),
             disk_peak_bytes: summary.map(|s| s.disk_peak_bytes),
             cpu_usec: usage.map(|u| u.cpu_usec),
             wall_ms: summary.map(|s| s.wall_ms),
@@ -1970,6 +1975,7 @@ fn facts(record: &Record) -> MachineFacts {
         origin: record.origin.clone(),
         boot_ms: ended.and_then(|e| e.boot_ms),
         memory_peak_bytes: ended.and_then(|e| e.memory_peak_bytes),
+        memory_peak_no_cache_bytes: ended.and_then(|e| e.memory_peak_no_cache_bytes),
         disk_peak_bytes: ended.and_then(|e| e.disk_peak_bytes),
         cpu_usec: ended.and_then(|e| e.cpu_usec),
         wall_ms: ended.and_then(|e| e.wall_ms),

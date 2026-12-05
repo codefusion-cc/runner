@@ -514,7 +514,8 @@ pub enum JobKind {
     Completed,
 }
 
-/// How a job's machine was sized and what it used. The console does not read this yet.
+/// How a job's machine was sized and what it used. The console reads `limitBytes`, `memoryPeakBytes`, `stallsPeak`
+/// and `hostCpuPeak` and drops the fields it does not know; a malformed `machine` is read as not sent, never refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineInfo {
@@ -534,6 +535,12 @@ pub struct MachineInfo {
     /// The most memory the job held, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_peak_bytes: Option<u64>,
+    /// The most memory the job held without the page cache the kernel can drop (`memory.current` less
+    /// `active_file` and `inactive_file`), in bytes: what a smaller machine would have to hold. Sampled at each of
+    /// the guest's heartbeats, so a spike between two is missed, unlike `memory_peak_bytes`. Left out when unknown:
+    /// macOS machines, a guest that could not read its cgroup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_peak_no_cache_bytes: Option<u64>,
     /// The most disk the job held, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_peak_bytes: Option<u64>,
@@ -553,8 +560,8 @@ pub struct MachineInfo {
 
 /// One thing that happened to a job, kept until the console has it.
 ///
-/// The `id` names the event: the same event sent twice has the same id. `end` and `machine` are the Runner's own;
-/// the console drops them today.
+/// The `id` names the event: the same event sent twice has the same id. `end` is the Runner's own and the console
+/// drops it today; of `machine` it reads what [`MachineInfo`] says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobEvent {
