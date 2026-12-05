@@ -375,8 +375,14 @@ impl State {
     }
 
     fn offers_room(&self, repo: &str) -> bool {
+        self.offers_room_to(repo, &[])
+    }
+
+    /// [`State::offers_room`] of the scale sets a job of `labels` may be handed to.
+    fn offers_room_to(&self, repo: &str, labels: &[String]) -> bool {
         self.scale_sets.iter().any(|s| {
             s.repo == repo
+                && matches(&s.labels, labels)
                 && !s.deleted
                 && s.session.is_some()
                 && s.capacity
@@ -1095,14 +1101,21 @@ impl FakeGithub {
         self.lock().offers_room(repo)
     }
 
-    /// Whether this job waits in the queue while a scale set of its repository offers room
+    /// Whether this job waits in the queue while a scale set of its repository it may be handed to offers room
     /// ([`FakeGithub::offers_room`]): GitHub's next look hands it out.
     pub fn offers_room_for(&self, request_id: i64) -> bool {
         let st = self.lock();
         st.jobs
             .iter()
             .find(|j| j.request_id == request_id)
-            .is_some_and(|j| j.state == JobState::Available && st.offers_room(&j.repo))
+            .is_some_and(|j| j.state == JobState::Available && st.offers_room_to(&j.repo, &j.labels))
+    }
+
+    /// Whether a scale set of `repo` that a job of `labels` may be handed to offers room: GitHub hands such a job
+    /// out at once when it is queued. [`FakeGithub::offers_room`] may hold through another set's polls alone.
+    pub fn offers_room_to(&self, repo: &str, labels: &[&str]) -> bool {
+        let labels: Vec<String> = labels.iter().map(|label| label.to_lowercase()).collect();
+        self.lock().offers_room_to(repo, &labels)
     }
 
     /// How often a job was handed to a scale set: once per job, and once more for each take-back that was handed out

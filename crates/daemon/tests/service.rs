@@ -454,9 +454,14 @@ impl Rig {
 
     /// Queues a job once the Mac's last two polls offered room, so GitHub hands it over at once.
     async fn queue(&self) -> i64 {
-        self.settles("the Mac to offer room", || self.github.offers_room(REPO))
-            .await;
-        self.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build")
+        // GitHub hands a job out when it is queued, and then only at its own looks: the set it may go to must offer
+        // room first, not only another set of the repository, such as its deploy sets.
+        let labels = ["self-hosted", "cf-2g"];
+        self.settles("the Mac to offer room", || {
+            self.github.offers_room_to(REPO, &labels)
+        })
+        .await;
+        self.github.queue_job(REPO, &labels, "build")
     }
 
     /// The Actions runners whose machine stands.
@@ -2717,14 +2722,19 @@ async fn machines_kept_for_deploys_keep_a_cf_2g_out_and_the_reports_say_so() {
         }]
     );
 
+    // The kept machine is room the deploy set alone offers: GitHub would hand a cf-2g job queued now to nobody.
+    rig.settles("room for deploys alone", || {
+        rig.github.offers_room(REPO) && !rig.github.offers_room_to(REPO, &["self-hosted", "cf-2g"])
+    })
+    .await;
+
     // A deploy comes: it takes the kept machine, and nothing is left for anyone.
     let deploy = rig.github.queue_job(REPO, &["cf-deploy"], "deploy");
-    // Its set goes before the others once the Runner read that a deploy is queued; GitHub hands it over at its next
-    // look.
-    rig.service.look_at_queue().await;
-    rig.settles("room for the deploy", || rig.github.offers_room_for(deploy))
-        .await;
-    rig.github.github_looks();
+    // Its set offers the kept machine, so GitHub hands it over as it is queued.
+    assert!(matches!(
+        rig.github.job_state(deploy),
+        Some(JobState::Acquired(_))
+    ));
     rig.settles("a machine for the deploy", || rig.standing().len() == 2)
         .await;
     let runner = rig
