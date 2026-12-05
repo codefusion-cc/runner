@@ -177,6 +177,8 @@ pub struct Logged {
     pub admin: bool,
     /// Whether the request said it came from the fake console ([`CONSOLE_MARK`]).
     pub from_console: bool,
+    /// The `If-None-Match` header: the ETag of an answer the caller already has.
+    pub if_none_match: Option<String>,
 }
 
 /// The header the fake console sends with each of its own requests, so a test can tell them from the Runner's.
@@ -1160,6 +1162,7 @@ impl FakeGithub {
                 last_message_id: req.query("lastMessageId").map(String::from),
                 admin,
                 from_console: req.header(CONSOLE_MARK).is_some(),
+                if_none_match: req.header("if-none-match").map(String::from),
             });
             st.hooks
                 .iter()
@@ -1246,14 +1249,20 @@ impl FakeGithub {
             }),
             ("GET", ["repos", owner, repo, "contents", ".github", "workflows"]) => {
                 let name = format!("{owner}/{repo}");
-                self.with_installation(&req, |st| match st.repos.get(&name) {
-                    Some(r) if !r.workflows.is_empty() => Reply::json(&Value::Array(
-                        r.workflows
-                            .iter()
-                            .map(|(file, content)| json!({"name": file, "type": "file", "sha": sha_of(content), "size": content.len()}))
-                            .collect(),
-                    )),
-                    _ => Reply::status_json(404, &json!({"message": "Not Found"})),
+                // With an ETag, and 304 to a request that names it, as GitHub does.
+                self.with_installation(&req, |st| {
+                    let listing = st.repos.get(&name).filter(|r| !r.workflows.is_empty()).map(|r| {
+                        Value::Array(
+                            r.workflows
+                                .iter()
+                                .map(|(file, content)| json!({"name": file, "type": "file", "sha": sha_of(content), "size": content.len()}))
+                                .collect(),
+                        )
+                    });
+                    match listing {
+                        Some(listing) => st.conditional(&req, &listing),
+                        None => Reply::status_json(404, &json!({"message": "Not Found"})),
+                    }
                 })
             }
             ("GET", ["repos", owner, repo, "git", "blobs", sha]) => {
@@ -1277,16 +1286,19 @@ impl FakeGithub {
             }
             ("GET", ["repos", owner, repo, "actions", "variables"]) => {
                 let name = format!("{owner}/{repo}");
-                self.with_installation(&req, |st| match st.repos.get(&name) {
-                    Some(r) => {
-                        let vars: Vec<Value> = r.variables.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
-                        Reply::json(&json!({"total_count": vars.len(), "variables": vars}))
+                self.with_installation(&req, |st| {
+                    let vars: Option<Vec<Value>> = st
+                        .repos
+                        .get(&name)
+                        .map(|r| r.variables.iter().map(|(k, v)| json!({"name": k, "value": v})).collect());
+                    match vars {
+                        Some(vars) => st.conditional(&req, &json!({"total_count": vars.len(), "variables": vars})),
+                        None => Reply::status_json(404, &json!({"message": "Not Found"})),
                     }
-                    None => Reply::status_json(404, &json!({"message": "Not Found"})),
                 })
             }
             ("GET", ["repos", _, _, "actions", "organization-variables"]) => {
-                self.with_installation(&req, |_| Reply::json(&json!({"total_count": 0, "variables": []})))
+                self.with_installation(&req, |st| st.conditional(&req, &json!({"total_count": 0, "variables": []})))
             }
             // The REST view of workflow runs and their jobs, newest first, one page; each answer carries an ETag, and a
             // request that names it in If-None-Match is answered 304 with no body, as GitHub does.

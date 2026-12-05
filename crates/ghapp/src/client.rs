@@ -238,6 +238,31 @@ fn etag_of(response: &Response) -> String {
 /// A repository's workflow file contents by blob hash.
 type Blobs = HashMap<String, Arc<Vec<u8>>>;
 
+/// A file in a listing of `.github/workflows`.
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    sha: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// What a repository's workflows last read as: the listing of its folder with the ETag to ask for it again (none when
+/// GitHub sent no tag), and each file's content by blob hash.
+#[derive(Clone, Default)]
+struct Workflows {
+    listing: Option<(String, Arc<Vec<Entry>>)>,
+    blobs: Blobs,
+}
+
+/// A page of a listing of variables, and the address of the next page when there is one.
+struct VariablesPage {
+    variables: Vec<(String, String)>,
+    next: Option<String>,
+}
+
 /// What a repository's queue last read as: what is needed to ask GitHub whether it changed, and what it was.
 #[derive(Default)]
 struct QueueCache {
@@ -259,15 +284,17 @@ struct RunJobs {
 struct Inner {
     rest: Rest,
     source: Arc<dyn TokenSource>,
-    /// Each repository's current workflow files by blob hash.
-    blobs: Mutex<HashMap<String, Blobs>>,
+    /// What each repository's workflows last read as.
+    workflows: Mutex<HashMap<String, Workflows>>,
+    /// Each listing of variables by path, as last read with its ETag, when it was one page.
+    variables: Mutex<HashMap<String, (String, Arc<VariablesPage>)>>,
     /// What each repository's queue last read as.
     queue: Mutex<HashMap<String, QueueCache>>,
 }
 
 /// A GitHub App's REST client. Cheap to clone; safe to share. Its tokens come from a [`TokenSource`]: the CodeFusion
-/// Console. It keeps workflow files by their blob hash, so polling repositories
-/// costs little.
+/// Console. It keeps workflow files by their blob hash, and asks for the listings it reads again with the ETag of
+/// their last answer, so polling repositories costs little.
 #[derive(Clone)]
 pub struct GitHubApp {
     inner: Arc<Inner>,
@@ -288,7 +315,8 @@ impl GitHubApp {
             inner: Arc::new(Inner {
                 rest: Rest::new(api, http),
                 source,
-                blobs: Mutex::new(HashMap::new()),
+                workflows: Mutex::new(HashMap::new()),
+                variables: Mutex::new(HashMap::new()),
                 queue: Mutex::new(HashMap::new()),
             }),
         }
@@ -441,9 +469,11 @@ impl GitHubApp {
     }
 
     /// The workflow files on the repository's default branch by file name; none when it has no `.github/workflows`
-    /// folder. A file is fetched only when its content changed since the last call, and one over `max_file_bytes`
-    /// (what the reader of the files would refuse anyway) not at all. Any other failure is an error, not "no
-    /// workflows": that would drop the repository's Actions runners.
+    /// folder. The folder's listing is asked for with the ETag of its last answer, so an unchanged folder costs a
+    /// 304, which does not count against the rate limit. A file is fetched only when its content changed since the
+    /// last call, and one over `max_file_bytes` (what the reader of the files would refuse anyway) not at all. Any
+    /// other failure is an error, not "no workflows": that would drop the repository's Actions runners. A failure
+    /// leaves what was read before as it was, for the next call to ask with.
     pub async fn workflow_files(
         &self,
         installation: i64,
@@ -451,52 +481,40 @@ impl GitHubApp {
         max_file_bytes: u64,
     ) -> Result<BTreeMap<String, Vec<u8>>, Error> {
         #[derive(Deserialize)]
-        struct Entry {
-            name: String,
-            #[serde(rename = "type")]
-            kind: String,
-            sha: String,
-            #[serde(default)]
-            size: u64,
-        }
-        #[derive(Deserialize)]
         struct Blob {
             content: String,
             encoding: String,
         }
-        let listing = match self
-            .as_installation(
-                installation,
-                Some(repo),
-                Method::GET,
-                &format!("/repos/{repo}/contents/.github/workflows"),
-            )
+        let known = self
+            .inner
+            .workflows
+            .lock()
+            .expect("workflows")
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        let path = format!("/repos/{repo}/contents/.github/workflows");
+        let (tag, entries) = match self
+            .read_if(installation, repo, &path, known.listing.as_ref(), |listing| {
+                decode::<Vec<Entry>>("workflow listing", listing)
+            })
             .await
         {
-            Ok(r) => r,
+            Ok(read) => read,
             Err(Error::Status(s)) if s.status == 404 => {
-                self.inner.blobs.lock().expect("blobs").remove(repo);
+                self.inner.workflows.lock().expect("workflows").remove(repo);
                 return Ok(BTreeMap::new());
             }
             Err(e) => return Err(e),
         };
-        let entries: Vec<Entry> = decode("workflow listing", &listing)?;
-        let known = self
-            .inner
-            .blobs
-            .lock()
-            .expect("blobs")
-            .get(repo)
-            .cloned()
-            .unwrap_or_default();
         let mut files = BTreeMap::new();
         let mut current = HashMap::new();
-        for e in entries {
+        for e in entries.iter() {
             let yaml = e.name.ends_with(".yml") || e.name.ends_with(".yaml");
             if e.kind != "file" || !yaml || e.size > max_file_bytes {
                 continue;
             }
-            let content = match known.get(&e.sha) {
+            let content = match known.blobs.get(&e.sha) {
                 Some(c) => c.clone(),
                 None => {
                     let response = self
@@ -527,20 +545,54 @@ impl GitHubApp {
                 }
             };
             current.insert(e.sha.clone(), content.clone());
-            files.insert(e.name, content.as_ref().clone());
+            files.insert(e.name.clone(), content.as_ref().clone());
         }
-        self.inner
-            .blobs
-            .lock()
-            .expect("blobs")
-            .insert(repo.to_string(), current);
+        self.inner.workflows.lock().expect("workflows").insert(
+            repo.to_string(),
+            Workflows {
+                listing: (!tag.is_empty()).then_some((tag, entries)),
+                blobs: current,
+            },
+        );
         Ok(files)
     }
 
     /// The repository's Actions variables, the organization's that reach it included. Needs the App's `Variables`
     /// permission: without it GitHub answers 403 (or 404), which comes back as the error so the caller can say
-    /// what is missing. Organization variables are best effort: a refusal there leaves them out.
+    /// what is missing. Organization variables are best effort: a refusal there leaves them out, but a rate limit
+    /// is no refusal and comes back as the error. Each listing of one page is asked for again with the ETag of its
+    /// last answer, so unchanged variables cost a 304.
     pub async fn variables(&self, installation: i64, repo: &str) -> Result<BTreeMap<String, String>, Error> {
+        let mut vars = BTreeMap::new();
+        for (path, required) in [
+            (
+                format!("/repos/{repo}/actions/organization-variables?per_page=30"),
+                false,
+            ),
+            (format!("/repos/{repo}/actions/variables?per_page=30"), true),
+        ] {
+            let listed = match self.variables_at(installation, repo, &path).await {
+                Ok(listed) => listed,
+                Err(Error::Status(s))
+                    if !required && (s.status == 403 || s.status == 404) && !s.is_rate_limited() =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            vars.extend(listed);
+        }
+        Ok(vars)
+    }
+
+    /// Every variable of one listing. A listing of one page is kept with its ETag and asked for with it again; one of
+    /// more pages is read whole each time, since a later page may change while the first does not.
+    async fn variables_at(
+        &self,
+        installation: i64,
+        repo: &str,
+        path: &str,
+    ) -> Result<Vec<(String, String)>, Error> {
         #[derive(Deserialize)]
         struct Variable {
             name: String,
@@ -550,26 +602,40 @@ impl GitHubApp {
         struct Page {
             variables: Vec<Variable>,
         }
-        let mut vars = BTreeMap::new();
-        for (path, required) in [
-            (
-                format!("/repos/{repo}/actions/organization-variables?per_page=30"),
-                false,
-            ),
-            (format!("/repos/{repo}/actions/variables?per_page=30"), true),
-        ] {
-            let pages = match self.pages(installation, Some(repo), &path).await {
-                Ok(pages) => pages,
-                Err(Error::Status(s)) if !required && (s.status == 403 || s.status == 404) => continue,
-                Err(e) => return Err(e),
+        let read = |response: &Response| -> Result<Vec<(String, String)>, Error> {
+            Ok(decode::<Page>("variables", response)?
+                .variables
+                .into_iter()
+                .map(|v| (v.name, v.value))
+                .collect())
+        };
+        let known = self.inner.variables.lock().expect("variables").get(path).cloned();
+        let (tag, first) = self
+            .read_if(installation, repo, path, known.as_ref(), |response| {
+                Ok(VariablesPage {
+                    variables: read(response)?,
+                    next: self.inner.rest.next_page(response),
+                })
+            })
+            .await?;
+        let mut all = first.variables.clone();
+        let cache = |kept: Option<(String, Arc<VariablesPage>)>| {
+            let mut variables = self.inner.variables.lock().expect("variables");
+            match kept {
+                Some(kept) => variables.insert(path.to_string(), kept),
+                None => variables.remove(path),
             };
-            for page in &pages {
-                for v in decode::<Page>("variables", page)?.variables {
-                    vars.insert(v.name, v.value);
+        };
+        match first.next.clone() {
+            Some(next) => {
+                cache(None);
+                for page in self.pages(installation, Some(repo), &next).await? {
+                    all.extend(read(&page)?);
                 }
             }
+            None => cache((!tag.is_empty()).then_some((tag, first))),
         }
-        Ok(vars)
+        Ok(all)
     }
 
     /// The jobs of a repository GitHub has not finished, from its queued and running workflow runs, of the label
@@ -681,13 +747,29 @@ impl GitHubApp {
         path: &str,
         last: &QueueCache,
     ) -> Result<(String, Arc<Listing>), Error> {
-        let known = last.listings.get(path);
-        match self
-            .get_if(installation, repo, path, known.map(|(tag, _)| tag.as_str()))
-            .await?
-        {
-            Some(response) => Ok((etag_of(&response), Arc::new(read_runs(repo, &response)?))),
-            None => Ok(known.cloned().expect("a 304 answers a known ETag")),
+        self.read_if(installation, repo, path, last.listings.get(path), |response| {
+            read_runs(repo, response)
+        })
+        .await
+    }
+
+    /// A GET whose answer is kept with its ETag: GitHub's answer as `read` reads it with its ETag (empty when it has
+    /// none), or `known` when GitHub says it is unchanged since. An error changes nothing the caller keeps.
+    async fn read_if<T>(
+        &self,
+        installation: i64,
+        repo: &str,
+        path: &str,
+        known: Option<&(String, Arc<T>)>,
+        read: impl FnOnce(&Response) -> Result<T, Error>,
+    ) -> Result<(String, Arc<T>), Error> {
+        let etag = known.map(|(tag, _)| tag.as_str()).filter(|tag| !tag.is_empty());
+        match self.get_if(installation, repo, path, etag).await? {
+            Some(response) => Ok((etag_of(&response), Arc::new(read(&response)?))),
+            None => {
+                let (tag, read) = known.expect("a 304 answers a known ETag");
+                Ok((tag.clone(), read.clone()))
+            }
         }
     }
 

@@ -415,6 +415,137 @@ async fn variables_are_read_and_a_missing_permission_is_said() {
     assert_eq!(h.app.variables(1, "org/app").await.unwrap().len(), 2);
 }
 
+/// The `If-None-Match` each request whose `METHOD path` contains `needle` named, in order.
+fn tags_sent(h: &Harness, needle: &str) -> Vec<Option<String>> {
+    h.fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.line.contains(needle))
+        .map(|r| r.if_none_match)
+        .collect()
+}
+
+// added: the workflows' listing is asked for with its ETag: a 304 answers with what was read, a change replaces it,
+// and a failure keeps it for the next ask without serving it as GitHub's answer.
+#[tokio::test]
+async fn the_workflow_listing_is_asked_for_with_its_etag_and_a_failure_keeps_it() {
+    let h = harness().await;
+    let listing = "contents/.github/workflows";
+    h.fake.set_workflow("org/app", "ci.yml", "jobs: {}\n");
+    let first = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(first["ci.yml"], b"jobs: {}\n");
+    assert_eq!(h.fake.not_modified(), 0);
+
+    let again = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(h.fake.not_modified(), 1, "answered 304");
+    let tags = tags_sent(&h, listing);
+    assert_eq!(tags.len(), 2);
+    assert_eq!(tags[0], None);
+    let tag = tags[1].clone().expect("asked with the ETag");
+    assert_eq!(h.fake.count("git/blobs"), 1);
+
+    // A change: a new answer, which replaces the one kept.
+    h.fake.set_workflow("org/app", "ci.yml", "jobs: {changed: {}}\n");
+    let changed = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(changed["ci.yml"], b"jobs: {changed: {}}\n");
+    assert_eq!(h.fake.not_modified(), 1);
+    assert_eq!(h.fake.count("git/blobs"), 2);
+    let replaced = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(replaced, changed);
+    let tags = tags_sent(&h, listing);
+    let new_tag = tags[3].clone().expect("asked with the new ETag");
+    assert_ne!(new_tag, tag);
+    assert_eq!(h.fake.not_modified(), 2);
+
+    // A 500 is an error, not what was read before; what was read stays for the next ask.
+    h.fake.fail(listing, Reply::text(500, "boom"), 3);
+    let err = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap_err();
+    assert_eq!(err.status(), Some(500));
+    let after = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(after, changed);
+    assert_eq!(tags_sent(&h, listing).last().cloned().flatten(), Some(new_tag));
+    assert_eq!(h.fake.not_modified(), 3, "the kept answer was asked for again");
+    assert_eq!(h.fake.count("git/blobs"), 2, "no file fetched again");
+
+    // A rate limit likewise.
+    h.fake.fail(
+        listing,
+        Reply::status_json(403, &serde_json::json!({"message": "API rate limit exceeded"}))
+            .with_header("x-ratelimit-remaining", "0"),
+        1,
+    );
+    let err = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap_err();
+    assert!(matches!(&err, Error::Status(s) if s.is_rate_limited()), "{err}");
+    assert_eq!(
+        h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap(),
+        changed
+    );
+    assert_eq!(h.fake.not_modified(), 4);
+}
+
+// added: each listing of variables is asked for with its ETag, as the workflows' listing is.
+#[tokio::test]
+async fn variables_are_asked_for_with_their_etag_and_a_failure_keeps_them() {
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    let first = h.app.variables(1, "org/app").await.unwrap();
+    assert_eq!(first.get("CI_RUNNER").map(String::as_str), Some("cf-4g"));
+    assert_eq!(h.app.variables(1, "org/app").await.unwrap(), first);
+    assert_eq!(h.fake.not_modified(), 2, "both listings answered 304");
+    for needle in ["/actions/variables", "/actions/organization-variables"] {
+        let tags = tags_sent(&h, needle);
+        assert_eq!(tags.len(), 2, "{needle}");
+        assert!(tags[0].is_none() && tags[1].is_some(), "{needle}: {tags:?}");
+    }
+
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-8g");
+    let changed = h.app.variables(1, "org/app").await.unwrap();
+    assert_eq!(changed.get("CI_RUNNER").map(String::as_str), Some("cf-8g"));
+    assert_eq!(h.fake.not_modified(), 3, "only the organization's unchanged");
+
+    h.fake.fail(
+        "GET /repos/org/app/actions/variables",
+        Reply::text(503, "busy"),
+        3,
+    );
+    assert_eq!(
+        h.app.variables(1, "org/app").await.unwrap_err().status(),
+        Some(503)
+    );
+    assert_eq!(h.app.variables(1, "org/app").await.unwrap(), changed);
+    assert_eq!(h.fake.not_modified(), 6, "the kept answers were asked for again");
+}
+
+// added: the organization's variables refused for the rate limit are no refusal to leave out: the caller hears it.
+#[tokio::test]
+async fn organization_variables_refused_for_the_rate_limit_are_an_error() {
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    // The first is waited out and asked again until the tries run out; the others ask for too long a wait.
+    for (limited, asked) in [
+        (
+            Reply::status_json(403, &serde_json::json!({"message": "API rate limit exceeded"}))
+                .with_header("x-ratelimit-remaining", "0")
+                .with_header("x-ratelimit-reset", "1"),
+            3,
+        ),
+        (
+            Reply::status_json(403, &serde_json::json!({"message": "secondary"}))
+                .with_header("retry-after", "600"),
+            1,
+        ),
+        (Reply::text(429, "slow down").with_header("retry-after", "600"), 1),
+    ] {
+        h.fake.fail("organization-variables", limited, asked);
+        let err = h.app.variables(1, "org/app").await.unwrap_err();
+        assert!(matches!(&err, Error::Status(s) if s.is_rate_limited()), "{err}");
+    }
+    // A refusal is still left out.
+    h.fake.fail("organization-variables", Reply::text(404, "no"), 1);
+    assert_eq!(h.app.variables(1, "org/app").await.unwrap().len(), 1);
+}
+
 // added: 5xx is tried again, a refusal is not
 #[tokio::test]
 async fn server_errors_are_tried_again_and_refusals_are_not() {
