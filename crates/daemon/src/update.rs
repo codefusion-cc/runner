@@ -8,6 +8,7 @@
 //! one before when it does not stay up ([`at_start`]); the one before, started again, tells the console the update
 //! failed.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -102,40 +103,140 @@ pub fn commit_from_args(args: Option<&serde_json::Value>) -> Result<String, Stri
     }
 }
 
-/// The Runner's settings file, which it reads when it starts: new settings take effect when it starts again.
+/// The Runner's settings: the host's file, which it reads when it starts, and the console's changes on top of it,
+/// kept in a file of their own in the state folder.
 pub trait SettingsFile: Send + Sync {
-    /// What the file says now, against what the Runner started with. Reads the file; quick, but not async.
+    /// What the files say now, against what the Runner runs with. Reads them; quick, but not async.
     fn look(&self) -> SettingsLook;
 
-    /// Writes `change` into the file, when a Runner could start on what it makes of it, and says whether that
-    /// changed the file; else changes nothing and says why. Quick, but not async.
-    fn change(&self, change: &SettingsChange) -> Result<bool, String>;
+    /// Takes `change` into the console's file when a Runner could start on the host's file with the console's changes
+    /// on top, and says how it applies; else changes nothing and says why. Quick, but not async.
+    fn change(&self, change: &SettingsChange) -> Result<Changed, String>;
+
+    /// Where each setting the console can set comes from, for the report. Nothing by default.
+    fn said(&self) -> SettingsSaid {
+        SettingsSaid::default()
+    }
 }
 
-/// What the console's `settings` command changes in the settings file. Each field is `None` when the command leaves
-/// it as it is, and `Some(None)` when it puts it back to the default. Whether a value is one a Runner starts on is
-/// the file's to say ([`SettingsFile::change`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SettingsChange {
-    /// The most jobs at once (`maxJobs`).
-    pub max_jobs: Option<Option<u32>>,
-    /// Minutes without the person before a workstation takes jobs (`idleMinutes`).
-    pub idle_minutes: Option<Option<u32>>,
-    /// The memory the host keeps for itself, in percent (`minFreeMemoryPercent`).
-    pub min_free_memory_percent: Option<Option<u32>>,
-    /// The longest a job may run, in minutes (`maxJobHours`, in hours).
-    pub deadline_minutes: Option<Option<u64>>,
-    /// The host labels the host has (`labels`); `Some(None)` for its system's.
-    pub labels: Option<Option<Vec<String>>>,
-    /// The host labels it is kept for (`onlyLabels`); `Some(None)` for none.
-    pub only_labels: Option<Option<Vec<String>>>,
-    /// The `owner/name` repositories it serves (`repos`); `Some(None)` for every private one the App sees.
-    pub repos: Option<Option<Vec<String>>>,
+/// How a change the settings took applies.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Changed {
+    /// The Runner runs with these settings already.
+    Unchanged,
+    /// At once: these are the budget's numbers from now on. Machines that run keep what they were granted.
+    Live(Box<cf_budget::Settings>),
+    /// When the Runner starts again: a setting that only a start takes up changed.
+    AtStart,
 }
+
+/// Where the settings the console can set come from, by their names at the console.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsSaid {
+    /// `console`, `host` (the host's settings file) or `default`, for each setting.
+    pub sources: BTreeMap<String, String>,
+    /// What the host's file says of each setting the console sets, `null` for the default.
+    pub host_values: BTreeMap<String, serde_json::Value>,
+    /// Why the console's settings are not applied, when they are kept aside.
+    pub not_applied: Option<String>,
+}
+
+/// A setting the console's `settings` command changes: its name there, its key in the settings files, whether a
+/// running Runner takes it up at once, and how the command's value is read into the file's.
+pub struct Setting {
+    /// The name in the console's command and in the report.
+    pub console: &'static str,
+    /// The key in the host's settings file and in the console's.
+    pub file: &'static str,
+    /// Taken up at once: a number of the budget. Otherwise the Runner starts again on it.
+    pub live: bool,
+    read: fn(&serde_json::Value) -> Result<serde_json::Value, String>,
+}
+
+/// Every setting the console can set. A new one is a line here and, when it is a new kind of value, a reader.
+pub const SETTINGS: &[Setting] = &[
+    Setting {
+        console: "maxJobs",
+        file: "max_jobs",
+        live: true,
+        read: |v| whole(v, "jobs at once: a whole number"),
+    },
+    Setting {
+        console: "idleMinutes",
+        file: "idle_minutes",
+        live: true,
+        read: |v| whole(v, "idle minutes: a whole number"),
+    },
+    Setting {
+        console: "minFreeMemoryPercent",
+        file: "min_free_memory_percent",
+        live: true,
+        read: |v| whole(v, "the memory kept free: a whole number"),
+    },
+    Setting {
+        console: "maxJobHours",
+        file: "deadline_minutes",
+        live: false,
+        read: |v| scaled(v, 60.0, "the longest job: hours in whole minutes").map(Into::into),
+    },
+    Setting {
+        console: "labels",
+        file: "labels",
+        live: false,
+        read: |v| names(v, "labels: a list of host labels"),
+    },
+    Setting {
+        console: "onlyLabels",
+        file: "only_labels",
+        live: false,
+        read: |v| names(v, "only labels: a list of host labels"),
+    },
+    Setting {
+        console: "repos",
+        file: "repos",
+        live: false,
+        read: |v| names(v, "repositories: a list of owner/name"),
+    },
+    Setting {
+        console: "ciMemoryGb",
+        file: "ci_memory_gb",
+        live: true,
+        read: gb,
+    },
+    Setting {
+        console: "ciCpus",
+        file: "ci_cpus",
+        live: true,
+        read: |v| whole(v, "CPUs for CI: a whole number"),
+    },
+    Setting {
+        console: "vcpus",
+        file: "vcpus",
+        live: true,
+        read: vcpus,
+    },
+    Setting {
+        console: "cpuOvercommitPercent",
+        file: "cpu_overcommit_percent",
+        live: true,
+        read: |v| whole(v, "CPU overcommit: a whole percent"),
+    },
+];
+
+/// The setting the console calls `name`.
+pub fn setting(name: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|setting| setting.console == name)
+}
+
+/// What the console's `settings` command changes: by each setting's key in the settings files, its new value, or
+/// `None` to put it back to the host's. A setting left out stays as it is. Whether a value is one a Runner starts on
+/// is the files' to say ([`SettingsFile::change`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsChange(BTreeMap<&'static str, Option<serde_json::Value>>);
 
 impl SettingsChange {
-    /// The change the console's command asks for, or why it is none: an object of the console's keys, each a
-    /// number or `null`. The cf-runners manager's settings that mean nothing here are refused by name.
+    /// The change the console's command asks for, or why it is none: an object of the console's names, each a value
+    /// or `null`. The cf-runners manager's settings that mean nothing here are refused by name, and so is any other.
     pub fn from_args(args: Option<&serde_json::Value>) -> Result<SettingsChange, String> {
         let Some(serde_json::Value::Object(args)) = args else {
             return Err("the command names no settings".into());
@@ -145,40 +246,43 @@ impl SettingsChange {
         }
         let mut change = SettingsChange::default();
         for (key, value) in args {
-            match key.as_str() {
-                "maxJobs" => change.max_jobs = Some(whole(value, "jobs at once: a whole number")?),
-                "idleMinutes" => change.idle_minutes = Some(whole(value, "idle minutes: a whole number")?),
-                "minFreeMemoryPercent" => {
-                    change.min_free_memory_percent =
-                        Some(whole(value, "the memory kept free: a whole number")?);
-                }
-                "maxJobHours" => {
-                    change.deadline_minutes =
-                        Some(scaled(value, 60.0, "the longest job: hours in whole minutes")?.map(u64::from));
-                }
-                "labels" => change.labels = Some(names(value, "labels: a list of host labels")?),
-                "onlyLabels" => {
-                    change.only_labels = Some(names(value, "only labels: a list of host labels")?);
-                }
-                "repos" => change.repos = Some(names(value, "repositories: a list of owner/name")?),
-                "jobMemoryGb" => {
-                    return Err(
-                        "memory per job: each job gets the memory its label names, cf-2g to cf-8g".into(),
-                    );
-                }
-                "jobCpus" => {
-                    return Err("CPUs per job: each job gets the CPUs of its machine's size".into());
-                }
-                "maxLoadPerCpu" => {
-                    return Err(
+            let Some(setting) = setting(key) else {
+                return Err(match key.as_str() {
+                    "jobMemoryGb" => {
+                        "memory per job: each job gets the memory its label names, cf-2g to cf-8g".into()
+                    }
+                    "jobCpus" => "CPUs per job: each job gets the CPUs of its machine's size".into(),
+                    "maxLoadPerCpu" => {
                         "load per CPU: the Runner starts jobs by the memory and CPUs they get, not by load"
-                            .into(),
-                    );
-                }
-                other => return Err(format!("`{}` is no setting of the Runner", key_said(other))),
-            }
+                            .into()
+                    }
+                    other => format!("`{}` is no setting of the Runner", key_said(other)),
+                });
+            };
+            let value = if value.is_null() {
+                None
+            } else {
+                Some((setting.read)(value)?)
+            };
+            change.0.insert(setting.file, value);
         }
         Ok(change)
+    }
+
+    /// A change of these settings, by their keys in the files; for tests and for callers that know the keys.
+    pub fn of(values: impl IntoIterator<Item = (&'static str, Option<serde_json::Value>)>) -> SettingsChange {
+        SettingsChange(values.into_iter().collect())
+    }
+
+    /// The settings it changes, by their keys in the files, with their new values or `None` for the host's.
+    pub fn values(&self) -> impl Iterator<Item = (&'static str, Option<&serde_json::Value>)> {
+        self.0.iter().map(|(key, value)| (*key, value.as_ref()))
+    }
+
+    /// The new value of the setting with this key in the files: `None` when the change leaves it, `Some(None)` when
+    /// it puts it back to the host's.
+    pub fn get(&self, file: &str) -> Option<Option<&serde_json::Value>> {
+        self.0.get(file).map(Option::as_ref)
     }
 }
 
@@ -190,46 +294,69 @@ fn key_said(key: &str) -> String {
 /// The most names one list setting carries; the settings file checks each name.
 const NAMES_MAX: usize = 100;
 
-/// A list of names of a setting, or `None` for `null`; else `wrong`. Whether each name is one the Runner takes is the
-/// settings file's to say.
-fn names(value: &serde_json::Value, wrong: &str) -> Result<Option<Vec<String>>, String> {
-    if value.is_null() {
-        return Ok(None);
-    }
+/// The most sizes `vcpus` names; the settings file checks each label.
+const SIZES_MAX: usize = 8;
+
+/// A list of names of a setting; else `wrong`. Whether each name is one the Runner takes is the settings file's to say.
+fn names(value: &serde_json::Value, wrong: &str) -> Result<serde_json::Value, String> {
     let list = value
         .as_array()
         .filter(|list| list.len() <= NAMES_MAX)
         .ok_or_else(|| wrong.to_string())?;
-    list.iter()
-        .map(|name| {
-            name.as_str()
-                .filter(|name| name.len() <= 200)
-                .map(str::to_string)
-                .ok_or_else(|| wrong.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
-}
-
-/// A whole number of a setting, or `None` for `null`; else `wrong`.
-fn whole(value: &serde_json::Value, wrong: &str) -> Result<Option<u32>, String> {
-    scaled(value, 1.0, wrong)
-}
-
-/// A number of a setting times `scale`, which must come out whole (within what a float of the console's carries),
-/// or `None` for `null`; else `wrong`.
-fn scaled(value: &serde_json::Value, scale: f64, wrong: &str) -> Result<Option<u32>, String> {
-    if value.is_null() {
-        return Ok(None);
+    if list
+        .iter()
+        .all(|name| name.as_str().is_some_and(|name| name.len() <= 200))
+    {
+        Ok(value.clone())
+    } else {
+        Err(wrong.into())
     }
+}
+
+/// A whole number of a setting; else `wrong`.
+fn whole(value: &serde_json::Value, wrong: &str) -> Result<serde_json::Value, String> {
+    scaled(value, 1.0, wrong).map(Into::into)
+}
+
+/// A number of a setting times `scale`, which must come out whole (within what a float of the console's carries);
+/// else `wrong`.
+fn scaled(value: &serde_json::Value, scale: f64, wrong: &str) -> Result<u32, String> {
     value
         .as_f64()
         .map(|number| number * scale)
         .filter(|number| {
             (0.0..=f64::from(u32::MAX)).contains(number) && (number - number.round()).abs() < 1e-6
         })
-        .map(|number| Some(number.round() as u32))
+        .map(|number| number.round() as u32)
         .ok_or_else(|| wrong.to_string())
+}
+
+/// Memory in GB, as the file takes it: a number, which the file bounds.
+fn gb(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    value
+        .as_f64()
+        .filter(|gb| gb.is_finite() && *gb >= 0.0)
+        .map(|_| value.clone())
+        .ok_or_else(|| "memory for CI: a number of GB".to_string())
+}
+
+/// The vCPUs of sizes by their labels: an object of whole numbers. Whether each label is a size is the file's to say.
+fn vcpus(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let wrong = "vCPUs per size: an object of size labels and whole numbers";
+    let sizes = value
+        .as_object()
+        .filter(|sizes| sizes.len() <= SIZES_MAX)
+        .ok_or_else(|| wrong.to_string())?;
+    sizes
+        .iter()
+        .map(|(label, vcpus)| {
+            if label.len() > 40 {
+                return Err(wrong.to_string());
+            }
+            Ok((label.clone(), whole(vcpus, wrong)?))
+        })
+        .collect::<Result<serde_json::Map<_, _>, _>>()
+        .map(serde_json::Value::Object)
 }
 
 /// What a settings file says now.

@@ -10,7 +10,10 @@ use std::time::Duration;
 use cf_budget::{Budget, DiskShort, Host as _, HostFacts, HostReading, Settings, Size, admit};
 use cf_console_client::ConsoleTokens;
 use cf_daemon::names::ServePolicy;
-use cf_daemon::update::{STAYS_UP, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, UpdateFile};
+use cf_daemon::update::{
+    Changed, SETTINGS, STAYS_UP, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, SettingsSaid,
+    UpdateFile,
+};
 use cf_daemon::{
     HostMachines, HostService, HostSetup, Lines, Platform, ROLL_AT, This, host_service, state_disk_bytes,
 };
@@ -20,6 +23,7 @@ use cf_secret::Secret;
 use crate::app_key::When;
 use crate::commands::VERSION;
 use crate::config::{Class, Config};
+use crate::console_settings;
 use crate::hidden::{self, NoLine};
 use crate::manager::ServiceManager;
 use crate::release_update::ReleaseUpdate;
@@ -171,93 +175,220 @@ fn startable(path: &Path) -> Result<Config, String> {
     let config = Config::load(path)?;
     #[cfg(target_os = "macos")]
     crate::config::check_beside_old_manager(&config, &home()?, &hostname())?;
-    let facts = This::host(Path::new("/"), &[])
-        .and_then(|host| host.facts())
-        .map_err(|error| format!("{}: {error}", This::SYSTEM))?;
-    budget_of(facts, &config, disks_of(&config))?;
+    budget_of(this_host()?, &config, disks_of(&config))?;
     installed_image(&config)?;
     app(&config)?;
     console(&config)?;
     Ok(config)
 }
 
-/// The Runner's settings file as it started with it, which the service looks at for changes.
+/// What this host is made of, for its budget.
+fn this_host() -> Result<HostFacts, String> {
+    This::host(Path::new("/"), &[])
+        .and_then(|host| host.facts())
+        .map_err(|error| format!("{}: {error}", This::SYSTEM))
+}
+
+/// The settings a Runner runs with when the console's `overrides` go over the host's file at `path`, and the budget's
+/// numbers of them; or why no Runner may start on them. The host's file must be one a Runner starts on by itself, the
+/// two together are checked as one file is ([`startable`]), and the console never gives CI more memory or CPUs than
+/// the host's ceiling ([`ceiling`]).
+fn startable_with(
+    path: &Path,
+    overrides: &console_settings::Overrides,
+) -> Result<(Config, Settings), String> {
+    let host = startable(path)?;
+    let facts = this_host()?;
+    let (host_settings, _) = budget_of(facts, &host, disks_of(&host))?;
+    if overrides.is_empty() {
+        return Ok((host, host_settings));
+    }
+    let said =
+        |error: &dyn std::fmt::Display| format!("{} with the console's settings: {error}", path.display());
+    let text = crate::config::read_settings(path)?;
+    let file: serde_json::Value = serde_json::from_str(&text).map_err(|error| said(&error))?;
+    let config = Config::parse(&console_settings::over(&file, overrides).to_string()).map_err(|error| {
+        // Name the console's setting the file cannot take, not a column of a text nobody wrote.
+        let key = overrides.iter().find_map(|(key, value)| {
+            let alone = std::iter::once((key.clone(), value.clone())).collect();
+            Config::parse(&console_settings::over(&file, &alone).to_string())
+                .is_err()
+                .then_some(key)
+        });
+        match key {
+            Some(key) => said(&format!(
+                "{key}: {}",
+                error.split(" at line ").next().unwrap_or_default()
+            )),
+            None => said(&error),
+        }
+    })?;
+    ceiling(&host, &host_settings, overrides).map_err(|error| said(&error))?;
+    let (settings, _) = budget_of(facts, &config, disks_of(&config)).map_err(|error| said(&error))?;
+    settings.check().map_err(|error| said(&error))?;
+    Ok((config, settings))
+}
+
+/// Whether the console's `overrides` stay within what the host lets CI take: its file's `console_limits`, else its
+/// own `ci_memory_gb` and `ci_cpus`, else what its budget gives CI by default (`host_settings`). Lower is always
+/// within.
+fn ceiling(
+    host: &Config,
+    host_settings: &Settings,
+    overrides: &console_settings::Overrides,
+) -> Result<(), String> {
+    let limits = host.console_limits.clone().unwrap_or_default();
+    if let Some(gb) = overrides
+        .get("ci_memory_gb")
+        .and_then(|gb| serde_json::from_value(gb.clone()).ok())
+    {
+        let ceiling = limits.ci_memory_gb.as_ref().or(host.ci_memory_gb.as_ref());
+        let most = crate::config::gb_bytes(ceiling)
+            .unwrap_or_else(|| host_settings.ci_bytes.unwrap_or(host_settings.away.cap_bytes));
+        if crate::config::gb_bytes(Some(&gb)).is_some_and(|bytes| bytes > most) {
+            return Err(format!(
+                "ci_memory_gb: the console may give CI at most {} GB here; `console_limits` in the host's file raises that",
+                (most as f64 / cf_budget::GIB as f64 * 100.0).floor() / 100.0
+            ));
+        }
+    }
+    if let Some(cpus) = overrides.get("ci_cpus").and_then(serde_json::Value::as_u64) {
+        let most = limits.ci_cpus.or(host.ci_cpus).unwrap_or(host_settings.away.cpus);
+        if cpus > u64::from(most) {
+            return Err(format!(
+                "ci_cpus: the console may give CI at most {most} CPUs here; `console_limits` in the host's file raises that"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The Runner's settings as it started with them, which the service looks at for changes, and the console's changes,
+/// which go into the console's own file in the state folder and never into the host's.
 struct ConfigFile {
     path: PathBuf,
     read: Vec<u8>,
+    /// The host's file as the Runner started with it, for where each setting comes from.
+    host: serde_json::Value,
     /// The state folder and the name the Runner started with, which only `install` changes: the service manager
     /// runs the program in that folder, and the machines, records and scale sets go by that name.
     started: (PathBuf, String),
+    /// The console's settings the Runner runs with.
+    console: std::sync::Mutex<InForce>,
+}
+
+/// The console's settings in force: their file's bytes (`None` without one), the settings, and why they are not
+/// applied when the Runner started on the host's file alone.
+#[derive(Debug, Default)]
+struct InForce {
+    bytes: Option<Vec<u8>>,
+    overrides: console_settings::Overrides,
+    not_applied: Option<String>,
+}
+
+impl ConfigFile {
+    fn state(&self) -> &Path {
+        &self.started.0
+    }
+
+    /// The settings a Runner starting now runs with: the host's file with the console's settings over it, or the
+    /// host's file alone when those are no longer ones it may start on, as a start does.
+    fn starts_on(&self) -> Result<Config, String> {
+        let overrides = console_settings::read(self.state())
+            .ok()
+            .flatten()
+            .map(|(overrides, _)| overrides);
+        let config = match overrides {
+            Some(overrides) => startable_with(&self.path, &overrides)
+                .map(|(config, _)| config)
+                .or_else(|_| startable(&self.path)),
+            None => startable(&self.path),
+        }?;
+        if (&config.state_dir, &config.machine) == (&self.started.0, &self.started.1) {
+            Ok(config)
+        } else {
+            Err("`state_dir` and `machine` change only with `uninstall` and `install`".into())
+        }
+    }
 }
 
 impl SettingsFile for ConfigFile {
     fn look(&self) -> SettingsLook {
-        match std::fs::read(&self.path) {
-            Ok(now) if now == self.read => SettingsLook::Same,
-            Ok(now) => match startable(&self.path) {
-                Ok(config) if (&config.state_dir, &config.machine) != (&self.started.0, &self.started.1) => {
-                    SettingsLook::Unusable {
-                        why: "`state_dir` and `machine` change only with `uninstall` and `install`".into(),
-                    }
-                }
-                Ok(_) => SettingsLook::Changed { id: version_of(&now) },
-                Err(why) => SettingsLook::Unusable { why },
+        let host = match std::fs::read(&self.path) {
+            Ok(host) => host,
+            Err(error) => {
+                return SettingsLook::Unusable {
+                    why: format!("{}: {error}", self.path.display()),
+                };
+            }
+        };
+        let console = std::fs::read(console_settings::path(self.state())).ok();
+        if host == self.read && console == self.console.lock().expect("console").bytes {
+            return SettingsLook::Same;
+        }
+        match self.starts_on() {
+            Ok(_) => SettingsLook::Changed {
+                id: version_of(&[host, console.unwrap_or_default()].concat()),
             },
-            Err(error) => SettingsLook::Unusable {
-                why: format!("{}: {error}", self.path.display()),
-            },
+            Err(why) => SettingsLook::Unusable { why },
         }
     }
 
-    /// Sets the console's keys in the file as it is now and keeps every other one; a key put back to its default
-    /// is taken out. The new text is checked as a Runner that starts would check it, in a file of its own beside
-    /// this one, which then takes this one's place in one step.
-    fn change(&self, change: &SettingsChange) -> Result<bool, String> {
-        // From the read to the write: the key's take-out changes the same file on a thread of its own.
+    /// Writes the console's settings with `change` made, when a Runner could start on the host's file with them over
+    /// it; else writes nothing and says why. Settings of the budget alone apply at once, any other when the Runner
+    /// starts again.
+    fn change(&self, change: &SettingsChange) -> Result<Changed, String> {
+        // One change at a time, from the read to the write.
         let _one = crate::app_key::one_change();
-        let said = |error: &dyn std::fmt::Display| format!("{}: {error}", self.path.display());
-        let text = std::fs::read_to_string(&self.path).map_err(|error| said(&error))?;
-        let was: serde_json::Value = serde_json::from_str(&text).map_err(|error| said(&error))?;
-        let mut file = was.clone();
-        let keys = file.as_object_mut().ok_or_else(|| said(&"no JSON object"))?;
-        let mut set = |key: &str, value: Option<Option<serde_json::Value>>| match value {
-            None => {}
-            Some(None) => {
-                keys.remove(key);
-            }
-            Some(Some(value)) => {
-                keys.insert(key.to_string(), value);
-            }
+        // A file that is unusable now gives way to a fresh one.
+        let (now, bytes) = match console_settings::read(self.state()) {
+            Ok(Some((overrides, bytes))) => (overrides, Some(bytes)),
+            Ok(None) | Err(_) => (console_settings::Overrides::new(), None),
         };
-        set("max_jobs", change.max_jobs.map(|v| v.map(Into::into)));
-        set("idle_minutes", change.idle_minutes.map(|v| v.map(Into::into)));
-        set(
-            "min_free_memory_percent",
-            change.min_free_memory_percent.map(|v| v.map(Into::into)),
-        );
-        set(
-            "deadline_minutes",
-            change.deadline_minutes.map(|v| v.map(Into::into)),
-        );
-        set("labels", change.labels.clone().map(|v| v.map(Into::into)));
-        set(
-            "only_labels",
-            change.only_labels.clone().map(|v| v.map(Into::into)),
-        );
-        set("repos", change.repos.clone().map(|v| v.map(Into::into)));
-        if file == was {
-            // Rewritten, the same settings would read as new ones, and the Runner would start again for nothing.
-            return Ok(false);
+        let next = console_settings::changed(&now, change);
+        if next == now && bytes.is_some() == !next.is_empty() {
+            return Ok(Changed::Unchanged);
         }
-        crate::app_key::write_settings(&self.path, &file, |next| {
-            let config = startable(next)?;
-            if (&config.state_dir, &config.machine) == (&self.started.0, &self.started.1) {
-                Ok(())
+        let (_, settings) = startable_with(&self.path, &next)?;
+        let live = SETTINGS
+            .iter()
+            .filter(|setting| now.get(setting.file) != next.get(setting.file))
+            .all(|setting| setting.live);
+        console_settings::write(self.state(), &next)?;
+        let mut force = self.console.lock().expect("console");
+        force.not_applied = None;
+        // A change that waits for a start is still under way, the console's or one in the host's file: the files stay
+        // other than what runs until then, and the budget's numbers come from them only at that start.
+        let host_as_started = std::fs::read(&self.path).is_ok_and(|host| host == self.read);
+        if live && host_as_started && force.bytes == bytes {
+            force.bytes = (!next.is_empty()).then(|| console_settings::text(&next));
+            force.overrides = next;
+            Ok(Changed::Live(Box::new(settings)))
+        } else {
+            Ok(Changed::AtStart)
+        }
+    }
+
+    fn said(&self) -> SettingsSaid {
+        let force = self.console.lock().expect("console");
+        let mut said = SettingsSaid {
+            not_applied: force.not_applied.clone(),
+            ..SettingsSaid::default()
+        };
+        for setting in SETTINGS {
+            let host = self.host.get(setting.file);
+            let source = if force.overrides.contains_key(setting.file) {
+                said.host_values
+                    .insert(setting.console.into(), host.cloned().unwrap_or_default());
+                "console"
+            } else if host.is_some() {
+                "host"
             } else {
-                Err("`state_dir` and `machine` change only with `uninstall` and `install`".into())
-            }
-        })?;
-        Ok(true)
+                "default"
+            };
+            said.sources.insert(setting.console.into(), source.into());
+        }
+        said
     }
 }
 
@@ -476,6 +607,7 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         config,
         settings,
         key_taken_out,
+        console_said,
         only: _only,
     } = start_on(config)?;
     let path_of_settings = settings.path.clone();
@@ -486,6 +618,9 @@ fn run_daemon(config: &Path) -> Result<(), String> {
     }
     if let Some(taken) = &key_taken_out {
         log_key_taken_out(taken);
+    }
+    if let Some(said) = &console_said {
+        tracing::warn!("{said}; the Runner runs on its settings file alone");
     }
     // Only the installed program replaces itself: one run from elsewhere would replace another.
     let updates = (program == config.program())
@@ -610,16 +745,20 @@ fn self_update(config: &Config) -> Option<Arc<dyn SelfUpdate>> {
         .or_else(checkout)
 }
 
-/// What a Runner starts on: its settings, as [`startable`] took them, what became of the App's key folder they named,
-/// and the state folder's lock, which it holds for as long as it runs.
+/// What a Runner starts on: its settings, as [`startable_with`] took them, what became of the App's key folder they
+/// named, what became of the console's settings, and the state folder's lock, which it holds for as long as it runs.
 struct Starting {
     config: Config,
     settings: ConfigFile,
     key_taken_out: Option<crate::app_key::TakenOut>,
+    /// What the log is told of the console's settings, when they are kept aside.
+    console_said: Option<String>,
     only: std::fs::File,
 }
 
-/// Reads the settings file at `path` as a Runner starts on it.
+/// Reads the settings file at `path` as a Runner starts on it, with the console's settings over it when a Runner may
+/// start on the two. The console's settings never keep it from starting: ones it may not start on are kept aside and
+/// it starts on the host's file alone, as if the console had set nothing.
 fn start_on(path: &Path) -> Result<Starting, String> {
     // The state folder's lock first: a Runner started beside one that runs changes nothing, the settings file
     // included, which the one that runs may be changing.
@@ -631,22 +770,67 @@ fn start_on(path: &Path) -> Result<Starting, String> {
     let key_taken_out = crate::app_key::take_out(path, When::KeyGone)?;
     // As read before it is checked: a change that comes meanwhile is one more start, not one missed.
     let read = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let config = startable(path)?;
-    if config.state_dir != named.state_dir {
+    let host = startable(path)?;
+    if host.state_dir != named.state_dir {
         return Err(format!(
             "{}: `state_dir` changed while the Runner started; start it again",
             path.display()
         ));
     }
+    let state = host.state_dir.clone();
+    let console = console_settings::read(&state).and_then(|read| match read {
+        None => Ok(None),
+        Some((overrides, bytes)) => {
+            startable_with(path, &overrides).map(|(config, _)| Some((config, overrides, bytes)))
+        }
+    });
+    let (config, force, console_said) = match console {
+        Ok(Some((config, overrides, bytes))) => (
+            config,
+            InForce {
+                bytes: Some(bytes),
+                overrides,
+                not_applied: None,
+            },
+            None,
+        ),
+        Ok(None) => (
+            host,
+            InForce {
+                not_applied: console_settings::set_aside_why(&state),
+                ..InForce::default()
+            },
+            None,
+        ),
+        Err(why) => {
+            let failed = console_settings::set_aside(&state, &why);
+            let said = format!(
+                "the console's settings are not applied and are kept as {}: {why}{}",
+                console_settings::SET_ASIDE,
+                failed.map_or(String::new(), |failed| format!(" ({failed})"))
+            );
+            (
+                host,
+                InForce {
+                    not_applied: Some(console_settings::why_said(&why)),
+                    ..InForce::default()
+                },
+                Some(said),
+            )
+        }
+    };
     let settings = ConfigFile {
         path: path.to_path_buf(),
+        host: serde_json::from_slice(&read).unwrap_or_default(),
         read,
         started: (config.state_dir.clone(), config.machine.clone()),
+        console: std::sync::Mutex::new(force),
     };
     Ok(Starting {
         config,
         settings,
         key_taken_out,
+        console_said,
         only,
     })
 }
@@ -1265,7 +1449,6 @@ pub fn uninstall(config: &Path, leave: bool, purge: bool) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cf_budget::Limits;
 
     /// `check` says where Linux jobs' disks go and how free their volume is, or why no Linux job would run, and makes
     /// nothing; the disk limits' line names both file systems. Without the setting, there is no such line and the
@@ -1446,11 +1629,12 @@ mod tests {
 
         /// The settings file of a Runner started on what the file holds now.
         fn file(&self) -> ConfigFile {
-            ConfigFile {
-                path: self.path.clone(),
-                read: std::fs::read(&self.path).expect("read"),
-                started: (self.state.clone(), "settings-test-vm".into()),
-            }
+            self.start().expect("a Runner starts on it").settings
+        }
+
+        /// A Runner started on what the files hold now, as `daemon` starts one.
+        fn start(&self) -> Result<Starting, String> {
+            start_on(&self.path)
         }
     }
 
@@ -1585,264 +1769,639 @@ mod tests {
         unusable(r#", "disk_stop_gb": -1"#, "disk_stop_gb: more than 0");
     }
 
-    /// The console's `settings` command, written by the Runner into its settings file: each setting is set or
-    /// taken out, everything else stays as it was, and a Runner started on the file runs with those limits.
+    /// A change of the console's settings, by the settings files' keys.
+    fn change(values: &[(&'static str, serde_json::Value)]) -> SettingsChange {
+        SettingsChange::of(
+            values
+                .iter()
+                .map(|(key, value)| (*key, (!value.is_null()).then(|| value.clone()))),
+        )
+    }
+
+    /// The console's file as it is now, `None` without one.
+    fn console_now(here: &Startable) -> Option<serde_json::Value> {
+        std::fs::read(console_settings::path(&here.state))
+            .ok()
+            .map(|bytes| serde_json::from_slice(&bytes).expect("JSON"))
+    }
+
+    /// The files of the state folder that are the console's.
+    fn console_files(here: &Startable) -> Vec<String> {
+        let mut files: Vec<String> = std::fs::read_dir(&here.state)
+            .expect("listed")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("console-settings"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The budget's numbers a Runner started on `config` runs with.
+    fn budget_for(config: &Config) -> Settings {
+        budget_of(this_host().expect("facts"), config, disks_of(config))
+            .expect("a budget")
+            .0
+    }
+
+    /// The console's settings go into their own file in the state folder, for this user alone, never into the host's;
+    /// a Runner started again runs with them, the budget's apply at once, and `null` puts the host's back.
     #[test]
-    fn a_settings_change_is_written_into_the_file_and_a_runner_started_on_it_has_those_limits() {
+    fn the_consoles_settings_go_into_their_own_file_apply_at_once_and_null_puts_the_hosts_back() {
+        use std::os::unix::fs::PermissionsExt as _;
         let here = Startable::new();
-        here.write(&here.text(
-            "2026.10.1",
-            r#", "docker_repos": ["org/app"], "deadline_minutes": 360"#,
-        ));
+        here.write(&here.text("2026.10.1", r#", "max_jobs": 3, "docker_repos": ["org/app"]"#));
+        let host = std::fs::read(&here.path).expect("read");
         let file = here.file();
-        let wrote = file
-            .change(&SettingsChange {
-                max_jobs: Some(Some(2)),
-                min_free_memory_percent: Some(Some(30)),
-                deadline_minutes: Some(Some(90)),
-                ..SettingsChange::default()
-            })
-            .expect("written");
-        assert!(wrote);
+        let applied = file
+            .change(&change(&[
+                ("max_jobs", 2.into()),
+                ("min_free_memory_percent", 30.into()),
+            ]))
+            .expect("taken");
+        let started = here.start().expect("a Runner starts on them");
+        assert_eq!(
+            (started.config.max_jobs, started.config.min_free_memory_percent),
+            (Some(2), Some(30))
+        );
+        assert_eq!(
+            started.config.docker_repos,
+            vec!["org/app".to_string()],
+            "the host's other settings stay"
+        );
+        assert_eq!(
+            applied,
+            Changed::Live(Box::new(budget_for(&started.config))),
+            "the numbers a start would have"
+        );
+        drop(started);
+        assert_eq!(
+            std::fs::read(&here.path).expect("read"),
+            host,
+            "the host's file is never written"
+        );
+        assert_eq!(
+            console_now(&here),
+            Some(serde_json::json!({"max_jobs": 2, "min_free_memory_percent": 30}))
+        );
+        let mode = std::fs::metadata(console_settings::path(&here.state))
+            .expect("there")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "only its owner reads it");
+        assert_eq!(
+            file.look(),
+            SettingsLook::Same,
+            "applied at once: no start is waited for"
+        );
+
+        let said = file.said();
+        assert_eq!(said.sources["maxJobs"], "console");
+        assert_eq!(said.sources["minFreeMemoryPercent"], "console");
+        assert_eq!(said.sources["idleMinutes"], "default");
+        assert_eq!(said.sources["repos"], "default");
+        assert_eq!(
+            said.sources.len(),
+            SETTINGS.len(),
+            "every setting the console can set"
+        );
+        assert_eq!(
+            said.host_values,
+            [
+                ("maxJobs".to_string(), serde_json::json!(3)),
+                ("minFreeMemoryPercent".to_string(), serde_json::Value::Null)
+            ]
+            .into(),
+            "the host's own, null for its default"
+        );
+        assert_eq!(said.not_applied, None);
+
+        let again = here.file();
+        assert_eq!(
+            again.change(&change(&[("max_jobs", 2.into())])),
+            Ok(Changed::Unchanged),
+            "the same again changes nothing"
+        );
+        let applied = again
+            .change(&change(&[("max_jobs", serde_json::Value::Null)]))
+            .expect("taken");
+        assert_eq!(
+            here.start().expect("starts").config.max_jobs,
+            Some(3),
+            "the host's again"
+        );
+        assert!(matches!(applied, Changed::Live(_)));
+        assert_eq!(
+            console_now(&here),
+            Some(serde_json::json!({"min_free_memory_percent": 30}))
+        );
+        again
+            .change(&change(&[("min_free_memory_percent", serde_json::Value::Null)]))
+            .expect("taken");
+        assert_eq!(console_now(&here), None, "nothing set: no file");
+        assert_eq!(again.said().sources["maxJobs"], "host");
+        assert_eq!(std::fs::read(&here.path).expect("read"), host);
+        assert_eq!(console_files(&here), Vec::<String>::new());
+    }
+
+    /// Labels, kept labels, repositories and the longest job take a start: they are kept, the files then say other
+    /// settings, and a Runner started again has them.
+    #[test]
+    fn settings_only_a_start_takes_up_are_kept_and_the_runner_starts_again_on_them() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "repos": ["org/app"]"#));
+        let host = std::fs::read(&here.path).expect("read");
+        let file = here.file();
+        assert_eq!(
+            file.change(&change(&[
+                ("labels", serde_json::json!(["cf-linux", "cf-ops"])),
+                ("only_labels", serde_json::json!(["cf-ops"])),
+                ("repos", serde_json::json!(["org/app", "org/ops"])),
+                ("deadline_minutes", 90.into()),
+                ("max_jobs", 2.into()),
+            ])),
+            Ok(Changed::AtStart)
+        );
         assert!(
             matches!(file.look(), SettingsLook::Changed { .. }),
             "{:?}",
             file.look()
         );
-        let config = startable(&here.path).expect("a Runner starts on it");
+        let config = here.start().expect("starts").config;
         assert_eq!(
             (
-                config.max_jobs,
-                config.idle_minutes,
-                config.min_free_memory_percent,
-                config.deadline_minutes
+                config.labels,
+                config.only_labels,
+                config.repos,
+                config.deadline_minutes,
+                config.max_jobs
             ),
-            (Some(2), None, Some(30), 90)
-        );
-        assert_eq!(
-            config.docker_repos,
-            vec!["org/app".to_string()],
-            "the other settings stay"
-        );
-        assert_eq!(
-            config.limits(),
-            Limits {
-                max_machines: Some(2),
-                idle_after: None,
-                floor_percent: Some(30),
-                ..Limits::default()
-            }
-        );
-        let written = std::fs::read_to_string(&here.path).expect("read");
-        assert!(written.ends_with("}\n"), "{written}");
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            std::fs::metadata(&here.path).expect("there").permissions().mode() & 0o777,
-            0o600,
-            "only its owner reads the file"
-        );
-
-        // A Runner started on the file: these limits are what it would run with.
-        let restarted = here.file();
-        assert_eq!(restarted.look(), SettingsLook::Same);
-        let wrote = restarted
-            .change(&SettingsChange {
-                max_jobs: Some(None),
-                min_free_memory_percent: Some(None),
-                deadline_minutes: Some(None),
-                ..SettingsChange::default()
-            })
-            .expect("written");
-        assert!(wrote);
-        let config = startable(&here.path).expect("a Runner starts on it");
-        assert_eq!(config.limits(), Limits::default(), "null takes a setting out");
-        assert_eq!(
-            config.deadline_minutes,
-            Config::parse(&here.text("2026.10.1", ""))
-                .expect("parsed")
-                .deadline_minutes
-        );
-        let keys: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&here.path).expect("read")).expect("JSON");
-        for key in ["max_jobs", "min_free_memory_percent", "deadline_minutes"] {
-            assert!(keys.get(key).is_none(), "{key} is out: {keys}");
-        }
-        assert!(!here.path.with_extension("json.next").exists());
-    }
-
-    /// The console's labels, kept labels and repositories go into the file as the config's own lists, and null takes
-    /// each out again; a kept label the host does not have is refused before the file changes.
-    #[test]
-    fn labels_and_repositories_are_written_into_the_file_and_taken_out_with_null() {
-        let here = Startable::new();
-        here.write(&here.text("2026.10.1", r#", "repos": ["org/app"]"#));
-        let file = here.file();
-        let names = |list: &[&str]| Some(Some(list.iter().map(|name| name.to_string()).collect::<Vec<_>>()));
-        let wrote = file
-            .change(&SettingsChange {
-                labels: names(&["cf-linux", "cf-ops"]),
-                only_labels: names(&["cf-ops"]),
-                repos: names(&["org/app", "org/ops"]),
-                ..SettingsChange::default()
-            })
-            .expect("written");
-        assert!(wrote);
-        let config = startable(&here.path).expect("a Runner starts on it");
-        assert_eq!(
-            (config.labels, config.only_labels, config.repos),
             (
                 vec!["cf-linux".to_string(), "cf-ops".to_string()],
                 vec!["cf-ops".to_string()],
-                vec!["org/app".to_string(), "org/ops".to_string()]
+                vec!["org/app".to_string(), "org/ops".to_string()],
+                90,
+                Some(2)
             )
         );
-
-        let before = std::fs::read(&here.path).expect("read");
-        let refused = here.file().change(&SettingsChange {
-            only_labels: names(&["cf-gpu"]),
-            ..SettingsChange::default()
-        });
-        assert!(
-            refused
-                .as_ref()
-                .is_err_and(|why| why.contains("only_labels: `cf-gpu` is not one of the host's labels")),
-            "{refused:?}"
-        );
+        // A budget's setting while a start is still waited for is kept for that start too.
         assert_eq!(
-            std::fs::read(&here.path).expect("read"),
-            before,
-            "the file is as it was"
+            file.change(&change(&[("max_jobs", 1.into())])),
+            Ok(Changed::AtStart)
         );
+        assert_eq!(std::fs::read(&here.path).expect("read"), host);
+    }
 
-        let wrote = here
-            .file()
-            .change(&SettingsChange {
-                labels: Some(None),
-                only_labels: Some(None),
-                repos: Some(None),
-                ..SettingsChange::default()
-            })
-            .expect("written");
-        assert!(wrote);
-        let keys: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&here.path).expect("read")).expect("JSON");
-        for key in ["labels", "only_labels", "repos"] {
-            assert!(keys.get(key).is_none(), "{key} is out: {keys}");
-        }
-        let config = startable(&here.path).expect("a Runner starts on it");
-        assert_eq!(config.only_labels, Vec::<String>::new());
+    /// A host's file edited under a running Runner is taken up at its next start, so a budget's change of the
+    /// console's waits for that start too: the host's new values never apply half.
+    #[test]
+    fn a_change_while_the_hosts_file_waits_for_a_start_applies_at_that_start() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
+        let file = here.file();
+        here.write(&here.text("2026.10.1", r#", "max_jobs": 3, "repos": ["org/app"]"#));
         assert_eq!(
-            config.repos,
-            Vec::<String>::new(),
-            "every private repository again"
+            file.change(&change(&[("max_jobs", 2.into())])),
+            Ok(Changed::AtStart)
+        );
+        let config = here.start().expect("starts").config;
+        assert_eq!(
+            (config.max_jobs, config.repos),
+            (Some(2), vec!["org/app".to_string()])
         );
     }
 
-    /// A value the Runner could not start on is refused before the file changes, so the Runner keeps running
-    /// on the file as it was.
+    /// What no Runner could start on is refused with the reason, nothing written and the files as they were.
     #[test]
-    fn a_settings_change_the_runner_could_not_start_on_leaves_the_file_as_it_was() {
+    fn a_change_no_runner_could_start_on_is_refused_and_nothing_is_written() {
         let here = Startable::new();
         here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
-        let before = std::fs::read(&here.path).expect("read");
+        let host = std::fs::read(&here.path).expect("read");
         let file = here.file();
-        let change = |change: SettingsChange| file.change(&change).expect_err("refused");
-        for (refused, why) in [
-            (
-                SettingsChange {
-                    max_jobs: Some(Some(0)),
-                    ..SettingsChange::default()
-                },
-                "max_jobs",
-            ),
-            (
-                SettingsChange {
-                    max_jobs: Some(Some(33)),
-                    ..SettingsChange::default()
-                },
-                "max_jobs",
-            ),
-            (
-                SettingsChange {
-                    idle_minutes: Some(Some(20)),
-                    ..SettingsChange::default()
-                },
-                "only a workstation waits for its person",
-            ),
-            (
-                SettingsChange {
-                    min_free_memory_percent: Some(Some(0)),
-                    ..SettingsChange::default()
-                },
-                "min_free_memory_percent",
-            ),
-            (
-                SettingsChange {
-                    min_free_memory_percent: Some(Some(91)),
-                    ..SettingsChange::default()
-                },
-                "min_free_memory_percent",
-            ),
-            (
-                SettingsChange {
-                    deadline_minutes: Some(Some(0)),
-                    ..SettingsChange::default()
-                },
-                "deadline_minutes",
-            ),
-            (
-                SettingsChange {
-                    deadline_minutes: Some(Some(1441)),
-                    ..SettingsChange::default()
-                },
-                "deadline_minutes",
-            ),
-        ] {
-            let said = change(refused.clone());
-            assert!(said.contains(why), "{refused:?}: {said}");
+        file.change(&change(&[("max_jobs", 2.into())])).expect("taken");
+        let console = std::fs::read(console_settings::path(&here.state)).expect("read");
+        let refused = |values: &[(&'static str, serde_json::Value)], why: &str| {
+            let said = file.change(&change(values)).expect_err("refused");
+            assert!(said.contains(why), "{values:?}: {said}");
             assert!(
                 said.contains(&here.path.display().to_string()),
                 "names the settings file: {said}"
             );
-            assert!(!said.contains("json.next"), "{said}");
-            assert_eq!(std::fs::read(&here.path).expect("read"), before, "{refused:?}");
-            assert!(!here.path.with_extension("json.next").exists(), "{refused:?}");
+            assert_eq!(std::fs::read(&here.path).expect("read"), host, "{values:?}");
+            assert_eq!(
+                std::fs::read(console_settings::path(&here.state)).expect("read"),
+                console,
+                "{values:?}"
+            );
+            assert_eq!(
+                console_files(&here),
+                vec![console_settings::FILE.to_string()],
+                "{values:?}"
+            );
+        };
+        refused(&[("max_jobs", 0.into())], "max_jobs: between 1 and 32");
+        refused(&[("max_jobs", 33.into())], "max_jobs: between 1 and 32");
+        refused(
+            &[("idle_minutes", 20.into())],
+            "only a workstation waits for its person",
+        );
+        refused(
+            &[("min_free_memory_percent", 0.into())],
+            "min_free_memory_percent",
+        );
+        refused(
+            &[("min_free_memory_percent", 91.into())],
+            "min_free_memory_percent",
+        );
+        refused(&[("deadline_minutes", 0.into())], "deadline_minutes");
+        refused(&[("deadline_minutes", 1441.into())], "deadline_minutes");
+        refused(
+            &[("only_labels", serde_json::json!(["cf-gpu"]))],
+            "only_labels: `cf-gpu` is not one of the host's labels",
+        );
+        refused(
+            &[("labels", serde_json::json!(["../../etc/passwd"]))],
+            "is no host label",
+        );
+        refused(
+            &[("vcpus", serde_json::json!({"cf-9g": 2}))],
+            "vcpus: `cf-9g` is no size",
+        );
+        refused(
+            &[("vcpus", serde_json::json!({"cf-4g": 65}))],
+            "vcpus: cf-4g between 1 and 64",
+        );
+        refused(&[("ci_cpus", 0.into())], "ci_cpus: between 1 and");
+        refused(&[("ci_memory_gb", 0.into())], "ci_memory_gb: more than 0");
+        refused(
+            &[("ci_memory_gb", serde_json::json!(1e300))],
+            "ci_memory_gb: more than 0",
+        );
+        for percent in [0, 99, 201, u32::MAX] {
+            refused(
+                &[("cpu_overcommit_percent", percent.into())],
+                "cpu_overcommit_percent: a whole number from 100 (none) to 200",
+            );
         }
-        assert_eq!(file.look(), SettingsLook::Same);
-
-        // The settings the file has already: written again in another layout, they would read as new ones.
-        assert_eq!(
-            file.change(&SettingsChange {
-                max_jobs: Some(Some(3)),
-                idle_minutes: Some(None),
-                ..SettingsChange::default()
-            }),
-            Ok(false)
-        );
-        assert_eq!(
-            std::fs::read(&here.path).expect("read"),
-            before,
-            "the same settings are not written again"
+        #[cfg(target_os = "macos")]
+        for percent in [101, 150, 200] {
+            refused(
+                &[("cpu_overcommit_percent", percent.into())],
+                &format!(
+                    "a CPU overcommit of {percent}% on a host that books vCPUs 1:1 (a Mac, or a trusted host)"
+                ),
+            );
+        }
+        // One setting that fails refuses the whole change.
+        refused(
+            &[("max_jobs", 1.into()), ("deadline_minutes", 0.into())],
+            "deadline_minutes",
         );
         assert_eq!(file.look(), SettingsLook::Same);
+        assert_eq!(file.said().sources["maxJobs"], "console");
+    }
 
-        here.write("[]");
-        assert!(
-            change(SettingsChange {
-                max_jobs: Some(Some(2)),
-                ..SettingsChange::default()
-            })
-            .contains("no JSON object")
+    /// A trusted host runs one machine on its CPUs: the console may not overcommit it either.
+    #[test]
+    fn a_trusted_host_refuses_a_cpu_overcommit_from_the_console() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "class": "trusted""#));
+        let file = here.file();
+        for percent in [101, 150, 200] {
+            let said = file
+                .change(&change(&[("cpu_overcommit_percent", percent.into())]))
+                .expect_err("refused");
+            assert!(
+                said.contains("cpu_overcommit_percent: a trusted host runs one machine on its CPUs"),
+                "{said}"
+            );
+        }
+        assert_eq!(console_now(&here), None);
+    }
+
+    /// On a headless Linux host that is not trusted the console turns CPU overcommit on, changes it and takes it out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_headless_linux_host_takes_a_cpu_overcommit_from_the_console() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", ""));
+        let file = here.file();
+        assert!(matches!(
+            file.change(&change(&[("cpu_overcommit_percent", 150.into())])),
+            Ok(Changed::Live(settings)) if settings.cpu_overcommit_percent == 150
+        ));
+        assert_eq!(
+            here.start().expect("starts").config.cpu_overcommit_percent,
+            Some(150)
         );
-        std::fs::remove_file(&here.path).expect("removed");
-        assert!(
-            change(SettingsChange {
-                max_jobs: Some(Some(2)),
-                ..SettingsChange::default()
-            })
-            .contains(&here.path.display().to_string())
+        assert_eq!(
+            file.change(&change(&[("cpu_overcommit_percent", 150.into())])),
+            Ok(Changed::Unchanged)
         );
-        assert!(!here.path.exists(), "a settings file is never made");
+        assert!(matches!(
+            file.change(&change(&[("cpu_overcommit_percent", 200.into())])),
+            Ok(Changed::Live(settings)) if settings.cpu_overcommit_percent == 200
+        ));
+        file.change(&change(&[("cpu_overcommit_percent", serde_json::Value::Null)]))
+            .expect("taken");
+        assert_eq!(here.start().expect("starts").config.cpu_overcommit_percent, None);
+    }
+
+    /// The console may lower CI's memory and CPUs freely, and raise them only up to the host's ceiling: its
+    /// `console_limits`, else its own values, else its budget's defaults.
+    #[test]
+    fn the_console_raises_cis_memory_and_cpus_only_up_to_the_hosts_ceiling() {
+        let here = Startable::new();
+        let cores = this_host().expect("facts").cores;
+        assert!(cores >= 4, "the test needs 4 cores");
+        let refused = |file: &ConfigFile, values: &[(&'static str, serde_json::Value)], why: &str| {
+            let before = console_now(&here);
+            let said = file.change(&change(values)).expect_err("refused");
+            assert!(said.contains(why), "{values:?}: {said}");
+            assert_eq!(console_now(&here), before, "{values:?}");
+        };
+        let taken = |file: &ConfigFile, values: &[(&'static str, serde_json::Value)]| {
+            assert!(
+                matches!(
+                    file.change(&change(values)),
+                    Ok(Changed::Live(_) | Changed::Unchanged)
+                ),
+                "{values:?}"
+            );
+        };
+
+        // The host's own values are the ceiling.
+        here.write(&here.text("2026.10.1", r#", "ci_cpus": 3, "ci_memory_gb": 5"#));
+        let file = here.file();
+        taken(&file, &[("ci_cpus", 2.into()), ("ci_memory_gb", 4.into())]);
+        taken(&file, &[("ci_cpus", 3.into()), ("ci_memory_gb", 5.into())]);
+        refused(
+            &file,
+            &[("ci_cpus", 4.into())],
+            "ci_cpus: the console may give CI at most 3 CPUs here",
+        );
+        refused(
+            &file,
+            &[("ci_memory_gb", serde_json::json!(5.01))],
+            "ci_memory_gb: the console may give CI at most 5 GB here",
+        );
+        let config = here.start().expect("starts").config;
+        assert_eq!(config.ci_cpus, Some(3));
+
+        // `console_limits` raises it.
+        file.change(&change(&[
+            ("ci_cpus", serde_json::Value::Null),
+            ("ci_memory_gb", serde_json::Value::Null),
+        ]))
+        .expect("taken");
+        here.write(&here.text(
+            "2026.10.1",
+            r#", "ci_cpus": 2, "console_limits": {"ci_cpus": 4, "ci_memory_gb": 6}"#,
+        ));
+        let file = here.file();
+        taken(&file, &[("ci_cpus", 4.into())]);
+        refused(&file, &[("ci_cpus", 5.into())], "at most 4 CPUs");
+        taken(&file, &[("ci_memory_gb", 6.into())]);
+        refused(&file, &[("ci_memory_gb", 7.into())], "at most 6 GB");
+
+        // Neither: the budget's defaults are.
+        file.change(&change(&[
+            ("ci_cpus", serde_json::Value::Null),
+            ("ci_memory_gb", serde_json::Value::Null),
+        ]))
+        .expect("taken");
+        here.write(&here.text("2026.10.1", ""));
+        let file = here.file();
+        let defaults = budget_for(&here.start().expect("starts").config);
+        let most = defaults.away.cpus;
+        if most > 1 {
+            taken(&file, &[("ci_cpus", (most - 1).into())]);
+        }
+        taken(&file, &[("ci_cpus", most.into())]);
+        refused(
+            &file,
+            &[("ci_cpus", (most + 1).into())],
+            &format!("at most {most} CPUs"),
+        );
+    }
+
+    /// A Runner whose state folder has no console's file starts exactly as before: the same settings, nothing written
+    /// in the state folder, every setting from the host's file or the defaults, nothing said of the console.
+    #[test]
+    fn without_a_consoles_file_a_runner_starts_on_the_hosts_file_as_before() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
+        let started = here.start().expect("starts");
+        assert_eq!(started.config, startable(&here.path).expect("startable"));
+        assert_eq!(started.console_said, None);
+        assert_eq!(console_files(&here), Vec::<String>::new());
+        let said = started.settings.said();
+        assert_eq!(said.not_applied, None);
+        assert!(said.host_values.is_empty());
+        assert_eq!(said.sources["maxJobs"], "host");
+        assert!(
+            said.sources
+                .iter()
+                .all(|(_, from)| from == "host" || from == "default"),
+            "{said:?}"
+        );
+        assert_eq!(started.settings.look(), SettingsLook::Same);
+    }
+
+    /// The console's file is never a reason not to start: one a Runner cannot use is kept aside as it was, the
+    /// Runner starts on the host's file alone, says why, and a later change writes a fresh one.
+    #[test]
+    fn a_consoles_file_no_runner_can_use_is_kept_aside_and_the_runner_starts_on_the_hosts_alone() {
+        let big = format!(r#"{{"repos": ["{}"]}}"#, "x".repeat(70 * 1024));
+        for (bytes, why) in [
+            (br#"{"max_jobs": 2"#.to_vec(), "EOF while parsing"),
+            (Vec::new(), "EOF while parsing"),
+            (b"max_jobs=2".to_vec(), "expected value"),
+            (b"[2]".to_vec(), "no JSON object"),
+            (br#"{"max_jobs": "two"}"#.to_vec(), "max_jobs"),
+            (br#"{"max_jobs": null}"#.to_vec(), "max_jobs: null"),
+            (
+                br#"{"cpu_admission": "measured"}"#.to_vec(),
+                "`cpu_admission` is no setting this Runner takes",
+            ),
+            (big.into_bytes(), "more than 64 KiB"),
+            (br#"{"max_jobs": 40}"#.to_vec(), "max_jobs: between 1 and 32"),
+            (br#"{"ci_cpus": 100000}"#.to_vec(), "ci_cpus"),
+        ] {
+            let here = Startable::new();
+            here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
+            std::fs::write(console_settings::path(&here.state), &bytes).expect("written");
+            let started = here
+                .start()
+                .expect("a Runner starts whatever the console's file says");
+            assert_eq!(started.config, startable(&here.path).expect("startable"), "{why}");
+            assert_eq!(started.config.max_jobs, Some(3), "{why}");
+            assert!(
+                started
+                    .console_said
+                    .as_ref()
+                    .is_some_and(|said| said.contains(why)),
+                "{why}: {:?}",
+                started.console_said
+            );
+            let not_applied = started.settings.said().not_applied.expect("said");
+            assert!(
+                not_applied.contains(why) || why == "more than 64 KiB" && not_applied.contains("64 KiB"),
+                "{why}: {not_applied}"
+            );
+            assert!(not_applied.chars().count() <= 300);
+            assert_eq!(
+                std::fs::read(here.state.join(console_settings::SET_ASIDE)).expect("kept aside"),
+                bytes,
+                "{why}"
+            );
+            assert!(!console_settings::path(&here.state).exists());
+            drop(started);
+            // Said again by the Runner that starts next, until a change writes a fresh file.
+            let next = here.start().expect("starts");
+            assert_eq!(next.console_said, None, "kept aside once");
+            assert!(
+                next.settings
+                    .said()
+                    .not_applied
+                    .is_some_and(|said| said.contains(why) || why.contains("KiB"))
+            );
+            next.settings
+                .change(&change(&[("max_jobs", 2.into())]))
+                .expect("a fresh file");
+            assert_eq!(next.settings.said().not_applied, None, "{why}");
+            drop(next);
+            assert_eq!(here.start().expect("starts").config.max_jobs, Some(2));
+            assert_eq!(here.start().expect("starts").settings.said().not_applied, None);
+        }
+    }
+
+    /// The host's file changed under the console's settings so that the two no longer go together: the next Runner
+    /// starts on the host's file alone and says so.
+    #[test]
+    fn a_hosts_file_that_no_longer_allows_the_consoles_settings_starts_without_them() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "ci_cpus": 2, "console_limits": {"ci_cpus": 4}"#));
+        here.file()
+            .change(&change(&[("ci_cpus", 4.into())]))
+            .expect("taken");
+        let file = here.file();
+        // The ceiling comes down.
+        here.write(&here.text("2026.10.1", r#", "ci_cpus": 2, "console_limits": {"ci_cpus": 3}"#));
+        assert!(
+            matches!(file.look(), SettingsLook::Changed { .. }),
+            "the host's file alone starts"
+        );
+        let started = here.start().expect("starts");
+        assert_eq!(started.config.ci_cpus, Some(2));
+        assert!(
+            started
+                .settings
+                .said()
+                .not_applied
+                .is_some_and(|why| why.contains("at most 3 CPUs")),
+            "{:?}",
+            started.settings.said()
+        );
+        assert_eq!(
+            std::fs::read(here.state.join(console_settings::SET_ASIDE)).expect("kept"),
+            console_settings::text(
+                &serde_json::json!({"ci_cpus": 4})
+                    .as_object()
+                    .expect("object")
+                    .clone()
+            )
+        );
+    }
+
+    /// Whether this host takes a CPU overcommit of `percent` from its file: a headless Linux host from 100 to 200, a
+    /// Mac only 100, which is none.
+    fn takes_overcommit(percent: u32) -> bool {
+        if cfg!(target_os = "linux") {
+            cf_budget::Settings::CPU_OVERCOMMIT.contains(&percent)
+        } else {
+            percent == 100
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// Any run of the console's changes: each is taken, and a Runner started then runs with the host's file and
+        /// every setting the console's file holds over it; or it is refused and both files are byte for byte as
+        /// they were. The host's file is never written.
+        #[test]
+        fn every_change_gives_files_a_runner_starts_on_or_changes_nothing(
+            changes in proptest::collection::vec(
+                (
+                    proptest::option::of(proptest::option::of(0u32..=34)),
+                    proptest::option::of(proptest::option::of(proptest::sample::select(
+                        vec![0u32, 99, 100, 101, 150, 200, 201],
+                    ))),
+                    proptest::option::of(proptest::option::of(0u32..=3)),
+                ),
+                1..4,
+            ),
+        ) {
+            let here = Startable::new();
+            here.write(&here.text("2026.10.1", r#", "max_jobs": 3, "ci_cpus": 2"#));
+            let host = std::fs::read(&here.path).expect("read");
+            let file = here.file();
+            for (jobs, percent, cpus) in changes {
+                let mut values = Vec::new();
+                for (key, value) in [("max_jobs", jobs), ("cpu_overcommit_percent", percent), ("ci_cpus", cpus)] {
+                    if let Some(value) = value {
+                        values.push((key, value.map_or(serde_json::Value::Null, Into::into)));
+                    }
+                }
+                if values.is_empty() {
+                    continue;
+                }
+                let before = std::fs::read(console_settings::path(&here.state)).ok();
+                let takes = jobs.flatten().is_none_or(|jobs| (1..=32).contains(&jobs))
+                    && percent.flatten().is_none_or(takes_overcommit)
+                    && cpus.flatten().is_none_or(|cpus| (1..=2).contains(&cpus));
+                match file.change(&change(&values)) {
+                    Ok(_) => {
+                        proptest::prop_assert!(takes, "{values:?}");
+                        let started = here.start().expect("a Runner starts on them");
+                        proptest::prop_assert_eq!(started.console_said, None);
+                        let console = console_now(&here).unwrap_or_else(|| serde_json::json!({}));
+                        proptest::prop_assert_eq!(
+                            started.config.max_jobs,
+                            console.get("max_jobs").and_then(serde_json::Value::as_u64).map(|v| v as u32).or(Some(3))
+                        );
+                        proptest::prop_assert_eq!(
+                            started.config.ci_cpus,
+                            console.get("ci_cpus").and_then(serde_json::Value::as_u64).map(|v| v as u32).or(Some(2))
+                        );
+                        proptest::prop_assert_eq!(
+                            started.config.cpu_overcommit_percent,
+                            console.get("cpu_overcommit_percent").and_then(serde_json::Value::as_u64).map(|v| v as u32)
+                        );
+                    }
+                    Err(why) => {
+                        proptest::prop_assert!(!takes, "{values:?}: {why}");
+                        proptest::prop_assert_eq!(std::fs::read(console_settings::path(&here.state)).ok(), before);
+                    }
+                }
+                proptest::prop_assert_eq!(std::fs::read(&here.path).expect("read"), host.clone());
+            }
+        }
+    }
+
+    /// A key-holding Runner needs the console's token when its settings name a console, as the service it starts
+    /// does: settings without it are no settings it starts on, and a change of the console's is refused.
+    #[test]
+    fn a_key_holding_runner_starts_only_with_the_token_of_the_console_its_settings_name() {
+        let here = Startable::new();
+        here.holding_key();
+        startable(&here.path).expect("with its token");
+        let file = here.file();
+        std::fs::remove_file(here.token()).expect("the token gone");
+        let refused = startable(&here.path).expect_err("no token");
+        assert!(refused.ends_with("run `enroll` first"), "{refused}");
+        assert!(file.change(&change(&[("max_jobs", 1.into())])).is_err());
+        assert_eq!(console_now(&here), None);
     }
 
     /// A token of the console's shape, made up.
@@ -2080,62 +2639,6 @@ mod tests {
             (took.take_out)().expect("again"),
             "the settings name no key folder any more"
         );
-    }
-
-    /// The console's settings and the key's take-out each change the settings file, on two threads of one Runner,
-    /// at once: both changes are in the file whatever their order, and neither fails for the other.
-    #[test]
-    fn a_settings_change_and_the_keys_take_out_at_once_both_stay() {
-        for round in 0..20 {
-            let here = Startable::new();
-            let key = here.holding_key();
-            let file = here.file();
-            let both = std::sync::Barrier::new(2);
-            let (took, changed) = std::thread::scope(|threads| {
-                let took = threads.spawn(|| {
-                    both.wait();
-                    crate::app_key::take_out(&here.path, When::Answered)
-                });
-                let changed = threads.spawn(|| {
-                    both.wait();
-                    file.change(&SettingsChange {
-                        max_jobs: Some(Some(1)),
-                        ..SettingsChange::default()
-                    })
-                });
-                (
-                    took.join().expect("the take-out"),
-                    changed.join().expect("the change"),
-                )
-            });
-            assert!(took.as_ref().is_ok_and(Option::is_some), "{round}: {took:?}");
-            assert_eq!(changed, Ok(true), "{round}");
-            let config = Config::load(&here.path).expect("a Runner starts on it");
-            assert_eq!((config.app_dir, config.max_jobs), (None, Some(1)), "{round}");
-            assert!(!key.exists(), "{round}");
-        }
-    }
-
-    /// A key-holding Runner needs the console's token when its settings name a console, as the service it starts
-    /// does: settings without it are no settings it starts on, and a change to them is refused.
-    #[test]
-    fn a_key_holding_runner_starts_only_with_the_token_of_the_console_its_settings_name() {
-        let here = Startable::new();
-        here.holding_key();
-        startable(&here.path).expect("with its token");
-        let file = here.file();
-        std::fs::remove_file(here.token()).expect("the token gone");
-        let refused = startable(&here.path).expect_err("no token");
-        assert!(refused.ends_with("run `enroll` first"), "{refused}");
-        let before = std::fs::read(&here.path).expect("read");
-        assert!(
-            file.change(&SettingsChange {
-                max_jobs: Some(Some(1)),
-                ..SettingsChange::default()
-            })
-            .is_err()
-        );
-        assert_eq!(std::fs::read(&here.path).expect("read"), before);
     }
 
     /// A Runner started while another runs over the same state folder is refused before it changes anything, the

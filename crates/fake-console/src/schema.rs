@@ -459,7 +459,9 @@ pub(crate) fn report(v: &Value) -> Check {
     field(o, "", "hostname", Default, text(255))?;
     field(o, "", "model", Default, text(200))?;
     field(o, "", "settings", Nullish, settings)?;
-    // `limits`, what the `settings` command changes, is read with `.catch` as `commands` is: never a refusal.
+    // `limits`, what the `settings` command changes, is read with `.catch` as `commands` is: never a refusal. Its keys
+    // the console does not know (`labels`, `onlyLabels`, `repos`, `cpuOvercommitPercent`, `ciMemoryGb`, `ciCpus`,
+    // `vcpus`, `sources`, `hostValues`, `consoleSettingsNotApplied`) are dropped.
     field(o, "", "image", Nullish, |v, p| {
         let i = object(v, p)?;
         field(i, p, "commit", Default, text(64))?;

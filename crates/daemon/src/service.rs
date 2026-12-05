@@ -36,7 +36,9 @@ use crate::scaler::{Room, Scaler, ScalerConfig, Start, reconcile, start_runner};
 use crate::secs;
 use crate::test_run::{self, Admission, TestRun, Waited};
 use crate::traits::{Capped, Claim, EventKind, Hosts, Slots, Ticket};
-use crate::update::{Pending, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, commit_from_args};
+use crate::update::{
+    Changed, Pending, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, commit_from_args,
+};
 use crate::vms::Vms;
 
 /// Wakes every listener, so that each asks its scaler again: a slot opened, or a job that waited may start.
@@ -2961,13 +2963,33 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         };
         match file.change(&change) {
             Err(why) => (false, why),
-            Ok(false) => (true, "the Runner runs with these settings already".into()),
-            Ok(true) => {
-                tracing::info!(?change, "the console's new settings are in the settings file");
+            Ok(Changed::Unchanged) => (true, "the Runner runs with these settings already".into()),
+            Ok(Changed::Live(settings)) => match self.shared.machines.set_settings(*settings) {
+                Ok(()) => {
+                    tracing::info!(?change, "the console's new settings apply now");
+                    (
+                        true,
+                        "the new settings apply now; machines that run keep what they were given".into(),
+                    )
+                }
+                Err(error) => {
+                    // The files took them, so the next start does too.
+                    tracing::warn!(%error, "the console's new settings are kept and apply when the Runner starts again");
+                    (
+                        false,
+                        format!("kept, and they apply when the Runner starts again: {error}"),
+                    )
+                }
+            },
+            Ok(Changed::AtStart) => {
+                tracing::info!(
+                    ?change,
+                    "the console's new settings are kept; the Runner starts again on them"
+                );
                 self.look_at_settings();
                 (
                     true,
-                    "the new settings are in the settings file; the Runner starts again on them once no machine stands"
+                    "the new settings are kept; the Runner starts again on them once no machine stands"
                         .into(),
                 )
             }
@@ -2976,7 +2998,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     /// The limits the `settings` command changes, as they are now; none without a settings file to change them in.
     fn limits(&self, settings: &cf_budget::Settings) -> Option<JobLimits> {
-        self.shared.settings.as_ref()?;
+        let said = self.shared.settings.as_ref()?.said();
         let floor = settings.away.floor_bytes as f64 / settings.total_bytes.max(1) as f64 * 100.0;
         Some(JobLimits {
             max_jobs: settings.max_machines,
@@ -2988,6 +3010,18 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             labels: self.shared.config.policy.host_labels.clone(),
             only_labels: self.shared.config.policy.only_labels.clone(),
             repos: self.served_repos(),
+            cpu_overcommit_percent: settings.can_overcommit.then_some(settings.cpu_overcommit_percent),
+            ci_memory_gb: settings
+                .ci_bytes
+                .map(|bytes| (bytes as f64 / cf_budget::GIB as f64 * 100.0).round() / 100.0),
+            ci_cpus: Some(settings.away.cpus),
+            vcpus: cf_budget::Size::ALL
+                .into_iter()
+                .map(|size| (size.label().to_string(), settings.vcpus_of(size)))
+                .collect(),
+            sources: said.sources,
+            host_values: said.host_values,
+            console_settings_not_applied: said.not_applied,
         })
     }
 

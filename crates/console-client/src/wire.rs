@@ -2,6 +2,8 @@
 //!
 //! Times are RFC 3339 strings. A field the console treats as optional is left out when it is `None`.
 
+use std::collections::BTreeMap;
+
 use cf_secret::Secret;
 use serde::{Deserialize, Serialize};
 
@@ -460,6 +462,30 @@ pub struct JobLimits {
     /// The `owner/name` repositories it serves; empty for every private one the Runners App sees.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// How far all machines' vCPUs may add up past the CPUs, in percent, 100 for not at all. Experimental, and left
+    /// out on a host that never overcommits: a Mac, or a trusted host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_overcommit_percent: Option<u32>,
+    /// The memory CI's machines may hold at once, in GB of 2^30 bytes with each machine's overhead; left out when the
+    /// budget's defaults bound it, and by a Runner before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_memory_gb: Option<f64>,
+    /// The CPUs CI's machines may take together. Left out by a Runner before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_cpus: Option<u32>,
+    /// The vCPUs of a machine of each size, by its label. Empty from a Runner before it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vcpus: BTreeMap<String, u32>,
+    /// Where each setting the console can set comes from, by its name: `console`, `host` (the host's settings file)
+    /// or `default`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, String>,
+    /// What the host's settings file says of each setting the console sets, `null` for the default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_values: BTreeMap<String, serde_json::Value>,
+    /// Why the console's settings are not applied: the Runner runs on the host's file alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_settings_not_applied: Option<String>,
 }
 
 /// The settings of the cf-runners manager, which the console can change with a `settings` command. The Runner
