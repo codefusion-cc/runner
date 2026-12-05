@@ -5,8 +5,8 @@
 mod common;
 
 use cf_budget::{
-    DiskShort, Eviction, EvictionCause, GIB, HostFacts, Limits, Refusal, Sandbox, Settings, SettingsError,
-    Size, Trouble, Usage,
+    DiskShort, Eviction, EvictionCause, Free, GIB, HostFacts, Level, Limits, Refusal, Sandbox, Settings,
+    SettingsError, Size, Trouble, Usage,
 };
 use common::*;
 
@@ -352,4 +352,178 @@ fn the_disk_has_room_for_a_job_only_with_its_growth_free_above_the_hold() {
     );
     let blind = cf_budget::Budget::new(dal1()).unwrap();
     assert_eq!(blind.disk_room(secs(60), 0), Err(Refusal::Blind));
+}
+
+/// A budget that has seen a minute of readings with this much free disk and this much more the system frees as soon
+/// as it is needed.
+fn watched_with(settings: Settings, free: u64, reclaimable: u64) -> cf_budget::Budget {
+    let mut budget = cf_budget::Budget::new(settings).unwrap();
+    watch(&mut budget, 0, 60, |r| {
+        r.available_bytes = 10 * GIB;
+        r.disk_free_bytes = free;
+        r.disk_reclaimable_bytes = reclaimable;
+    });
+    budget
+}
+
+/// What a host on this disk tells GitHub and a job that asks: no size offered, no slot, no room for a disk.
+fn assert_closed_for_disk(budget: &mut cf_budget::Budget, level: Level, case: &str) {
+    let now = secs(60);
+    assert_eq!(budget.level(now), level, "{case}");
+    assert_eq!(budget.free(now), Free::default(), "{case}: no size is offered");
+    for size in Size::ALL {
+        assert_eq!(
+            budget.fits(now, size),
+            Err(Refusal::Trouble(Trouble::DiskLow)),
+            "{case}: {size:?}"
+        );
+    }
+    assert_eq!(
+        budget.disk_room(now, 0),
+        Err(Refusal::Trouble(Trouble::DiskLow)),
+        "{case}"
+    );
+    assert_eq!(
+        budget.claim(now, Size::G2).map(|_| ()),
+        Err(Refusal::Trouble(Trouble::DiskLow)),
+        "{case}: no slot is promised"
+    );
+    assert_eq!(budget.slots(), 0, "{case}");
+}
+
+fn assert_open_for_disk(budget: &mut cf_budget::Budget, case: &str) {
+    let now = secs(60);
+    assert_eq!(budget.level(now), Level::Open, "{case}");
+    assert!(budget.free(now).of(Size::G2) > 0, "{case}: a size is offered");
+    assert_eq!(budget.disk_room(now, 0), Ok(()), "{case}");
+    assert!(budget.claim(now, Size::G2).is_ok(), "{case}: a slot is granted");
+}
+
+/// The case a generated run found: a host with no free disk at all, and 7 GiB that the system would free, under a
+/// hold and a stop of 7 GiB each. What would be freed meets the hold, but with less free than the stop the host is
+/// stopping a job for disk: it is closed, so no size is offered and no slot is promised.
+#[test]
+fn a_host_with_nothing_free_under_its_stop_is_closed_whatever_the_system_would_free() {
+    let same = dal1()
+        .limited(&disk(Some(7 * GIB), Some(7 * GIB), Some(6 * GIB)))
+        .unwrap();
+    let mut budget = watched_with(same, 0, 7 * GIB);
+    assert_closed_for_disk(
+        &mut budget,
+        Level::Evict,
+        "0 free, 7 GiB reclaimable, hold = stop = 7 GiB",
+    );
+}
+
+/// Every edge of the two disk limits, to the byte: the hold counts what the system frees on demand, the stop does
+/// not, and a host under either takes nothing.
+#[test]
+fn the_hold_and_the_stop_close_the_host_at_their_edges() {
+    // A hold over its stop, as the settings file allows: 3 GiB and 1 GiB.
+    let apart = dal1()
+        .limited(&disk(Some(3 * GIB), Some(GIB), Some(6 * GIB)))
+        .unwrap();
+    // A hold equal to its stop, as the settings file allows: 7 GiB each.
+    let same = dal1()
+        .limited(&disk(Some(7 * GIB), Some(7 * GIB), Some(6 * GIB)))
+        .unwrap();
+    // (settings, free, reclaimable, the level when closed or None when open, what the case is)
+    let cases: [(&Settings, u64, u64, Option<Level>, &str); 17] = [
+        (&apart, 0, 0, Some(Level::Evict), "nothing free, nothing to free"),
+        (
+            &apart,
+            0,
+            3 * GIB,
+            Some(Level::Evict),
+            "nothing free, the hold met by what would be freed",
+        ),
+        (
+            &apart,
+            GIB - 1,
+            2 * GIB + 1,
+            Some(Level::Evict),
+            "a byte under the stop, the hold met",
+        ),
+        (
+            &apart,
+            GIB - 1,
+            100 * GIB,
+            Some(Level::Evict),
+            "a byte under the stop, far more to free",
+        ),
+        (
+            &apart,
+            GIB,
+            2 * GIB - 1,
+            Some(Level::Hold),
+            "at the stop, a byte under the hold",
+        ),
+        (
+            &apart,
+            GIB,
+            2 * GIB,
+            None,
+            "at the stop, the hold met with what would be freed",
+        ),
+        (
+            &apart,
+            3 * GIB - 1,
+            0,
+            Some(Level::Hold),
+            "a byte under the hold, nothing to free",
+        ),
+        (
+            &apart,
+            3 * GIB - 1,
+            1,
+            None,
+            "a byte under the hold, one byte to free",
+        ),
+        (&apart, 3 * GIB, 0, None, "at the hold"),
+        (&apart, 3 * GIB + 1, 0, None, "a byte over the hold"),
+        (
+            &same,
+            0,
+            0,
+            Some(Level::Evict),
+            "same: nothing free, nothing to free",
+        ),
+        (
+            &same,
+            0,
+            7 * GIB,
+            Some(Level::Evict),
+            "same: nothing free, the hold met by what would be freed",
+        ),
+        (
+            &same,
+            7 * GIB - 1,
+            1,
+            Some(Level::Evict),
+            "same: a byte under both, the hold met",
+        ),
+        (
+            &same,
+            7 * GIB - 1,
+            100 * GIB,
+            Some(Level::Evict),
+            "same: a byte under both, far more to free",
+        ),
+        (
+            &same,
+            7 * GIB - 1,
+            0,
+            Some(Level::Evict),
+            "same: a byte under both, nothing to free",
+        ),
+        (&same, 7 * GIB, 0, None, "same: at both"),
+        (&same, 7 * GIB + 1, 0, None, "same: a byte over both"),
+    ];
+    for (settings, free, reclaimable, closed, case) in cases {
+        let mut budget = watched_with(settings.clone(), free, reclaimable);
+        match closed {
+            Some(level) => assert_closed_for_disk(&mut budget, level, case),
+            None => assert_open_for_disk(&mut budget, case),
+        }
+    }
 }
