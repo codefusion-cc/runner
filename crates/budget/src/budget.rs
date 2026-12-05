@@ -1407,12 +1407,15 @@ impl Budget {
     }
 
     /// Whether one of the waiting jobs `passed`, which the host keeps out for now, keeps out a slot of `size` that would
-    /// take the memory it needs ([`Budget::holds_up`]): what [`Budget::observe`] and the status both ask.
+    /// take the memory it needs ([`Budget::holds_up`]): what [`Budget::observe`] and the status both ask. A deploy
+    /// goes before the line, so it leaves its memory also to such a job behind it ([`Budget::in_turn_beside`]).
     fn kept_out_by_passed(&self, now: Now, size: Size, passed: &[SlotId]) -> Option<Refusal> {
-        if passed.is_empty() {
+        if passed.is_empty() && !size.is_deploy() {
             return None;
         }
-        self.held_up_by(now, &[size], |waiter| passed.contains(&waiter.slot))
+        self.held_up_by(now, &[size], |waiter| {
+            passed.contains(&waiter.slot) || (size.is_deploy() && !self.holds_up(now, waiter, &[]))
+        })
     }
 
     /// How long the assigned job that waits under `slot` has waited, or `None` when none waits under it.
@@ -1516,7 +1519,11 @@ impl Budget {
         why: Refusal,
         beside: &[Size],
     ) -> bool {
-        if !matches!(why, Refusal::Cpus { .. } | Refusal::CpusBusy { .. }) {
+        // Kept for deploys may be the kept machines' vCPUs alone: the memory below says which.
+        if !matches!(
+            why,
+            Refusal::Cpus { .. } | Refusal::CpusBusy { .. } | Refusal::KeptForDeploys { .. }
+        ) {
             return false;
         }
         let any_cpus = CpuRoom {

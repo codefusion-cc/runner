@@ -493,3 +493,74 @@ fn room_offered_together_leaves_a_job_that_waits_for_cpus_its_memory() {
     assert!(!budget.fits_beside(secs(60), &[G2], G2, &Default::default()));
     assert_eq!(budget.free_beside(secs(60), &[G2]).of(G2), 0);
 }
+
+#[test]
+fn a_deploy_passes_a_job_that_waits_for_cpus_only_if_it_leaves_it_its_memory() {
+    let (mut budget, cf8g) = cpu_waiter_on_a_small_host();
+    // A cf-deploy-4g is a cf-4g machine: beside the cf-2g it would leave the cf-8g short of memory.
+    assert_eq!(
+        budget.fits(secs(60), Size::Deploy4),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    assert_eq!(budget.free_of(secs(60), Size::Deploy4), 0);
+    let Assigned::Waits { slot: deploy, .. } = budget.assign(secs(60), Size::Deploy4) else {
+        panic!("the cf-deploy-4g should wait");
+    };
+    let total = budget.settings().total_bytes;
+    let started: Vec<SlotId> = watch(&mut budget, 61, 61, |reading| {
+        reading.available_bytes = total;
+        reading.cpu_busy_percent = None;
+    })
+    .into_iter()
+    .map(|(_, grant)| grant.slot)
+    .collect();
+    assert!(
+        started.is_empty(),
+        "the deploy goes first in line, but not into the cf-8g's memory"
+    );
+    assert_eq!(budget.withdraw(deploy), Ok(Size::Deploy4));
+    // A cf-deploy leaves it room, and passes; the host stays open.
+    assert_eq!(budget.free_of(secs(61), Size::Deploy2), 1);
+    assert!(budget.claim(secs(61), Size::Deploy2).is_ok());
+    assert_eq!(budget.level(secs(61)), Level::Open);
+    assert_eq!(budget.withdraw(cf8g), Ok(G8));
+}
+
+#[test]
+fn a_kept_machine_and_a_job_that_waits_for_cpus_never_take_each_others_room() {
+    // The small host with a cf-deploy kept and its cores idle: a cf-8g waits for the kept machine's vCPUs alone, the
+    // cf-2g, the kept machine and it booking 8 of the 6 the host allows; its memory is there beside the kept machine.
+    let settings = Settings::for_headless(
+        HostFacts {
+            total_bytes: 16 * GIB,
+            cores: 4,
+        },
+        0,
+    )
+    .limited(&Limits {
+        cpu_overcommit_percent: Some(150),
+        deploy_reserve: [1, 0],
+        ..Limits::default()
+    })
+    .unwrap();
+    let total = settings.total_bytes;
+    let mut budget = Budget::new(settings).unwrap();
+    read_busy(&mut budget, 0, 60, total, Some(0));
+    assert!(matches!(budget.assign(secs(60), G2), Assigned::Start(_)));
+    let Assigned::Waits { slot: cf8g, why } = budget.assign(secs(60), G8) else {
+        panic!("the cf-8g should wait");
+    };
+    assert_eq!(why, Refusal::KeptForDeploys { machines: 1 });
+    assert_eq!(budget.level(secs(60)), Level::Open, "it lacks only CPUs");
+    // A cf-2g finds no kept machine to take, so it would take the cf-8g's memory: it does not pass.
+    assert_eq!(
+        budget.fits(secs(60), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    assert_eq!(budget.free_of(secs(60), G2), 0);
+    // A cf-deploy takes the kept machine and leaves the cf-8g its memory.
+    assert_eq!(budget.fits(secs(60), Size::Deploy2), Ok(()));
+    assert!(budget.claim(secs(60), Size::Deploy2).is_ok());
+    assert_eq!(budget.level(secs(60)), Level::Open, "it still lacks only CPUs");
+    assert_eq!(budget.withdraw(cf8g), Ok(G8));
+}
