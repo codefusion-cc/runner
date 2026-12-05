@@ -15,7 +15,7 @@ use cf_daemon::testing::pass;
 use cf_daemon::{Claim, EventKind, PASSED_LIMIT, Slots, Ticket};
 use cf_vmhost::End;
 use support::Log;
-use support::world::{Load, MINI_HELD, MINI_PEAK, Steady, World, mini, mini_with_one};
+use support::world::{Load, MINI_HELD, MINI_PEAK, Steady, World, mini, mini_with_one, passed_bound as bound};
 
 const HELD: u64 = MINI_HELD;
 const AVAILABLE: u64 = 5 * GIB;
@@ -489,12 +489,6 @@ async fn under_load(
         steady.settle(w).await;
     }
     started
-}
-
-/// The longest a job passed by a load of jobs `job_s` long waits on the mini, as long as GitHub leaves it here: the
-/// hold, [`PASSED_LIMIT`], and a job of the load that started just before room was made again.
-fn bound(job_s: u64) -> u64 {
-    HOLD_WAIT.0 / 1000 + PASSED_LIMIT.0 / 1000 + job_s
 }
 
 // added: one host of a pool that the console does not name never offers a place in line: it would win the job from

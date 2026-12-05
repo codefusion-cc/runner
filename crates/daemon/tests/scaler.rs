@@ -1754,12 +1754,6 @@ async fn a_cf6g_passed_by_cf2g_jobs(take_back: bool) -> (Vec<Offer>, Option<u64>
     (offers, None)
 }
 
-/// The longest a cf-6g passed by the cf-2g jobs of [`a_cf6g_passed_by_cf2g_jobs`] waits: the hold, ten minutes passed,
-/// and one of their jobs.
-fn bound() -> u64 {
-    cf_budget::HOLD_WAIT.0 / 1000 + cf_daemon::PASSED_LIMIT.0 / 1000 + LOAD_JOB_S
-}
-
 /// What the polls offered while room was made again: at least the job's place, and never more than it and what the
 /// budget could start.
 fn offered_its_place_and_no_more(offers: &[Offer]) {
@@ -1782,12 +1776,16 @@ fn offered_its_place_and_no_more(offers: &[Offer]) {
 async fn a_cf6g_passed_past_the_place_limit_keeps_its_offer_while_room_is_made_again() {
     let (offers, started) = a_cf6g_passed_by_cf2g_jobs(false).await;
     offered_its_place_and_no_more(&offers);
-    assert!(
-        offers[0].second >= cf_daemon::PLACE_LIMIT.as_secs(),
-        "room made again before the place limit: {offers:?}"
-    );
     let after = started.expect("the cf-6g job never started");
-    assert!(after <= bound(), "the cf-6g job waited {after} s");
+    assert_eq!(
+        offers.last().map(|offer| offer.second),
+        Some(after - 5),
+        "offered at every poll of the room until it started"
+    );
+    assert!(
+        after <= support::world::passed_bound(LOAD_JOB_S),
+        "the cf-6g job waited {after} s"
+    );
 }
 
 // added: the same with GitHub taking the job back every 5 minutes: handed here again at the next poll that offers
@@ -1797,7 +1795,10 @@ async fn a_cf6g_taken_back_past_the_place_limit_is_offered_room_again_and_starts
     let (offers, started) = a_cf6g_passed_by_cf2g_jobs(true).await;
     offered_its_place_and_no_more(&offers);
     let after = started.unwrap_or_else(|| panic!("the cf-6g job never started: {offers:?}"));
-    assert!(after <= bound(), "the cf-6g job waited {after} s");
+    assert!(
+        after <= support::world::passed_bound(LOAD_JOB_S),
+        "the cf-6g job waited {after} s"
+    );
 }
 
 // added: the place is spared only while room is made again. A cf-6g that never fits beside a cf-4g on the mini is past

@@ -293,13 +293,19 @@ impl Load {
     }
 }
 
+/// The longest a job passed by a load of jobs `job_s` long waits on the mini, as long as GitHub leaves it here: the
+/// hold, [`cf_daemon::PASSED_LIMIT`], and a job of the load that started just before room was made again.
+pub fn passed_bound(job_s: u64) -> u64 {
+    cf_budget::HOLD_WAIT.0 / 1000 + cf_daemon::PASSED_LIMIT.0 / 1000 + job_s
+}
+
 /// A [`Load`] on a world's machines, second by second.
 pub struct Steady {
     size: Size,
     job_s: u64,
     /// Whether the wall clock goes on with the Mac's, for a scaler that reads it.
     wall: bool,
-    /// (runner, when its job ends, whether the next job of the load follows it)
+    /// (Actions runner, when its job ends, whether the next job of the load follows it)
     running: Vec<(String, u64, bool)>,
     waiting: Vec<Ticket>,
     /// The seconds since the load began.
@@ -374,7 +380,7 @@ impl Steady {
     }
 }
 
-/// Starts the machine of a slot that is ready, and its job: says its runner.
+/// Starts the machine of a slot that is ready, and its job: says its Actions runner.
 pub async fn begin(w: &mut World, ticket: Ticket, size: Size) -> String {
     let runner = w.start_as(ticket, size).await.expect("starts");
     w.github(EventKind::Started, &runner, "");

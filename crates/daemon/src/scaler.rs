@@ -667,7 +667,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
     /// How many of the jobs the places in line stand for were first assigned here [`PLACE_LIMIT`] ago or more: none
     /// while room is made again for the size, which comes only after its jobs were passed that long.
     fn overdue(&self) -> usize {
-        if self.slots.makes_room_again(self.config.size) {
+        if self.waiting.is_empty() || self.slots.makes_room_again(self.config.size) {
             return 0;
         }
         let now = self.clock.now();
