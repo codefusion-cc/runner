@@ -5671,6 +5671,10 @@ async fn a_settings_command_the_runner_cannot_take_says_why_and_changes_nothing(
             "memory per job: each job gets the memory its label names, cf-2g to cf-8g",
         ),
         (json!({"maxJobs": 2.5}), "jobs at once: a whole number"),
+        (
+            json!({"repos": []}),
+            "repositories: an empty list would serve every private repository; send null for the host's own",
+        ),
         (json!({}), "the command changes no setting"),
         (json!({"maxJobs": 40}), "max_jobs: between 1 and 32"),
     ] {

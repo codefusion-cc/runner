@@ -221,7 +221,7 @@ pub const SETTINGS: &[Setting] = &[
         file: "repos",
         live: false,
         scale: 1.0,
-        read: |v| names(v, "repositories: a list of owner/name"),
+        read: repositories,
     },
     Setting {
         console: "ciMemoryGb",
@@ -349,6 +349,19 @@ fn names(value: &serde_json::Value, wrong: &str) -> Result<serde_json::Value, St
     } else {
         Err(wrong.into())
     }
+}
+
+/// The repositories a host serves: a list of names, never an empty one, which in the settings file serves every
+/// private repository the App can see. The console says "the host's own" with `null`; an empty list sent to mean
+/// "none" would open the host to all of them.
+fn repositories(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    if value.as_array().is_some_and(Vec::is_empty) {
+        return Err(
+            "repositories: an empty list would serve every private repository; send null for the host's own"
+                .into(),
+        );
+    }
+    names(value, "repositories: a list of owner/name")
 }
 
 /// A whole number of a setting; else `wrong`.

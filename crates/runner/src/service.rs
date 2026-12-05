@@ -1880,6 +1880,48 @@ mod tests {
         FIXED.budget(config).expect("a budget").0
     }
 
+    /// The console's `settings` command, as the daemon takes it: read, then written by the settings file.
+    fn command(file: &ConfigFile, args: serde_json::Value) -> Result<(), String> {
+        file.change(&SettingsChange::from_args(Some(&args))?).map(|_| ())
+    }
+
+    /// An empty list of repositories serves every private repository in the host's file, so the console may not send
+    /// one: refused, neither file is touched. `null` gives the host's own list back, and a list of one serves that one.
+    #[test]
+    fn the_console_may_not_send_an_empty_list_of_repositories_and_null_gives_the_hosts_back() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "repos": ["org/host"]"#));
+        let file = here.file();
+        command(&file, serde_json::json!({"maxJobs": 2})).expect("taken");
+        let repos = || here.start().expect("a Runner starts on them").config.repos;
+        let (host, console) = (
+            std::fs::read(&here.path).expect("read"),
+            std::fs::read(console_settings::path(&here.state)).expect("read"),
+        );
+        assert_eq!(
+            command(&file, serde_json::json!({"repos": []})),
+            Err("repositories: an empty list would serve every private repository; send null for the host's own".into())
+        );
+        assert_eq!(std::fs::read(&here.path).expect("read"), host, "the host's file");
+        assert_eq!(
+            std::fs::read(console_settings::path(&here.state)).expect("read"),
+            console,
+            "the console's file"
+        );
+        assert_eq!(repos(), ["org/host"]);
+
+        command(&file, serde_json::json!({"repos": ["org/app"]})).expect("taken");
+        assert_eq!(repos(), ["org/app"]);
+        command(&file, serde_json::json!({"repos": null})).expect("taken");
+        assert_eq!(repos(), ["org/host"], "the host's own again");
+        assert_eq!(console_now(&here), Some(serde_json::json!({"max_jobs": 2})));
+        assert_eq!(
+            std::fs::read(&here.path).expect("read"),
+            host,
+            "the host's file is never written"
+        );
+    }
+
     /// The console's settings go into their own file in the state folder, for this user alone, never into the host's;
     /// a Runner started again runs with them, the budget's apply at once, and `null` puts the host's back.
     #[test]

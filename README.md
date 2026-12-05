@@ -145,9 +145,10 @@ A configuration file says what the Mac is:
   apply at the next start of a job, with no restart: a machine that runs keeps the memory and vCPUs it was given, a
   lower number starts nothing new until the running machines fit it, and a higher one starts more at once. `labels`,
   `onlyLabels`, `repos` and `maxJobHours` are kept the same way, and the Runner starts again on them once no machine
-  stands. The report's `limits` say each setting's value, whether it comes from the console, this file or the
-  default (`sources`), and this file's value under each the console set (`hostValues`). Values the console wrote into
-  this file before there was `console-settings.json` stay and count as this file's.
+  stands. An empty `repos` from the console is refused, as in this file it serves every private repository: `null`
+  gives this file's list back. The report's `limits` say each setting's value, whether it comes from the console,
+  this file or the default (`sources`), and this file's value under each the console set (`hostValues`). Values the
+  console wrote into this file before there was `console-settings.json` stay and count as this file's.
 - The Runner always starts. When it cannot use `console-settings.json` (cut short, no JSON, a key or value it does not
   take, larger than 64 KiB, or a value this file no longer allows), it starts on this file alone, keeps the console's
   as `console-settings.set-aside.json` beside it (in place of one kept aside before) and says why in the log and in the report

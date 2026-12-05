@@ -124,6 +124,19 @@ fn labels_kept_labels_and_repositories_are_lists_of_names_and_null_puts_them_bac
         Ok(Some(Some(json!([])))),
         "an empty list is a list"
     );
+    assert_eq!(
+        value_of(json!({"labels": []}), "labels"),
+        Ok(Some(Some(json!([])))),
+        "a host of no labels serves the jobs that ask for none"
+    );
+    assert_eq!(
+        read(json!({"repos": []})),
+        Err(
+            "repositories: an empty list would serve every private repository; send null for the host's own"
+                .into()
+        ),
+        "in the file an empty list serves them all"
+    );
     let hundred: Vec<String> = (0..100).map(|i| format!("org/app{i}")).collect();
     assert!(read(json!({"repos": hundred})).is_ok(), "a hundred names");
     let too_many: Vec<String> = (0..101).map(|i| format!("org/app{i}")).collect();

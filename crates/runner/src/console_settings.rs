@@ -87,6 +87,10 @@ fn parse(bytes: &[u8]) -> Result<Overrides, String> {
         if value.is_null() {
             return Err(format!("{key}: null"));
         }
+        // The console's command refuses it; in the host's file it serves every private repository.
+        if key == "repos" && value.as_array().is_some_and(Vec::is_empty) {
+            return Err("repos: an empty list, which would serve every private repository".into());
+        }
     }
     Ok(overrides)
 }
@@ -240,6 +244,11 @@ mod tests {
             Ok(object(json!({"max_jobs": 2, "vcpus": {"cf-4g": 3}})))
         );
         assert_eq!(parse(b"{}"), Ok(Overrides::new()));
+        assert_eq!(
+            parse(br#"{"labels": [], "only_labels": []}"#),
+            Ok(object(json!({"labels": [], "only_labels": []}))),
+            "no labels, none kept"
+        );
         for (bytes, why) in [
             (&b""[..], "EOF while parsing"),
             (b"{\"max_jobs\": 2", "EOF while parsing"),
@@ -252,6 +261,7 @@ mod tests {
             ),
             (br#"{"state_dir": "/tmp"}"#, "`state_dir` is no setting"),
             (br#"{"max_jobs": null}"#, "max_jobs: null"),
+            (br#"{"repos": []}"#, "repos: an empty list"),
         ] {
             let said = parse(bytes).expect_err("refused");
             assert!(said.contains(why), "{}: {said}", String::from_utf8_lossy(bytes));
