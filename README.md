@@ -344,10 +344,10 @@ A workflow moves a job onto them through a repository variable that falls back t
 a host while the fleet updates:
 
 ```yaml
-runs-on: ${{ vars.DEPLOY_RUNS_ON || 'cf-2g' }}
+runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'cf-2g' }}
 ```
 
-Set the variable to `cf-deploy` only once every host runs a Runner that knows the labels. A job on a label no host
+Set `CI_RUNNER_DEPLOY` to `cf-deploy` only once every host runs a Runner that knows the labels. A job on a label no host
 serves waits at GitHub, and an older Runner reads `cf-deploy` as a host label it does not have.
 
 Jobs of the trusted runner group (production deploys, npm publish) stay where they are: these labels change nothing
