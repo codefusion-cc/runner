@@ -1107,3 +1107,77 @@ fn the_gate_takes_only_a_whole_commit() {
     }
     assert_eq!(api.requests().len(), 0);
 }
+
+/// `console_overrides` of the script, sourced: the host's configuration and the console's settings; its lines.
+fn console_overrides(host: &str, console: &str) -> Vec<String> {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/host-setup.sh");
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            "source \"$1\" && console_overrides \"$2\" \"$3\"",
+            "bash",
+            script,
+            host,
+            console,
+        ])
+        .output()
+        .expect("bash runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("text")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A host's run says each setting the console holds over the host's, with the host's value that applies once the
+/// console clears it, or its default.
+#[test]
+fn each_setting_the_console_holds_over_the_hosts_is_said() {
+    assert_eq!(
+        console_overrides(
+            r#"{"machine": "lon1", "ci_memory_gb": 30, "repos": ["org/app"]}"#,
+            r#"{"ci_memory_gb": 24, "max_jobs": 2, "vcpus": {"cf-4g": 2}, "repos": ["org/app", "org/ops"]}"#,
+        ),
+        [
+            "ci_memory_gb: the console set 24; the host's 30 applies once the console clears it",
+            "max_jobs: the console set 2; the host's default applies once the console clears it",
+            r#"vcpus: the console set {"cf-4g":2}; the host's default applies once the console clears it"#,
+            r#"repos: the console set ["org/app","org/ops"]; the host's ["org/app"] applies once the console clears it"#,
+        ]
+    );
+    assert_eq!(
+        console_overrides("{}", "{}"),
+        Vec::<String>::new(),
+        "a console that sets nothing"
+    );
+    assert_eq!(
+        console_overrides("{}", "[1]"),
+        ["the console's settings are no JSON object; the Runner keeps them aside when it starts"]
+    );
+}
+
+/// The script reads the console's file and never writes, moves or removes it: the console's settings are the
+/// console's to change.
+#[test]
+fn the_script_never_writes_the_consoles_settings() {
+    let script = include_str!("../../scripts/host-setup.sh");
+    let lines: Vec<&str> = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| line.contains("console-settings") || line.contains("console_file"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "  local console_file=$state/console-settings.json overrides line",
+            "  if [[ -f $console_file ]]; then",
+            "      console_overrides \"$wanted\" \"$(user_file \"$console_file\" | jq -c . 2>/dev/null || echo null)\" 2>/dev/null",
+        ],
+        "read through user_file alone"
+    );
+}
