@@ -403,6 +403,9 @@ struct Shared<H, V> {
     kept: Kept,
     /// What GitHub answered about the repositories of a kept list when asked with no token.
     strangers: Mutex<Strangers>,
+    /// GitHub's clock less this host's, in seconds, by the last answer that carried a `Date`: the age of a kept list
+    /// is measured on GitHub's clock also when a refusal has none (a dropped connection, the console out of reach).
+    github_offset: Mutex<Option<i64>>,
     /// What the last look said of the kept lists it served from, for the status on the machine.
     kept_said: Mutex<Option<String>>,
     results: Mutex<Vec<CommandResult>>,
@@ -692,11 +695,24 @@ fn held_back(what: &str, limit: &Limit) -> String {
 }
 
 /// GitHub's clock at `now`: the `Date` of its `refusal`, which came at `at` by this host's clock, moved on by the time
-/// since. This host's clock when the refusal had none.
-fn github_now(refusal: &cf_ghapp::Error, at: SystemTime, now: SystemTime) -> SystemTime {
+/// since. When the refusal had none, this host's clock moved by `offset`, GitHub's clock less this host's by the last
+/// answer that had one; this host's clock alone when none had.
+fn github_now(refusal: &cf_ghapp::Error, at: SystemTime, now: SystemTime, offset: Option<i64>) -> SystemTime {
     match refusal.server_time() {
         Some(then) => crate::time_of(then.saturating_add(secs(now).saturating_sub(secs(at)))),
-        None => now,
+        None => crate::time_of(secs(now).saturating_add(offset.unwrap_or(0))),
+    }
+}
+
+/// Why a kept list read at `read_at` no longer starts anything at GitHub's `now`: its age, or a date after `now`.
+fn past_its_age(read_at: SystemTime, now: SystemTime) -> String {
+    if now < read_at {
+        "is dated after GitHub's now".into()
+    } else {
+        format!(
+            "is older than {} minutes",
+            crate::github_cache::KEPT_FOR.as_secs() / 60
+        )
     }
 }
 
@@ -902,6 +918,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 limits: Mutex::new(Limits::default()),
                 kept,
                 strangers: Mutex::new(Strangers::default()),
+                github_offset: Mutex::new(None),
                 kept_said: Mutex::new(None),
                 refused: Mutex::new(BTreeMap::new()),
                 sweeping: AsyncMutex::new(()),
@@ -2169,6 +2186,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     // Kept as read at GitHub's clock (its `Date`), as its age is measured, so a host whose clock
                     // runs ahead does not make it look fresher; at this host's when the answer had no `Date`.
                     let read_at = dated.map_or_else(|| shared.clock.now(), crate::time_of);
+                    if let Some(dated) = dated {
+                        *shared.github_offset.lock().expect("offset") =
+                            Some(dated.saturating_sub(secs(shared.clock.now())));
+                    }
                     shared.kept.keep(installation.id, &repos, read_at, &listed_ids);
                     repos
                 }
@@ -2204,7 +2225,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     // and GitHub's answers bound the sets it keeps whatever GitHub answers for the list: it then
                     // starts nothing and only keeps or closes the sets served.
                     let signature = refusal.is_rate_limit_signature();
-                    let github_now = github_now(&refusal, refused_at, shared.clock.now());
+                    let offset = {
+                        let mut offset = shared.github_offset.lock().expect("offset");
+                        if let Some(then) = refusal.server_time() {
+                            *offset = Some(then.saturating_sub(secs(refused_at)));
+                        }
+                        *offset
+                    };
+                    let github_now = github_now(&refusal, refused_at, shared.clock.now(), offset);
                     let from_disk = if read_before || !(signature || was_kept) {
                         Err(None)
                     } else {
@@ -2218,16 +2246,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         Ok((repos, read_at)) => (repos, read_at, None),
                         Err(why) => match shared
                             .kept
-                            .too_old(installation.id, github_now)
+                            .too_old(installation.id, github_now, was_kept)
                             .filter(|_| why.is_some())
                         {
                             Some((repos, read_at)) => {
                                 problems.push(format!("{problem}; {}", why.unwrap_or_default()));
                                 let stale = format!(
-                                    "its last confirmation, the list read at {}, is older than {} minutes; GitHub's \
-                                     limit resets at {resets}",
+                                    "its last confirmation, the list read at {}, {}; GitHub's limit resets at {resets}",
                                     clock_time(secs(read_at)),
-                                    crate::github_cache::KEPT_FOR.as_secs() / 60,
+                                    past_its_age(read_at, github_now),
                                 );
                                 (repos, read_at, Some(stale))
                             }
@@ -2247,11 +2274,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             clock_time(secs(read_at)),
                         ),
                         Some(_) => format!(
-                            "installation {}: the list read at {} is older than {} minutes, so it starts nothing \
-                             and keeps only the sets of what GitHub showed still private in the last {} minutes; GitHub's limit resets at {resets}",
+                            "installation {}: the list read at {} {}, so it starts nothing and keeps only the sets \
+                             of what GitHub showed still private in the last {} minutes; GitHub's limit resets at \
+                             {resets}",
                             installation.id,
                             clock_time(secs(read_at)),
-                            crate::github_cache::KEPT_FOR.as_secs() / 60,
+                            past_its_age(read_at, github_now),
                             VISIBILITY_KEEP.as_secs() / 60,
                         ),
                     };

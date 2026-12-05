@@ -137,9 +137,12 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   for the sets it serves, and starts nothing. Past 90 minutes the list starts nothing, and a set it keeps closes
   unless GitHub said within 30 minutes that its repository is as the list says; one the ten-a-look bound kept from
   being asked closes once GitHub's last answer about it is 35 minutes old (30, and one look). A job already running
-  ends as usual. So a set served from the kept list closes at most 130 minutes after the list was read, plus the
-  length of the look that closes it, whatever GitHub answers, unless GitHub keeps saying its repository is private:
-  confirmed at 89, the answer stands to 119, the set stays unasked to 124, and the next look comes within 5. A set
+  ends as usual. Ages are on GitHub's clock: a refusal with no `Date` (a dropped connection, the console out of
+  reach) moves this host's clock by the offset of the last answer that had one, and a list dated after GitHub's now
+  once sets were served from it counts as past its age. So a set served from the kept list closes at most 130
+  minutes after the list was read by GitHub's clock, plus the length of the look that closes it, whatever GitHub
+  answers, unless GitHub keeps saying its repository is private: confirmed at 89, the answer stands to 119, the set
+  stays unasked to 124, and the next look comes within 5. A set
   served from a list read in this run of the host keeps the rule before kept lists and runs on until a list is read. The console's `discoveryError` and
   `codefusion-runner status` say `serving from a list read at 17:02Z; GitHub's limit resets at 17:25Z`.
 - Every REST answer names the installation's rate limit (`x-ratelimit-remaining`, `-limit`, `-reset`); the Runner

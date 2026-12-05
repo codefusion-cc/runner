@@ -2003,6 +2003,90 @@ async fn a_set_kept_from_the_list_closes_past_ninety_minutes_whatever_github_ans
     }
 }
 
+/// GitHub's clock `skew` seconds ahead of this host's (negative: behind), as time passes on both.
+fn github_ahead(rig: &Rig, skew: i64) {
+    let host_ahead = epoch(rig.clock.now()) - epoch(std::time::SystemTime::now());
+    rig.github.set_clock_offset(host_ahead + skew);
+}
+
+/// The list refused for GitHub's rate limit, with GitHub's `Date` at `github_now` and its reset 3 hours on.
+fn rate_limited_at(github_now: i64) -> Reply {
+    rate_limited(Some(&(github_now + 3 * 3600).to_string()))
+        .with_header("date", &cf_fake_github::http_date(github_now))
+}
+
+/// A host whose clock is not GitHub's adopts a kept list on a dated refusal, then the list's calls fail with no
+/// `Date` at all: the list's age goes on by GitHub's clock, through the offset of the last answer that had one. Its
+/// set closes past 90 minutes by GitHub's clock, neither never (a host behind GitHub's) nor early (one ahead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_with_no_date_ages_the_kept_list_by_githubs_last_clock() {
+    for skew in [2 * 3600, 10 * 60, -2 * 3600] {
+        let mut rig = Rig::lasting(2).await;
+        github_ahead(&rig, skew);
+        rig.service.discover().await;
+        until("the scale set's session", || {
+            rig.github.scale_sets().iter().any(|s| s.has_session)
+        })
+        .await;
+        let before = served_sets(&rig);
+        rig.restart().await;
+        github_ahead(&rig, skew);
+        rig.github
+            .fail_until_recovered(LISTING, rate_limited_at(epoch(rig.clock.now()) + skew));
+        rig.service.discover().await;
+        assert_eq!(served_sets(&rig), before, "{skew}: served from the kept list");
+
+        rig.github.recover(LISTING);
+        rig.github.fail_until_recovered(LISTING, Reply::Drop);
+        rig.github
+            .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+        rig.later(Duration::from_secs(89 * 60));
+        github_ahead(&rig, skew);
+        rig.service.discover().await;
+        assert_eq!(served_sets(&rig), before, "{skew}: 89 minutes by GitHub's clock");
+        rig.later(Duration::from_secs(2 * 60));
+        github_ahead(&rig, skew);
+        rig.service.discover().await;
+        assert!(served_sets(&rig).is_empty(), "{skew}: {:?}", served_sets(&rig));
+    }
+}
+
+/// Once a set was served from the kept list, a refusal whose `Date` puts the list in the future (GitHub's clock, or
+/// this host's, moved back) does not make its age unknown: the list counts as past it, and the set closes with no
+/// answer about its repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_list_dated_in_the_future_after_it_served_closes_its_sets() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    let read = epoch(rig.clock.now());
+    // A reset a minute on, so the next look asks again.
+    rig.github.fail_until_recovered(
+        LISTING,
+        rate_limited(Some(&(read + 120).to_string()))
+            .with_header("date", &cf_fake_github::http_date(read + 60)),
+    );
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    rig.github.recover(LISTING);
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited_at(read - 10 * 60));
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    // Past the answer GitHub gave at the adoption.
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(error.contains("is dated after GitHub's now"), "{error}");
+}
+
 /// The App's installations refused (the console cannot be reached) while a set is served from the kept list: it
 /// stays under 90 minutes, and closes past them with no answer about its repository.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5568,6 +5652,9 @@ async fn a_machine_past_its_idle_limit_whose_start_was_lost_keeps_its_job() {
     );
     rig.github.complete_job(&runner, "succeeded");
     rig.parts.vms.end(job_name(&runner), End::Ok);
+    // With no session, the end is the sweep's to hear, once `RESULT_WAIT` passed: passed here, not round by round.
+    rig.later(RESULT_WAIT + Duration::from_secs(1));
+    pass(&rig.machines, RESULT_WAIT.as_secs() + 1);
     until("the job's end at the console", || {
         heard(&rig, &runner) == (true, true)
     })
