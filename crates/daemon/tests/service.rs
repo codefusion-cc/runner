@@ -110,8 +110,12 @@ impl Rig {
     async fn with_session() -> Rig {
         let mut rig = Rig::new(2).await;
         rig.service.discover().await;
-        until("the scale set's session", || {
-            rig.github.scale_sets().iter().any(|s| s.has_session)
+        // Recorded just after GitHub opened it: a test that reads the record must not race the write.
+        until("the scale set's session, open and recorded", || {
+            rig.github
+                .scale_sets()
+                .iter()
+                .any(|s| s.has_session && recorded_session(&rig, &s.name).is_some())
         })
         .await;
         rig.stop_pump().await;
@@ -1185,6 +1189,11 @@ async fn a_runner_started_again_while_the_limit_is_used_up_serves_the_scale_sets
         .into_iter()
         .map(|s| (s.id, s.name))
         .collect();
+    until("its session recorded", || {
+        recorded_session(&rig, &before[0].1).is_some()
+    })
+    .await;
+    let old = recorded_session(&rig, &before[0].1).expect("recorded");
     rig.restart().await;
     rig.github
         .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
@@ -1208,6 +1217,23 @@ async fn a_runner_started_again_while_the_limit_is_used_up_serves_the_scale_sets
             .is_some_and(|e| e.contains("org/app: its workflows could not be read")),
         "still said"
     );
+    // A scale set served on what it stands on records its session and ends it on a stop, as one a look read does.
+    let (set, name) = &before[0];
+    until("the new Runner's own session recorded", || {
+        recorded_session(&rig, name).is_some_and(|now| now != old)
+    })
+    .await;
+    let session = recorded_session(&rig, name).expect("its session recorded");
+    let deletes = session_deletes(&rig, *set).len();
+    rig.service.shutdown().await;
+    let ended = session_deletes(&rig, *set);
+    assert_eq!(ended.len(), deletes + 1, "the stop ended it: {ended:?}");
+    assert!(ended[deletes].ends_with(&session), "{ended:?}");
+    assert!(
+        !rig.github.scale_sets()[0].has_session,
+        "GitHub holds no session of it"
+    );
+    assert_eq!(recorded_session(&rig, name), None, "and forgot it");
 }
 
 /// A Runner started again while GitHub fails otherwise stands on nothing: only a rate limit says what it served
@@ -8748,7 +8774,10 @@ async fn two_sessions() -> Rig {
     rig.service.discover().await;
     until("a session for each repository's scale set", || {
         let sets = rig.github.scale_sets();
-        sets.len() == 2 && sets.iter().all(|s| s.has_session)
+        sets.len() == 2
+            && sets
+                .iter()
+                .all(|s| s.has_session && recorded_session(&rig, &s.name).is_some())
     })
     .await;
     rig.stop_pump().await;
