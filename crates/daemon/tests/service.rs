@@ -8782,26 +8782,46 @@ fn overcommitting() -> Settings {
 }
 
 // added: the report says the CPU overcommit the host runs with: what its file says where it may overcommit, 100 where
-// the file says nothing, on a Mac, and on a trusted host, which runs one machine on its CPUs. It is not a limit of the
+// the file says nothing, on a Mac, and on a trusted host, which runs one machine on its CPUs. With it, the wait limit
+// in force: the file's or 40 where the host overcommits, else 100, which stops nothing. Neither is a limit of the
 // `settings` command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_report_says_the_cpu_overcommit_in_force() {
-    for (what, settings, percent) in [
-        ("a headless host at 150", overcommitting(), 150),
+    let waiting_60 = Settings::for_headless(cf_daemon::testing::TEST_MAC, 16)
+        .limited(&cf_budget::Limits {
+            cpu_overcommit_percent: Some(150),
+            overcommit_wait_percent: Some(60),
+            ..cf_budget::Limits::default()
+        })
+        .expect("a headless host may overcommit");
+    // 105% of 16 CPUs rounds down to 16 vCPUs: the file says an overcommit, but the host books 1:1.
+    let rounds_to_none = Settings::for_headless(cf_daemon::testing::TEST_MAC, 16)
+        .limited(&cf_budget::Limits {
+            cpu_overcommit_percent: Some(105),
+            ..cf_budget::Limits::default()
+        })
+        .expect("a headless host may overcommit");
+    assert!(!rounds_to_none.overcommits());
+    for (what, settings, percent, wait) in [
+        ("a headless host at 150", overcommitting(), 150, 40),
+        ("a headless host at 105, booking 1:1", rounds_to_none, 105, 100),
+        ("a headless host at 150 waiting up to 60%", waiting_60, 150, 60),
         (
             "a headless host whose file says nothing",
             Settings::for_headless(cf_daemon::testing::TEST_MAC, 16),
             100,
+            100,
         ),
-        ("a Mac", settings_for(2), 100),
-        ("a trusted host", overcommitting().one_at_a_time(16), 100),
+        ("a Mac", settings_for(2), 100, 100),
+        ("a trusted host", overcommitting().one_at_a_time(16), 100, 100),
     ] {
         let rig = Rig::with_settings(settings).await;
         let report = rig.report();
         assert_eq!(report["status"]["cpuOvercommitPercent"], json!(percent), "{what}");
+        assert_eq!(report["status"]["overcommitWaitPercent"], json!(wait), "{what}");
         let limits = report["limits"].as_object().expect("the report's limits");
         assert!(
-            !limits.contains_key("cpuOvercommitPercent"),
+            !limits.contains_key("cpuOvercommitPercent") && !limits.contains_key("overcommitWaitPercent"),
             "{what}: not a limit"
         );
         rig.settles("the console took it", || {

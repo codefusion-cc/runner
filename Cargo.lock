@@ -393,6 +393,7 @@ dependencies = [
 name = "cf-vmhost"
 version = "0.1.0"
 dependencies = [
+ "cf-clock",
  "cf-guest-proto",
  "cf-image",
  "cf-nft",

@@ -4,8 +4,8 @@ use thiserror::Error;
 
 use crate::level::{Watch, disk_low, person_there, profile_for, under_stop};
 use crate::{
-    CPU_WINDOW, DEFER_LIMIT, HOLD_WAIT, Hold, HostReading, Level, Millis, Now, Profile, Settings,
-    SettingsError, Size, Trouble,
+    CPU_WAIT_FRESH, CPU_WAIT_READINGS, CPU_WAIT_SETTLE, CPU_WINDOW, DEFER_LIMIT, HOLD_WAIT, Hold,
+    HostReading, Level, Millis, Now, Profile, Settings, SettingsError, Size, Trouble,
 };
 
 /// What decides an assigned job's place in line besides when it came ([`Budget::assign_in_turn`]).
@@ -110,6 +110,11 @@ pub enum Refusal {
     /// spare, and it has not: how busy its cores were, in percent, or `None` when it did not say
     /// ([`Settings::overcommit_busy_percent`]).
     CpusBusy { busy_percent: Option<u32> },
+    /// The vCPUs would add up past the CPUs CI may use, and the running machines' vCPUs waited for the host's CPUs
+    /// more than the owner allows ([`Settings::overcommit_wait_percent`]): the wait the rule saw, in hundredths of a
+    /// percent ([`Budget::host_cpu_wait`]), and the limit in force, in percent: the reopen figure under it while the
+    /// wait closed the host ([`Settings::overcommit_reopen_percent`]).
+    CpusWaiting { wait: u32, limit_percent: u32 },
     /// As many VMs run as the owner allows at once ([`Settings::max_machines`]).
     Machines { cap: u32 },
     /// The Mac could not keep its floor if every VM grew to its full size.
@@ -135,12 +140,22 @@ impl Refusal {
             Refusal::Full { .. } => "full",
             Refusal::Cpus { .. } => "cpus",
             Refusal::CpusBusy { .. } => "cpus-busy",
+            Refusal::CpusWaiting { .. } => "cpus-waiting",
             Refusal::Machines { .. } => "max-jobs",
             Refusal::Memory { .. } => "memory",
             Refusal::AssignedFirst { .. } => "assigned-first",
             Refusal::MakingRoom { .. } => "making-room",
             Refusal::MacOs { .. } => "macos-full",
         }
+    }
+
+    /// Whether it says the CPUs are what is missing: their count, how busy they are or how long machines wait for
+    /// them. On a host that overcommits, a job kept out so holds nobody else up.
+    pub const fn lacks_cpus(&self) -> bool {
+        matches!(
+            self,
+            Refusal::Cpus { .. } | Refusal::CpusBusy { .. } | Refusal::CpusWaiting { .. }
+        )
     }
 
     const fn level(&self) -> Level {
@@ -265,6 +280,13 @@ pub struct Status {
     pub reading: Option<HostReading>,
     /// What would fit now.
     pub free: Free,
+    /// On a host that overcommits its CPUs, how long the running machines' vCPUs waited for the host's as of the
+    /// newest reading: what a machine past the CPUs is held to ([`Budget::host_cpu_wait`]). `None` elsewhere, and
+    /// while no machine says.
+    pub cpu_wait: Option<u32>,
+    /// The wait limit in force, in percent, read with `cpu_wait` so the two always go together:
+    /// [`Settings::overcommit_wait_percent`], or [`crate::CPU_WAIT_REOPEN`] under it while the wait closed the host.
+    pub cpu_wait_limit_percent: u32,
 }
 
 /// One slot the budget counts, as [`Status`] shows it.
@@ -345,7 +367,7 @@ pub fn admit(
         charges,
         size,
         settings.vcpus_of(size),
-        CpuRoom::of(settings, limits, None, 0),
+        CpuRoom::of(settings, limits, None, 0, None),
     )
 }
 
@@ -360,15 +382,27 @@ struct CpuRoom {
     busy_percent: Option<u32>,
     /// The vCPUs of the machines too new for that busy share to show them all ([`CPU_WINDOW`]).
     unshown: u32,
+    /// [`Budget::host_cpu_wait`]: `None` when no reading says.
+    wait: Option<u32>,
+    /// The most `wait` may be for a machine to start past the CPUs, in percent ([`Budget::wait_limit`]).
+    wait_limit_percent: u32,
 }
 
 impl CpuRoom {
-    fn of(settings: &Settings, limits: &Profile, busy_percent: Option<u32>, unshown: u32) -> CpuRoom {
+    fn of(
+        settings: &Settings,
+        limits: &Profile,
+        busy_percent: Option<u32>,
+        unshown: u32,
+        wait: Option<u32>,
+    ) -> CpuRoom {
         CpuRoom {
             cpus: limits.cpus,
             booked: settings.booked_cpus(limits.cpus),
             busy_percent,
             unshown,
+            wait,
+            wait_limit_percent: settings.overcommit_wait_percent,
         }
     }
 
@@ -449,6 +483,16 @@ fn admit_with(
                 busy_percent: room.busy_percent,
             });
         }
+        // And only while the machines that run are not kept waiting for the cores already. No reading is no word:
+        // the busy share above still bounds the start.
+        if let Some(wait) = room.wait
+            && wait > room.wait_limit_percent.saturating_mul(100)
+        {
+            return Err(Refusal::CpusWaiting {
+                wait,
+                limit_percent: room.wait_limit_percent,
+            });
+        }
     }
     let needed = to_come
         .saturating_add(settings.host_bytes(size))
@@ -473,6 +517,9 @@ struct Slot {
     began: Option<Millis>,
     /// The newest measurement, and when it came.
     usage: Option<(Millis, Usage)>,
+    /// Its newest readings of how long its vCPUs waited for the host's CPUs, newest first: when each was read on the
+    /// host ([`Now::elapsed`]'s clock) and the share, in hundredths of a percent ([`Budget::cpu_wait`]).
+    waits: [Option<(Millis, u32)>; CPU_WAIT_READINGS],
     /// What of the VM's size admission takes as gone from the host already: its resident size as far as the
     /// reading in hand can show it. A measurement newer than that reading does not raise it.
     settled_bytes: u64,
@@ -535,6 +582,9 @@ pub struct Budget {
     last_eviction: Option<Millis>,
     /// The size room is made for ([`Budget::make_room`]).
     making_room: Option<Size>,
+    /// Whether the machines' wait for the host's CPUs went over its limit and has not yet fallen
+    /// [`crate::CPU_WAIT_REOPEN`] under it ([`Budget::wait_limit`]). Cleared whenever there is no figure.
+    wait_closed: bool,
 }
 
 impl Budget {
@@ -553,6 +603,7 @@ impl Budget {
             holds: BTreeSet::new(),
             last_eviction: None,
             making_room: None,
+            wait_closed: false,
         })
     }
 
@@ -562,9 +613,13 @@ impl Budget {
     }
 
     /// Replaces the settings. Slots already granted keep what they were granted and stay counted; a smaller cap
-    /// stops new slots until enough of them are released.
+    /// stops new slots until enough of them are released. A host the machines' wait closed stays closed unless the
+    /// wait limit changed or the host no longer overcommits.
     pub fn set_settings(&mut self, settings: Settings) -> Result<(), SettingsError> {
         settings.check()?;
+        // The band holds while the limit it closed on holds.
+        self.wait_closed &= settings.overcommits()
+            && settings.overcommit_wait_percent == self.settings.overcommit_wait_percent;
         self.settings = settings;
         Ok(())
     }
@@ -622,6 +677,15 @@ impl Budget {
         for id in &expired {
             self.slots.remove(id);
         }
+        // Closed past the CPUs while the wait is over its limit, open again once it falls 5 points under it; no
+        // figure is no word, whatever the last one said.
+        let wait = self.cpu_wait_of(self.watch.fresh(&self.settings, now));
+        self.wait_closed = match wait {
+            None => false,
+            Some(wait) if wait > self.settings.overcommit_wait_percent.saturating_mul(100) => true,
+            Some(wait) if wait <= self.settings.overcommit_reopen_percent().saturating_mul(100) => false,
+            Some(_) => self.wait_closed,
+        };
         let evict = self.pick_eviction(now);
         let mut started = Vec::new();
         // Those passed that the host keeps out for now: one that lacks only CPUs is passed only by a job that leaves
@@ -947,6 +1011,58 @@ impl Budget {
         Ok(())
     }
 
+    /// Records how long a slot's machine's vCPUs waited for the host's CPUs over the 10 s before `at`, when it was
+    /// read on the host ([`Now::elapsed`]'s clock): `share` in hundredths of a percent, cut to 100%. The same reading
+    /// told again, one older than the newest, and one read in the machine's first [`CPU_WAIT_SETTLE`] (its boot's
+    /// stall, which the kernel's 10 s average still carries) change nothing; the slot keeps its
+    /// [`CPU_WAIT_READINGS`] newest.
+    pub fn cpu_wait(&mut self, slot: SlotId, at: Millis, share: u32) -> Result<(), UnknownSlot> {
+        let held = self.slots.get_mut(&slot).ok_or(UnknownSlot(slot))?;
+        let booting = held.began.is_some_and(|began| at.since(began) < CPU_WAIT_SETTLE);
+        if booting || held.waits[0].is_some_and(|(newest, _)| at <= newest) {
+            return Ok(());
+        }
+        held.waits.rotate_right(1);
+        held.waits[0] = Some((at, share.min(10_000)));
+        Ok(())
+    }
+
+    /// How long the running machines' vCPUs waited for the host's CPUs as of `at`, in hundredths of a percent: what
+    /// [`Settings::overcommit_wait_percent`] is held against. Each machine counts with the mean of its readings of
+    /// the last [`CPU_WAIT_FRESH`], if it has two, and the machines with their vCPUs. A machine granted less than
+    /// [`CPU_WINDOW`] before is left out, as the busy share leaves it out and counts it as half a busy core a vCPU.
+    /// `None`, which stops nothing, when no machine says, or when those that say have fewer than half the vCPUs of
+    /// the machines past that age: a reading that is missing or old is no word, never a wait of nothing and never a
+    /// stop.
+    pub fn host_cpu_wait(&self, at: Millis) -> Option<u32> {
+        let mut running = 0u64;
+        let mut said = 0u64;
+        let mut weighed = 0u64;
+        for slot in self.slots.values().filter(|slot| slot.expires.is_none()) {
+            if slot.began.is_some_and(|began| at.since(began) < CPU_WINDOW) {
+                continue;
+            }
+            let cpus = u64::from(slot.cpus);
+            running += cpus;
+            let (count, sum) = slot
+                .waits
+                .iter()
+                .flatten()
+                .filter(|(when, _)| at.since(*when) <= CPU_WAIT_FRESH)
+                .fold((0u64, 0u64), |(count, sum), (_, share)| {
+                    (count + 1, sum + u64::from(*share))
+                });
+            if count >= 2 {
+                said += cpus;
+                weighed += sum * cpus / count;
+            }
+        }
+        if said == 0 || said * 2 < running {
+            return None;
+        }
+        u32::try_from(weighed / said).ok()
+    }
+
     /// Whether the disk keeps `bytes` free above the hold ([`Settings::disk_hold_bytes`]) on the newest reading,
     /// with what the system frees as soon as it is needed, and is not under the stop
     /// ([`Settings::disk_evict_bytes`]): room for a job whose disk may grow by that much.
@@ -1064,6 +1180,7 @@ impl Budget {
     /// Everything the tray, the console and `status` show.
     pub fn status(&self, now: Now) -> Status {
         let reading = self.watch.fresh(&self.settings, now).copied();
+        let cpu_wait = self.cpu_wait_of(reading.as_ref());
         Status {
             level: self.level(now),
             closed_by: self.closed_by(now),
@@ -1084,6 +1201,13 @@ impl Budget {
                 })
                 .collect(),
             waiting: self.waiting_now(now),
+            cpu_wait,
+            // With no figure the band stops nothing, even before the next look clears it.
+            cpu_wait_limit_percent: if cpu_wait.is_some() {
+                self.wait_limit()
+            } else {
+                self.settings.overcommit_wait_percent
+            },
             reading,
             free: self.free(now),
         }
@@ -1171,7 +1295,11 @@ impl Budget {
         size: Size,
         cpus: u32,
     ) -> Result<(), Refusal> {
-        let room = self.cpu_room(limits, reading, &[]).raised(cpus);
+        // One put first does not wait for the machines' wait: the busy share alone bounds it past the CPUs.
+        let room = CpuRoom {
+            wait: None,
+            ..self.cpu_room(limits, reading, &[]).raised(cpus)
+        };
         let (settings, limits) = self.raised(limits, size);
         admit_with(
             &settings,
@@ -1320,7 +1448,7 @@ impl Budget {
             waiter.size,
             self.settings.vcpus_as(waiter.size, waiter.turn.macos),
             // Alone, it never goes past the CPUs, so how busy they are does not matter.
-            CpuRoom::of(&self.settings, &limits, reading.cpu_busy_percent, 0),
+            CpuRoom::of(&self.settings, &limits, reading.cpu_busy_percent, 0, None),
         )
         .is_ok()
     }
@@ -1336,7 +1464,7 @@ impl Budget {
         why: Refusal,
         beside: &[Size],
     ) -> bool {
-        if !matches!(why, Refusal::Cpus { .. } | Refusal::CpusBusy { .. }) {
+        if !why.lacks_cpus() {
             return false;
         }
         let any_cpus = CpuRoom {
@@ -1344,6 +1472,8 @@ impl Budget {
             booked: u32::MAX,
             busy_percent: None,
             unshown: 0,
+            wait: None,
+            wait_limit_percent: 100,
         };
         // One put first is fitted with one machine more than the counts allow ([`Budget::admits_first`]): so here.
         let (settings, limits) = if waiter.turn.first {
@@ -1395,7 +1525,34 @@ impl Budget {
             .map(|slot| slot.cpus)
             .chain(offered.iter().map(|&size| self.settings.vcpus_of(size)))
             .fold(0u32, u32::saturating_add);
-        CpuRoom::of(&self.settings, limits, reading.cpu_busy_percent, unshown)
+        CpuRoom {
+            wait_limit_percent: self.wait_limit(),
+            ..CpuRoom::of(
+                &self.settings,
+                limits,
+                reading.cpu_busy_percent,
+                unshown,
+                self.host_cpu_wait(reading.at.elapsed),
+            )
+        }
+    }
+
+    /// The most the machines' wait may be, in percent, for a machine to start past the CPUs:
+    /// [`Settings::overcommit_wait_percent`], or [`crate::CPU_WAIT_REOPEN`] under it while the wait closed the host.
+    fn wait_limit(&self) -> u32 {
+        if self.wait_closed {
+            self.settings.overcommit_reopen_percent()
+        } else {
+            self.settings.overcommit_wait_percent
+        }
+    }
+
+    /// The machines' wait as of `reading` on a host that overcommits ([`Budget::host_cpu_wait`]): `None` elsewhere,
+    /// without a fresh reading, and while no machine says.
+    fn cpu_wait_of(&self, reading: Option<&HostReading>) -> Option<u32> {
+        reading
+            .filter(|_| self.settings.overcommits())
+            .and_then(|reading| self.host_cpu_wait(reading.at.elapsed))
     }
 
     /// Every slot as admission counts it.
@@ -1537,6 +1694,7 @@ impl Budget {
                 origin,
                 began,
                 usage: None,
+                waits: [None; CPU_WAIT_READINGS],
                 settled_bytes: 0,
                 evicting: false,
                 order: self.inserted,

@@ -337,7 +337,12 @@ fn overdue(settings: &Settings, waiter: &Waiting) -> bool {
 /// frees. Not a hold, a trouble, the person or a Mac that calms down. Nor, on a host that overcommits its CPUs, its
 /// CPUs: a job that lacks only those holds nobody back there ([`Settings::overcommits`]).
 fn held_back(settings: &Settings, why: Option<Refusal>) -> bool {
-    if settings.overcommits() && matches!(why, Some(Refusal::Cpus { .. } | Refusal::CpusBusy { .. })) {
+    if settings.overcommits()
+        && matches!(
+            why,
+            Some(Refusal::Cpus { .. } | Refusal::CpusBusy { .. } | Refusal::CpusWaiting { .. })
+        )
+    {
         return false;
     }
     matches!(

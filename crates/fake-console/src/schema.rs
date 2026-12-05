@@ -380,8 +380,9 @@ fn status(v: &Value, path: &str) -> Check {
     // look at GitHub ended. So is `githubRateLimits`, each installation's REST rate limit as GitHub last said it
     // (`[{ installation, remaining, limit?, resetAt }]`), which no console reads yet, and `githubCalls`, the REST calls
     // counted per credential and group (`{ since, counts: [{ credential, id?, group, counted, notModified, refused }] }`),
-    // `cpuOvercommitPercent`, the CPU overcommit the host runs with (a whole number, 100 to 200), and `holdSeconds`,
-    // how long a job that cannot start yet holds the host (a whole number, 0 to 300).
+    // `cpuOvercommitPercent`, the CPU overcommit the host runs with (a whole number, 100 to 200), `holdSeconds`,
+    // how long a job that cannot start yet holds the host (a whole number, 0 to 300), and `overcommitWaitPercent`, the
+    // CPU wait limit the owner set (a whole number, 10 to 100).
 }
 
 fn settings(v: &Value, path: &str) -> Check {

@@ -105,6 +105,24 @@ pub struct HostStatus {
     pub boot_time: Option<String>,
     /// Seconds since the last input, -1 when unknown.
     pub idle_seconds: f64,
+    /// On a host that books more vCPUs than its CPUs, how long its running machines' vCPUs waited for its CPUs, as
+    /// the rule that starts a machine past them saw it. Left out elsewhere, while no machine says, and by a Runner
+    /// from before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_wait: Option<CpuWait>,
+}
+
+/// How long a host's machines waited for its CPUs. `Status::overcommit_wait_percent` is the owner's limit: over it,
+/// no machine starts past the CPUs, and a host it closed opens again only 5 points under it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CpuWait {
+    /// The share of the time the machines' vCPUs waited, the mean of each one's 10 s readings of the last 30 s, their
+    /// vCPUs weighed, in hundredths of a percent: 4550 is 45.5%.
+    pub wait: u32,
+    /// While the wait is over the limit, what that does, in plain words with both figures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A scale set of one repository and what it is doing.
@@ -407,6 +425,13 @@ pub struct Status {
     /// before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_seconds: Option<u64>,
+    /// The most the running machines' vCPUs may wait for the host's CPUs, in percent of the time, under which a
+    /// machine still starts past the CPUs: 10 to 100, as the host runs with it. 100 stops nothing, and is what a
+    /// host whose vCPUs add up to no more than its CPUs says, `cpu_overcommit_percent` rounded down included. Read
+    /// from the host's settings file at start, like `cpu_overcommit_percent`. Left out by a Runner from before it
+    /// said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overcommit_wait_percent: Option<u32>,
     /// Whether the console's pause is in effect on the host.
     pub paused: bool,
     /// The host's readings.

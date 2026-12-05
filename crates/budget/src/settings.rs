@@ -126,6 +126,11 @@ pub struct Settings {
     /// but what goes before it in line, and after it others start beside or ahead of it while it keeps its place.
     /// [`HOLD_WAIT`] unless set; zero holds the host for no time; [`Settings::HOLD_WAIT_MOST`] at most.
     pub hold_wait: Millis,
+    /// A machine whose vCPUs take the sum past the CPUs CI may use starts only while the running machines' vCPUs
+    /// waited for the host's CPUs no more than this share of the time, in percent
+    /// ([`crate::Budget::host_cpu_wait`]); 100 stops nothing. Both this and the busy share must allow it. Once the
+    /// wait went over it, the host opens again only at [`Settings::overcommit_reopen_percent`].
+    pub overcommit_wait_percent: u32,
 }
 
 /// What the host's owner set on top of the defaults ([`Settings::limited`]); `None` keeps the default.
@@ -157,6 +162,9 @@ pub struct Limits {
     pub cpu_overcommit_percent: Option<u32>,
     /// How long an assigned job that waits holds the host at most: [`Settings::hold_wait`].
     pub hold_wait: Option<Millis>,
+    /// The machines' wait for the host's CPUs over which none starts past them, in percent:
+    /// [`Settings::overcommit_wait_percent`].
+    pub overcommit_wait_percent: Option<u32>,
 }
 
 /// A setting the budget refuses, with what is wrong. Settings come from a file, the tray and the console, so a bad
@@ -209,6 +217,11 @@ pub enum SettingsError {
         "a waiting job holding the host for {seconds} s, past the {most} s after which GitHub takes it back"
     )]
     HoldWait { seconds: u64, most: u64 },
+    /// A wait for the host's CPUs outside [`Settings::OVERCOMMIT_WAIT_LIMITS`].
+    #[error(
+        "the CPU wait over which no machine starts past the CPUs, {percent}%, is not between {least}% and 100%"
+    )]
+    OvercommitWait { percent: u32, least: u32 },
     /// A VM size with no vCPU.
     #[error("{label} has no vCPU")]
     NoVcpu { label: &'static str },
@@ -352,6 +365,21 @@ impl Settings {
     /// peak. Once a machine ran a whole window, the reading counts what it really takes.
     pub const OVERCOMMIT_YOUNG_VCPU: u32 = 50;
 
+    /// What [`Settings::overcommit_wait_percent`] is unless set: 40%, a first figure held with little confidence,
+    /// to be corrected from the reports' `host.cpuWait` beside the jobs each host ran at once. Of 2,550 job records,
+    /// 290 jobs on the Google hosts have a baseline on the OVH hosts; by each job's peak wait for the host's CPUs
+    /// over its life, under 30% they took 1.03 times the OVH median, 30 to 45% 1.34, 45 to 60% 1.40 with 7% not
+    /// green, 60 to 75% 1.88 with 15% not green, over 75% 2.1 with two of three failed. The rule judges a 30 s mean
+    /// across the running machines, which can never pass the highest of their peaks and usually runs under it, so
+    /// the limit sits under the bucket where jobs slow down. By jobs at once, the same records give a host 3.41 jobs'
+    /// worth of OVH speed at 5, 4.67 at 6, 4.80 at 7 and 3.15 at 8 (from 5 jobs only): the limit is meant to keep 6
+    /// or 7 and stop the 8th.
+    pub const OVERCOMMIT_CPU_WAIT: u32 = 40;
+
+    /// What [`Settings::overcommit_wait_percent`] may be: 10% at least, since a machine waits a little on any busy
+    /// host and a lower limit would stop every start past the CPUs; 100% stops nothing.
+    pub const OVERCOMMIT_WAIT_LIMITS: std::ops::RangeInclusive<u32> = 10..=100;
+
     /// The free disk under which no job starts unless the host's settings name another
     /// ([`Settings::disk_hold_bytes`]).
     pub const DISK_HOLD: u64 = 25 * GIB;
@@ -442,6 +470,7 @@ impl Settings {
             can_overcommit: false,
             overcommit_busy_percent: Self::OVERCOMMIT_BUSY,
             hold_wait: HOLD_WAIT,
+            overcommit_wait_percent: Self::OVERCOMMIT_CPU_WAIT,
         }
     }
 
@@ -612,6 +641,8 @@ impl Settings {
     /// - The CPU overcommit ([`Settings::cpu_overcommit_percent`]), when set: on a host that may overcommit, the
     ///   vCPUs of all machines may add up to that share of the CPUs, and a headless cap is lowered by the overhead of
     ///   the machines that then run side by side, as when CI gets more CPUs.
+    /// - The machines' wait for the host's CPUs over which none starts past them
+    ///   ([`Settings::overcommit_wait_percent`]), when set.
     pub fn limited(mut self, limits: &Limits) -> Result<Settings, SettingsError> {
         self.max_machines = limits.max_machines.or(self.max_machines);
         if let Some(hold) = limits.disk_hold_bytes {
@@ -654,6 +685,9 @@ impl Settings {
         }
         if let Some(hold) = limits.hold_wait {
             self.hold_wait = hold;
+        }
+        if let Some(percent) = limits.overcommit_wait_percent {
+            self.overcommit_wait_percent = percent;
         }
         // CPUs for CI, set: the most every profile gives, and the sizes' vCPUs follow, as on a host with that many.
         if let Some(cpus) = limits.ci_cpus {
@@ -787,6 +821,12 @@ impl Settings {
                 most: Self::HOLD_WAIT_MOST.0 / 1000,
             });
         }
+        if !Self::OVERCOMMIT_WAIT_LIMITS.contains(&self.overcommit_wait_percent) {
+            return Err(SettingsError::OvercommitWait {
+                percent: self.overcommit_wait_percent,
+                least: *Self::OVERCOMMIT_WAIT_LIMITS.start(),
+            });
+        }
         if let Some(size) = Size::ALL.into_iter().find(|size| self.vcpus[size.index()] == 0) {
             return Err(SettingsError::NoVcpu { label: size.label() });
         }
@@ -909,6 +949,14 @@ impl Settings {
     /// only this host's jobs ending give back, so it holds the host for [`Settings::hold_wait`] as any job does.
     pub fn overcommits(&self) -> bool {
         self.booked_cpus(self.away.cpus) > self.away.cpus
+    }
+
+    /// The wait, in percent, to which the machines' wait for the host's CPUs must fall before a host it closed
+    /// starts machines past its CPUs again: [`CPU_WAIT_REOPEN`](crate::CPU_WAIT_REOPEN) points under
+    /// [`Settings::overcommit_wait_percent`].
+    pub fn overcommit_reopen_percent(&self) -> u32 {
+        self.overcommit_wait_percent
+            .saturating_sub(crate::CPU_WAIT_REOPEN)
     }
 
     /// The most the vCPUs of all machines may add up to where CI may use `cpus`: those CPUs, overcommitted by
