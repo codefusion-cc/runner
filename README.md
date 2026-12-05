@@ -437,7 +437,8 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   unless GitHub hands it elsewhere first. No running job is ever stopped for CPU. The cost: jobs
   on a fuller host run slower, and timing-sensitive tests may fail; setting 100 brings back the behavior before the
   overcommit. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
-  and a trusted host refuse it. Still missing: the console's `settings` command does not set it and its pages show
+  and a trusted host refuse it. The report carries the value in force as `cpuOvercommitPercent` (100 where it is off).
+  Still missing: the console's `settings` command does not set it and its pages show
   `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
   host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before
   going back to one.

@@ -378,7 +378,9 @@ fn status(v: &Value, path: &str) -> Check {
     // know, so a console from before it takes the report as one without it. So is `docker`, the Runner's last Docker
     // check (`{ ok, checkedAt, why? }`), for a console from before it, and `starting`, true until the Runner's first
     // look at GitHub ended. So is `githubRateLimits`, each installation's REST rate limit as GitHub last said it
-    // (`[{ installation, remaining, limit?, resetAt }]`), which no console reads yet.
+    // (`[{ installation, remaining, limit?, resetAt }]`), which no console reads yet, and `githubCalls`, the REST calls
+    // counted per credential and group (`{ since, counts: [{ credential, id?, group, counted, notModified, refused }] }`),
+    // and `cpuOvercommitPercent`, the CPU overcommit the host runs with (a whole number, 100 to 200).
 }
 
 fn settings(v: &Value, path: &str) -> Check {

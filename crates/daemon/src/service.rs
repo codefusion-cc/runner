@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
-    Activity, Answer, Client, Command, CommandResult, DockerStatus, GithubRateLimit, HeldJobs, HostStatus,
-    JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS, MachineHold, MachineInfo,
-    Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus,
-    Stalls, Status, Update,
+    Activity, Answer, Client, Command, CommandResult, DockerStatus, GithubCallTotals, GithubRateLimit,
+    HeldJobs, HostStatus, JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS,
+    MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage,
+    ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
 use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
@@ -2641,6 +2641,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         reset_at: iso(budget.reset),
                     })
                     .collect(),
+                cpu_overcommit_percent: Some(settings.cpu_overcommit_percent),
+                github_calls: {
+                    let calls = shared.app.http().calls();
+                    GithubCallTotals::of(iso(calls.since()), &calls.counts())
+                },
                 holds: holds
                     .iter()
                     .take(MAX_HOLDS)

@@ -5,6 +5,7 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{RequestBuilder, StatusCode, Url};
 
+use crate::calls::{Call, GithubCalls};
 use crate::error::{Error, RateBudget, StatusError};
 
 /// The largest response body that is read. GitHub's answers to these calls are a few kilobytes, a workflow file at
@@ -141,16 +142,30 @@ pub struct Http {
     client: reqwest::Client,
     retry: RetryPolicy,
     max_body: usize,
+    calls: GithubCalls,
 }
 
 impl Http {
-    /// A client whose requests take at most `timeout` each (a single request may ask for longer: the long poll).
+    /// A client whose requests take at most `timeout` each (a single request may ask for longer: the long poll). Its
+    /// REST calls count into the process's [`GithubCalls::process`].
     pub fn new(timeout: Duration, retry: RetryPolicy) -> Http {
         Http {
             client: client(timeout),
             retry,
             max_body: MAX_BODY_BYTES,
+            calls: GithubCalls::process(),
         }
+    }
+
+    /// Counts its REST calls into `calls` instead.
+    pub fn counting_into(mut self, calls: GithubCalls) -> Http {
+        self.calls = calls;
+        self
+    }
+
+    /// Where its REST calls are counted.
+    pub fn calls(&self) -> &GithubCalls {
+        &self.calls
     }
 
     /// Reads at most this much of an answer instead of [`MAX_BODY_BYTES`].
@@ -174,10 +189,32 @@ impl Http {
     /// `Retry-After` are tried again after a wait with jitter (the header's wait when there is one); a status
     /// outside 2xx that is not retried comes back as [`Error::Status`]. A body that ends early is a
     /// [`Error::Transport`]; an address a token may not go to and a body over the limit are [`Error::Refused`].
+    /// Counts nothing: GitHub's REST calls go through [`Http::send_rest`].
     pub async fn send(&self, build: impl Fn(&reqwest::Client) -> RequestBuilder) -> Result<Response, Error> {
+        self.send_counted(None, build).await
+    }
+
+    /// [`Http::send`] for a call of GitHub's REST API, each try counted under `call` by its answer
+    /// ([`GithubCalls`]).
+    pub(crate) async fn send_rest(
+        &self,
+        call: Call,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> Result<Response, Error> {
+        self.send_counted(Some(call), build).await
+    }
+
+    async fn send_counted(
+        &self,
+        call: Option<Call>,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> Result<Response, Error> {
         let mut attempt = 0u32;
         loop {
             let result = self.once(build(&self.client)).await;
+            if let Some(call) = call {
+                self.calls.heard(call, &result);
+            }
             let error = match result {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
