@@ -6,9 +6,9 @@
 mod common;
 
 use cf_budget::{
-    Assigned, Budget, CPU_WINDOW, Charge, EvictionCause, GIB, HOLD_WAIT, Hold, HostFacts, HostReading, Level,
-    Limits, MIB, Millis, Mode, Now, Pressure, Profile, Refusal, Settings, Size, SlotId, Thermal, Turn, Usage,
-    admit,
+    Assigned, Budget, CPU_WAIT_FRESH, CPU_WAIT_REOPEN, CPU_WINDOW, Charge, EvictionCause, GIB, HOLD_WAIT,
+    Hold, HostFacts, HostReading, Level, Limits, MIB, Millis, Mode, Now, Pressure, Profile, Refusal,
+    Settings, Size, SlotId, Thermal, Turn, Usage, admit,
 };
 use common::*;
 use proptest::prelude::*;
@@ -151,6 +151,11 @@ fn shape() -> impl Strategy<Value = Shape> {
 
 fn size() -> impl Strategy<Value = Size> {
     prop::sample::select(Size::ALL.to_vec())
+}
+
+/// Any size a scale set may ask for, deploy sizes included.
+fn any_size() -> impl Strategy<Value = Size> {
+    prop::sample::select(Size::EVERY.to_vec())
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -1311,5 +1316,132 @@ proptest! {
             }
             prop_assert_eq!(budget.cpus_committed(), before + granted.map_or(0, |grant| grant.cpus));
         }
+    }
+}
+
+proptest! {
+    /// The CPU wait rule (`Settings::overcommit_wait_percent`) only ever adds a refusal of its own to what the
+    /// budget decides without it: a twin of the budget that hears no wait admits everything it admits; it refuses
+    /// for the wait only past the CPUs, on a host that overcommits, with a figure from readings of the last 30 s over
+    /// the limit, or over the reopen figure 5 points under it while it closed the host; it never admits what the
+    /// rule without that band refuses, a start past the CPUs on a figure over the limit; and wherever room, the busy
+    /// share and a wait at or under the reopen figure allow a machine, it starts. A deploy is never held to the wait:
+    /// it decides as its twin does whatever the figure. A host that books 1:1 decides as its twin does, room and all.
+    #[test]
+    fn the_wait_rule_only_refuses_past_the_cpus_on_a_fresh_wait_over_its_limit(
+        (settings, _) in overcommitting(),
+        limit in 10..=100u32,
+        busy in prop::option::of(0..=100u32),
+        steps in prop::collection::vec(
+            (
+                any_size(),
+                0..=40u64,
+                prop::collection::vec((0..16usize, 0..=12_000u32, 0..=60u64), 0..8),
+            ),
+            0..16,
+        ),
+    ) {
+        let mut settings = settings;
+        settings.overcommit_wait_percent = limit;
+        let total = settings.total_bytes;
+        let cpus = settings.away.cpus;
+        let overcommits = settings.overcommits();
+        let mut heard = Budget::new(settings.clone()).unwrap();
+        let mut deaf = Budget::new(settings.clone()).unwrap();
+        for budget in [&mut heard, &mut deaf] {
+            read_busy(budget, 0, 60, total, busy);
+        }
+        let mut at = 60;
+        let mut slots = Vec::new();
+        for (size, gap, readings) in steps {
+            if gap > 0 {
+                for budget in [&mut heard, &mut deaf] {
+                    read_busy(budget, at + 1, at + gap, total, busy);
+                }
+                at += gap;
+            }
+            for (which, share, age) in readings {
+                if let Some(&slot) = slots.get(which % slots.len().max(1)) {
+                    heard.cpu_wait(slot, Millis::secs(at.saturating_sub(age)), share).unwrap();
+                }
+            }
+            let now = secs(at);
+            let wait = heard.host_cpu_wait(now.elapsed);
+            prop_assert!(wait.is_none_or(|wait| wait <= 10_000));
+            if !overcommits {
+                prop_assert_eq!(heard.free(now), deaf.free(now));
+                prop_assert_eq!(heard.status(now).cpu_wait, None);
+            }
+            let past = heard.cpus_committed() + settings.vcpus_of(size) > cpus;
+            let reopen = limit.saturating_sub(CPU_WAIT_REOPEN);
+            if !overcommits || !past || size.is_deploy() || wait.is_none_or(|wait| wait <= reopen * 100) {
+                prop_assert_eq!(heard.fits(now, size), deaf.fits(now, size));
+            }
+            let without = deaf.fits(now, size);
+            match heard.claim(now, size) {
+                Ok(grant) => {
+                    prop_assert_eq!(without, Ok(()), "admitted what the rules without the wait refuse");
+                    prop_assert!(
+                        !(overcommits && past) || size.is_deploy() || wait.is_none_or(|wait| wait <= limit * 100),
+                        "admitted past the CPUs on a wait over the limit"
+                    );
+                    heard.confirm(grant.slot).unwrap();
+                    let twin = deaf.claim(now, size).unwrap();
+                    prop_assert_eq!(twin.slot, grant.slot);
+                    deaf.confirm(twin.slot).unwrap();
+                    slots.push(grant.slot);
+                }
+                Err(Refusal::CpusWaiting { wait: seen, limit_percent }) => {
+                    prop_assert!(overcommits && past, "refused for the wait on or under the CPUs");
+                    prop_assert!(!size.is_deploy(), "a deploy refused for the wait");
+                    prop_assert!(limit_percent == limit || limit_percent == reopen, "{} of {}", limit_percent, limit);
+                    prop_assert_eq!(Some(seen), wait, "refused on a figure no fresh reading gives");
+                    prop_assert!(seen > limit_percent * 100);
+                    prop_assert_eq!(without, Ok(()), "the wait took the place of another refusal");
+                }
+                Err(why) => {
+                    prop_assert_eq!(without, Err(why));
+                }
+            }
+            prop_assert_eq!(heard.cpus_committed(), deaf.cpus_committed());
+        }
+    }
+
+    /// Readings older than [`CPU_WAIT_FRESH`] are no word at all, whatever they say, and the figure is never more
+    /// than the most any fresh reading said.
+    #[test]
+    fn old_readings_say_nothing_and_the_figure_stays_within_the_readings(
+        machines in 1..8usize,
+        readings in prop::collection::vec((0..8usize, 0..=12_000u32, 0..=90u64), 0..32),
+    ) {
+        let mut vcpus = [None; 4];
+        vcpus[Size::G2.index()] = Some(2);
+        let settings = Settings::for_headless(HostFacts { total_bytes: 64 * GIB, cores: 16 }, 0)
+            .limited(&Limits { ci_cpus: Some(16), vcpus, cpu_overcommit_percent: Some(200), ..Limits::default() })
+            .unwrap();
+        let mut budget = Budget::new(settings).unwrap();
+        read_busy(&mut budget, 0, 60, 64 * GIB, Some(0));
+        let slots: Vec<_> = (0..machines)
+            .map(|_| {
+                let grant = budget.claim(secs(60), Size::G2).unwrap();
+                budget.confirm(grant.slot).unwrap();
+                grant.slot
+            })
+            .collect();
+        let now = 200u64;
+        let mut fresh_most = None::<u32>;
+        for (which, share, age) in readings {
+            if age <= CPU_WAIT_FRESH.0 / 1000 {
+                fresh_most = fresh_most.max(Some(share.min(10_000)));
+            }
+            budget.cpu_wait(slots[which % machines], Millis::secs(now - age), share).unwrap();
+        }
+        let figure = budget.host_cpu_wait(Millis::secs(now));
+        prop_assert!(fresh_most.is_some() || figure.is_none(), "{:?} from no fresh reading", figure);
+        if let (Some(figure), Some(most)) = (figure, fresh_most) {
+            prop_assert!(figure <= most, "{} over the most a fresh reading said, {}", figure, most);
+        }
+        let later = budget.host_cpu_wait(Millis::secs(now + CPU_WAIT_FRESH.0 / 1000 + 1));
+        prop_assert_eq!(later, None, "every reading is past 30 s by then");
     }
 }

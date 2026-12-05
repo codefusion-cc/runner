@@ -76,6 +76,24 @@ pub struct HostFacts {
 /// A machine granted less than this before a reading is not fully in its busy share yet.
 pub const CPU_WINDOW: Millis = Millis::secs(10);
 
+/// How old a machine's reading of its wait for the host's CPUs may be and still count
+/// ([`crate::Budget::host_cpu_wait`]): three of its vm-host's publishes, 10 s apart. An older one is no word.
+pub const CPU_WAIT_FRESH: Millis = Millis::secs(30);
+
+/// How long after its grant a machine's readings of its wait for the host's CPUs count: two [`CPU_WINDOW`]s. Its
+/// machine starts some seconds after the grant, and the kernel's 10 s average of a boot's stall has not decayed for
+/// another window after that.
+pub const CPU_WAIT_SETTLE: Millis = Millis::secs(20);
+
+/// How many of a machine's readings of its wait for the host's CPUs the budget keeps: those of
+/// [`CPU_WAIT_FRESH`].
+pub const CPU_WAIT_READINGS: usize = 3;
+
+/// How far under [`Settings::overcommit_wait_percent`](crate::Settings::overcommit_wait_percent) the machines' wait
+/// must fall, in percentage points, before a host it closed starts machines past its CPUs again: a wait that hovers
+/// at the limit does not open and close the host at every look.
+pub const CPU_WAIT_REOPEN: u32 = 5;
+
 /// One reading of the host, taken about once a second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostReading {
