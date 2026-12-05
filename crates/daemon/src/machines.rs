@@ -232,8 +232,23 @@ pub struct Snapshot {
     pub stuck: Vec<String>,
     /// Jobs that wait in line for memory.
     pub waiting: usize,
+    /// Each of them, first in line first.
+    pub line: Vec<InLine>,
     /// What one more machine of each size meets, in the order of [`Size::ALL`].
     pub rooms: [SizeRoom; 4],
+}
+
+/// A job GitHub assigned that waits in line for room ([`Snapshot::line`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InLine {
+    /// Its size.
+    pub size: Size,
+    /// When it began to wait, on the wall clock.
+    pub since: SystemTime,
+    /// What keeps it out, in the word [`SizeRoom::why`] uses; none when the next reading starts it.
+    pub lacks: Option<&'static str>,
+    /// Whether it holds the host: no machine of any size starts past it ([`cf_budget::Waiting::holds`]).
+    pub holds: bool,
 }
 
 impl Snapshot {
@@ -375,8 +390,8 @@ struct Inner<H> {
     budget: Budget,
     breaker: StartBreaker,
     grants: BTreeMap<SlotId, Grant>,
-    /// Places in line.
-    waiting: BTreeSet<SlotId>,
+    /// Places in line, with when each began to wait on the wall clock.
+    waiting: BTreeMap<SlotId, SystemTime>,
     /// Places in line whose turn came and whose Actions runner has not started.
     ready: BTreeSet<SlotId>,
     jobs: BTreeMap<String, Job>,
@@ -434,7 +449,7 @@ impl<H> Inner<H> {
             waiting,
             ..
         } = self;
-        capped.retain(|slot, _| grants.contains_key(slot) || waiting.contains(slot));
+        capped.retain(|slot, _| grants.contains_key(slot) || waiting.contains_key(slot));
         capped.values().filter(|held| **held == kind).count()
     }
 
@@ -542,7 +557,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 budget: Budget::new(settings)?,
                 breaker: StartBreaker::new(BreakerLimits::default()),
                 grants: BTreeMap::new(),
-                waiting: BTreeSet::new(),
+                waiting: BTreeMap::new(),
                 ready: BTreeSet::new(),
                 jobs: BTreeMap::new(),
                 intents: BTreeMap::new(),
@@ -953,22 +968,24 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             room.why = Some("never");
             return room;
         }
-        match inner.budget.fits(now, size) {
-            Ok(()) => {}
-            Err(refusal @ cf_budget::Refusal::Memory { short_bytes }) => {
-                room.why = Some(if theirs(settings, status, size) {
-                    "full"
-                } else {
-                    refusal.name()
-                });
+        if let Err(refusal) = inner.budget.fits(now, size) {
+            room.why = Some(Self::word(settings, status, size, refusal));
+            if let cf_budget::Refusal::Memory { short_bytes } = refusal {
                 room.need_bytes = status
                     .reading
                     .map(|reading| reading.available_bytes.saturating_add(short_bytes));
                 room.short_bytes = Some(short_bytes);
             }
-            Err(refusal) => room.why = Some(refusal.name()),
         }
         room
+    }
+
+    /// Why a machine of `size` does not start, in the budget's word: `full` for memory the Mac's own machines hold.
+    fn word(settings: &Settings, status: &Status, size: Size, refusal: cf_budget::Refusal) -> &'static str {
+        match refusal {
+            cf_budget::Refusal::Memory { .. } if theirs(settings, status, size) => "full",
+            refusal => refusal.name(),
+        }
     }
 
     /// [`Snapshot::short_of`], for a look that makes no snapshot.
@@ -1886,6 +1903,22 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             host_error: inner.host_error.clone(),
             stuck: inner.stuck.iter().cloned().collect(),
             waiting: inner.waiting.len(),
+            line: budget
+                .waiting
+                .iter()
+                .map(|waiting| InLine {
+                    size: waiting.size,
+                    since: inner
+                        .waiting
+                        .get(&waiting.slot)
+                        .copied()
+                        .unwrap_or_else(|| self.clock.now()),
+                    lacks: waiting
+                        .why
+                        .map(|why| Self::word(inner.budget.settings(), &budget, waiting.size, why)),
+                    holds: waiting.holds,
+                })
+                .collect(),
             rooms,
             budget,
         }
@@ -2152,7 +2185,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
 
     /// Whether the job of this ticket waits in line for room.
     pub(crate) fn waits(&self, ticket: Ticket) -> bool {
-        self.lock().waiting.contains(&ticket)
+        self.lock().waiting.contains_key(&ticket)
     }
 
     /// [`Slots::claim_in_turn`] with the turn as given: [`Turn::first`] only through [`crate::first::First`].
@@ -2176,7 +2209,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 Claim::Start(grant.slot)
             }
             Assigned::Waits { slot, why } => {
-                inner.waiting.insert(slot);
+                inner.waiting.insert(slot, self.clock.now());
                 // Room is made for it, if it is one to make room for, before another job asks.
                 self.holds(&mut inner, now);
                 Claim::Waits {
@@ -2261,7 +2294,7 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         if inner.jobs.values().any(|job| job.slot == Some(ticket)) {
             return;
         }
-        if inner.waiting.remove(&ticket) {
+        if inner.waiting.remove(&ticket).is_some() {
             let _ = inner.budget.withdraw(ticket);
             // Room made for its size is now for a job GitHub took back: from now on, not from the next look.
             let now = inner.host.now();

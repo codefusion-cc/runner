@@ -1586,9 +1586,8 @@ async fn on_a_host_that_overcommits_a_job_in_line_past_two_minutes_keeps_its_pla
     assert_eq!(h.machines.snapshot().waiting, 1, "the second waits for cores");
     assert_eq!(capacity, 2, "the running job and the one in line");
     // Two minutes pass for GitHub's side and for the host's budget alike.
-    h.clock
-        .advance(Duration::from_millis(cf_budget::OVERCOMMIT_WAIT.0));
-    pass(&h.machines, cf_budget::OVERCOMMIT_WAIT.0 / 1000);
+    h.clock.advance(Duration::from_millis(cf_budget::HOLD_WAIT.0));
+    pass(&h.machines, cf_budget::HOLD_WAIT.0 / 1000);
     assert_eq!(h.machines.snapshot().waiting, 1, "2 min: it still waits here");
     assert_eq!(
         h.scaler.scale(None).await.unwrap(),
@@ -1602,4 +1601,93 @@ async fn on_a_host_that_overcommits_a_job_in_line_past_two_minutes_keeps_its_pla
     h.scaler.scale(None).await.unwrap();
     assert_eq!(h.machines.snapshot().waiting, 0, "the CPUs freed: it starts here");
     assert_eq!(h.hosts.started().len(), 2);
+}
+
+/// A Mac of two cf-2g machines, one running, and a cf-4g job that waits for the memory ours hold beside it: one whose
+/// scale set no message ever tells of again, so nothing withdraws its place.
+async fn a_cf4g_in_line_beside_one_running() -> (Harness, Ticket) {
+    let mut h = harness(2).await;
+    let first = pull_job(REPO, 1);
+    h.scaler
+        .scale(Some(&assigned(vec![first.clone()], 1)))
+        .await
+        .unwrap();
+    let runner = newest(&h);
+    h.hosts.boot_all();
+    h.scaler.scale(Some(&started(&runner, first))).await.unwrap();
+    let Claim::Waits { ticket, why } = h.machines.claim(cf_budget::Size::G4, None) else {
+        panic!("the cf-4g job got a machine");
+    };
+    assert_eq!(why, "full");
+    (h, ticket)
+}
+
+// added: on a host at 100%, a job in line holds it for two minutes: the scale sets of other sizes offer no room until
+// then, and room for one more at two minutes, while the job keeps its place.
+#[tokio::test]
+async fn a_job_in_line_closes_a_full_host_to_other_offers_for_two_minutes_and_no_longer() {
+    let (mut h, cf4g) = a_cf4g_in_line_beside_one_running().await;
+    let room = h.scaler.room_handle();
+    assert_eq!(h.scaler.scale(None).await.unwrap(), 1, "the running job only");
+    assert_eq!(*room.lock().unwrap(), Room::None);
+    h.clock.advance(Duration::from_secs(119));
+    pass(&h.machines, 119);
+    assert_eq!(h.scaler.scale(None).await.unwrap(), 1, "1 min 59 s");
+    assert_eq!(*room.lock().unwrap(), Room::None);
+    h.clock.advance(Duration::from_secs(1));
+    pass(&h.machines, 1);
+    assert_eq!(
+        h.scaler.scale(None).await.unwrap(),
+        2,
+        "2 min: the running job and room for one more cf-2g"
+    );
+    assert_eq!(*room.lock().unwrap(), Room::Offered);
+    let line = h.machines.snapshot().line;
+    assert_eq!(
+        line.iter().map(|job| (job.size, job.holds)).collect::<Vec<_>>(),
+        [(cf_budget::Size::G4, false)],
+        "it keeps its place and holds the host no more"
+    );
+    h.machines.withdraw(cf4g);
+}
+
+// added: a place whose job GitHub took back stays in line until the service's counts drop, which a take-back that
+// comes without new counts does not do; the place held the host for as long. Now it holds it two minutes at most.
+#[tokio::test]
+async fn a_place_whose_job_was_taken_back_without_new_counts_holds_the_host_two_minutes_at_most() {
+    let (mut h, _running) = busy_mac().await;
+    let waits = pull_job(REPO, 2);
+    h.scaler
+        .scale(Some(&assigned(vec![waits.clone()], 2)))
+        .await
+        .unwrap();
+    assert_eq!(h.machines.snapshot().waiting, 1);
+    let taken_back = Message {
+        completed: vec![completed("", "canceled", waits)],
+        ..Message::default()
+    };
+    h.scaler.scale(Some(&taken_back)).await.unwrap();
+    h.clock.advance(Duration::from_secs(119));
+    pass(&h.machines, 119);
+    h.scaler.scale(None).await.unwrap();
+    let holds = |h: &Harness| {
+        h.machines
+            .snapshot()
+            .line
+            .iter()
+            .map(|job| job.holds)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(holds(&h), [true], "1 min 59 s: the place outlived its job");
+    h.clock.advance(Duration::from_secs(1));
+    pass(&h.machines, 1);
+    h.scaler.scale(None).await.unwrap();
+    assert_eq!(holds(&h), [false], "2 min");
+    // Past the place limit it is still there: only new counts take it away.
+    h.clock.advance(cf_daemon::PLACE_LIMIT);
+    pass(&h.machines, cf_daemon::PLACE_LIMIT.as_secs());
+    h.scaler.scale(None).await.unwrap();
+    assert_eq!(holds(&h), [false]);
+    h.scaler.scale(Some(&stats(1))).await.unwrap();
+    assert_eq!(h.machines.snapshot().waiting, 0, "new counts give the place back");
 }

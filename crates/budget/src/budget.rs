@@ -4,8 +4,8 @@ use thiserror::Error;
 
 use crate::level::{Watch, disk_low, person_there, profile_for, under_stop};
 use crate::{
-    CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, OVERCOMMIT_WAIT, Profile, Settings,
-    SettingsError, Size, Trouble,
+    CPU_WINDOW, DEFER_LIMIT, Hold, HostReading, Level, Millis, Now, Profile, Settings, SettingsError, Size,
+    Trouble,
 };
 
 /// What decides an assigned job's place in line besides when it came ([`Budget::assign_in_turn`]).
@@ -292,6 +292,10 @@ pub struct Waiting {
     /// Whether the settings in force rule its size out altogether (`why` says which limit). It keeps its place
     /// and holds nobody up, but it starts only if the settings change: withdraw it or change them.
     pub never: bool,
+    /// How long it has waited.
+    pub waited: Millis,
+    /// Whether it holds the host now: whether no slot of any size is granted past it ([`Budget::holds_up`]).
+    pub holds: bool,
 }
 
 /// One VM's share of the host, as admission counts it.
@@ -694,8 +698,8 @@ impl Budget {
     /// ([`Refusal::AssignedFirst`], and [`Budget::free`] is zero, so the Runner offers GitHub nothing), but one of
     /// the size room is made for ([`Budget::make_room`]), which goes before the jobs of other sizes. One the host
     /// itself keeps out, which would not fit even with none of ours running ([`Budget::holds_up`]), keeps its place
-    /// and holds nobody up. On a host that overcommits its CPUs, neither does one that lacks only CPUs, but for a job
-    /// that would take the memory it needs, nor one that waited [`OVERCOMMIT_WAIT`].
+    /// and holds nobody up, nor does one that waited [`Settings::hold_wait`]. On a host that overcommits its CPUs,
+    /// neither does one that lacks only CPUs, but for a job that would take the memory it needs.
     pub fn assign(&mut self, now: Now, size: Size) -> Assigned {
         self.assign_in_turn(now, size, Turn::default())
     }
@@ -1276,11 +1280,12 @@ impl Budget {
     /// keeps its place and starts as soon as it fits; once the host gives back enough that only our jobs are in
     /// its way, it holds everyone up again until they end.
     ///
-    /// On a host that overcommits its CPUs ([`Settings::overcommits`]) a job that does not fit now holds up nobody
-    /// once it waited [`OVERCOMMIT_WAIT`], nor while all it lacks is CPUs: the memory it needs is there now, and the
-    /// cores it waits for come and go with what the jobs do, not with ours ending. It keeps its place, goes first
-    /// whenever it is tried, and holds everyone up again the moment it fits, until it starts. Slots of `beside`
-    /// that would take the memory it needs do not go before it: it would then lack memory, which our jobs hold.
+    /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host. Nor, on a host
+    /// that overcommits its CPUs ([`Settings::overcommits`]), while all it lacks is CPUs: the memory it needs is there
+    /// now, and the cores it waits for come and go with what the jobs do, not with ours ending. Slots of `beside` that
+    /// would take the memory it needs do not go before it: it would then lack memory, which our jobs hold. Either
+    /// way it keeps its place, goes first whenever it is tried, and holds everyone up again the moment it fits, until
+    /// it starts.
     fn holds_up(&self, now: Now, waiter: &Waiter, beside: &[Size]) -> bool {
         let Ok(reading) = self.health(now) else {
             return true;
@@ -1290,10 +1295,9 @@ impl Budget {
         } else {
             self.assigned_limits(reading)
         };
-        if self.settings.overcommits()
-            && let Err(why) = self.waiter_fits(now, waiter.size, &waiter.turn)
-            && (now.elapsed.since(waiter.since) >= OVERCOMMIT_WAIT
-                || self.lacks_only_cpus(reading, &limits, waiter, why, beside))
+        if let Err(why) = self.waiter_fits(now, waiter.size, &waiter.turn)
+            && (now.elapsed.since(waiter.since) >= self.settings.hold_wait
+                || self.settings.overcommits() && self.lacks_only_cpus(reading, &limits, waiter, why, beside))
         {
             return false;
         }
@@ -1424,18 +1428,19 @@ impl Budget {
                     None => Some(Refusal::AssignedFirst { waiting: ahead }),
                 };
                 // One the host itself keeps out goes before nobody, as in `observe`.
-                if ruled_out.is_none() {
-                    if self.holds_up(now, waiter, &[]) {
-                        ahead += 1;
-                    } else if !turn.refusable {
-                        passed.push(slot);
-                    }
+                let holds = ruled_out.is_none() && self.holds_up(now, waiter, &[]);
+                if holds {
+                    ahead += 1;
+                } else if ruled_out.is_none() && !turn.refusable {
+                    passed.push(slot);
                 }
                 Waiting {
                     slot,
                     size,
                     why,
                     never: ruled_out.is_some(),
+                    waited: now.elapsed.since(waiter.since),
+                    holds,
                 }
             })
             .collect()

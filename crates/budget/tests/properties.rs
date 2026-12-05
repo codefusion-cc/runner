@@ -7,8 +7,7 @@ mod common;
 
 use cf_budget::{
     Assigned, Budget, CPU_WINDOW, Charge, EvictionCause, GIB, Hold, HostFacts, HostReading, Level, Limits,
-    MIB, Millis, Mode, Now, OVERCOMMIT_WAIT, Pressure, Profile, Refusal, Settings, Size, SlotId, Thermal,
-    Usage, admit,
+    MIB, Millis, Mode, Now, Pressure, Profile, Refusal, Settings, Size, SlotId, Thermal, Usage, admit,
 };
 use common::*;
 use proptest::prelude::*;
@@ -186,9 +185,25 @@ fn settings() -> impl Strategy<Value = Settings> {
     })
 }
 
-/// [`settings`], and now and then a headless host that overcommits its CPUs: a job that waits holds it for
-/// `OVERCOMMIT_WAIT` at most, and one that lacks only CPUs not at all.
+/// [`settings`], and now and then a headless host that overcommits its CPUs, where one that lacks only CPUs holds it
+/// not at all; on either, a job that waits holds the host for the default `HOLD_WAIT` or for a hold the owner set,
+/// none at all among them.
 fn any_settings() -> impl Strategy<Value = Settings> {
+    let hold = prop_oneof![
+        1 => Just(None),
+        1 => prop::sample::select(vec![0u64, 1, 5, 60, 300]).prop_map(|seconds| Some(Millis::secs(seconds))),
+    ];
+    (some_settings(), hold).prop_map(|(settings, hold_wait)| {
+        settings
+            .limited(&Limits {
+                hold_wait,
+                ..Limits::default()
+            })
+            .expect("a hold within five minutes")
+    })
+}
+
+fn some_settings() -> impl Strategy<Value = Settings> {
     let overcommitting = (prop::sample::select(vec![8u64, 16, 32]), 4..16u32, 150..=200u32).prop_map(
         |(gb, cores, percent)| {
             Settings::for_headless(
@@ -379,16 +394,19 @@ impl World {
     /// budget counts what they hold too, so it holds up at least these; one the host itself keeps out holds up
     /// nobody.
     ///
-    /// On a host that overcommits its CPUs, a job holds up those behind it only for `OVERCOMMIT_WAIT`, and only
-    /// while it lacks more than CPUs: surely so while its vCPUs fit on the CPUs beside ours, where no CPU refuses it.
+    /// On any host a job holds up those behind it only for the hold the settings give (`HOLD_WAIT` unless set). On a
+    /// host that overcommits its CPUs, only while it lacks more than CPUs: surely so while its vCPUs fit on the CPUs
+    /// beside ours, where no CPU refuses it.
     fn holds_up(&self, size: Size, since: Millis) -> bool {
         if !self.can_run(size) {
             return false;
         }
+        if self.now.elapsed.0.saturating_sub(since.0) >= self.settings.hold_wait.0 {
+            return false;
+        }
         if self.settings.overcommits() {
             let ours: u32 = self.held.iter().map(|slot| slot.cpus).sum();
-            let young = self.now.elapsed.0.saturating_sub(since.0) < OVERCOMMIT_WAIT.0;
-            if !young || ours + self.settings.vcpus_of(size) > self.settings.away.cpus {
+            if ours + self.settings.vcpus_of(size) > self.settings.away.cpus {
                 return false;
             }
         }
@@ -516,6 +534,21 @@ impl World {
                     Err(refusal) => {
                         prop_assert_eq!(fits, Err(refusal));
                         prop_assert_eq!(free.of(*size), 0, "said free, then refused: {:?}", refusal);
+                        // On any host, a job that waited the hold holds up a claim only while it fits, to start
+                        // at the next reading.
+                        let young = self.waiting.iter().any(|&(.., since)| {
+                            self.now.elapsed.0.saturating_sub(since.0) < self.settings.hold_wait.0
+                        });
+                        let starts = self
+                            .budget
+                            .status(self.now)
+                            .waiting
+                            .iter()
+                            .any(|waiter| waiter.why.is_none());
+                        prop_assert!(
+                            young || starts || !matches!(refusal, Refusal::AssignedFirst { .. }),
+                            "held up past the hold"
+                        );
                     }
                 }
             }
