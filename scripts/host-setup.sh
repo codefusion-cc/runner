@@ -190,7 +190,8 @@ console_overrides() {
   jq -n -r --argjson host "$1" --argjson console "$2" '
     if ($console | type) != "object" then "the console'"'"'s settings are no JSON object; the Runner keeps them aside when it starts"
     else $console | to_entries[] | . as {key: $key, value: $value} |
-      "\($key): the console set \($value | tojson); the host'"'"'s \(
+      # A key the Runner knows is a plain name; any other is said as JSON, so it never reaches the terminal raw.
+      "\($key | if test("^[a-z_]{1,40}$") then . else tojson end): the console set \($value | tojson); the host'"'"'s \(
         if $host | has($key) then $host[$key] | tojson else "default" end
       ) applies once the console clears it"
     end'
@@ -761,7 +762,7 @@ write_config() {
   if [[ -f $console_file ]]; then
     overrides=$(
       trap - ERR
-      console_overrides "$wanted" "$(user_file "$console_file" | jq -c . 2>/dev/null || echo null)" 2>/dev/null
+      console_overrides "$wanted" "$(user_file "$console_file" 2>/dev/null | head -c 65537 | jq -c . 2>/dev/null || echo null)" 2>/dev/null
     ) || overrides="the console's settings are no JSON; the Runner keeps them aside when it starts"
     while IFS= read -r line; do say "$line"; done <<<"$overrides"
   fi

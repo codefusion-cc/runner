@@ -354,6 +354,11 @@ fn the_cf_runners_managers_settings_are_refused_by_name() {
         read(json!({ long: 1 })),
         Err(format!("`{}` is no setting of the Runner", "k".repeat(40)))
     );
+    assert_eq!(
+        read(json!({"a\u{1b}[2J\r\nb": 1})),
+        Err("`a [2J  b` is no setting of the Runner".into()),
+        "control characters are said as spaces"
+    );
     for key in [
         "state_dir",
         "machine",

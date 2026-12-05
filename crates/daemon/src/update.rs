@@ -318,7 +318,15 @@ impl SettingsChange {
 
 /// A key of the console's arguments that is not known here, cut to fit in what the Runner says of it.
 fn key_said(key: &str) -> String {
-    key.chars().take(40).collect()
+    plain(key).chars().take(40).collect()
+}
+
+/// Text from the console or the files as the Runner says it back: control characters as spaces, so a log line or a
+/// terminal shows it as text.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// The most names one list setting carries; the settings file checks each name.

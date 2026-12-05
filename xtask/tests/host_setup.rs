@@ -1156,6 +1156,13 @@ fn each_setting_the_console_holds_over_the_hosts_is_said() {
         "a console that sets nothing"
     );
     assert_eq!(
+        console_overrides("{}", r#"{"x\u001b]0;t\u0007\nhost-setup: fake": 1}"#),
+        [
+            r#""x\u001b]0;t\u0007\nhost-setup: fake": the console set 1; the host's default applies once the console clears it"#
+        ],
+        "a key no Runner knows never reaches the terminal raw"
+    );
+    assert_eq!(
         console_overrides("{}", "[1]"),
         ["the console's settings are no JSON object; the Runner keeps them aside when it starts"]
     );
@@ -1176,7 +1183,7 @@ fn the_script_never_writes_the_consoles_settings() {
         [
             "  local console_file=$state/console-settings.json overrides line",
             "  if [[ -f $console_file ]]; then",
-            "      console_overrides \"$wanted\" \"$(user_file \"$console_file\" | jq -c . 2>/dev/null || echo null)\" 2>/dev/null",
+            "      console_overrides \"$wanted\" \"$(user_file \"$console_file\" 2>/dev/null | head -c 65537 | jq -c . 2>/dev/null || echo null)\" 2>/dev/null",
         ],
         "read through user_file alone"
     );

@@ -2962,7 +2962,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             Err(why) => return (false, why),
         };
         match file.change(&change) {
-            Err(why) => (false, why),
+            Err(why) => (false, crate::update::plain(&why)),
             Ok(Changed::Unchanged) => (true, "the Runner runs with these settings already".into()),
             Ok(Changed::Live(settings)) => match self.shared.machines.set_settings(*settings) {
                 Ok(()) => {

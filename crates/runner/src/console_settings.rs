@@ -38,12 +38,21 @@ pub fn read(state: &Path) -> Result<Option<(Overrides, Vec<u8>)>, String> {
 /// The console's file's bytes, up to one past the most it may hold: `None` when there is no file, or why it could not
 /// be read, which says nothing of what it holds.
 pub fn load(state: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let path = path(state);
-    let file = match std::fs::File::open(&path) {
+    // Never blocks: a pipe or a device in its place is no file of settings.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("{}: no file", path.display()));
+    }
     let mut bytes = Vec::new();
     use std::io::Read as _;
     file.take(MOST_BYTES + 1)
@@ -96,12 +105,13 @@ pub fn write(state: &Path, overrides: &Overrides) -> Result<(), String> {
     let path = path(state);
     let said = |error: std::io::Error| format!("{}: {error}", path.display());
     if overrides.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(said(error)),
-            _ => Ok(()),
-        };
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(said(error)),
+            _ => {}
+        }
+    } else {
+        cf_secret::replace_private(&path, &text(overrides)).map_err(said)?;
     }
-    cf_secret::replace_private(&path, &text(overrides)).map_err(said)?;
     // Written afresh: what was kept aside before is no longer why they do not apply.
     let _ = std::fs::remove_file(state.join(SET_ASIDE_WHY));
     Ok(())
@@ -176,8 +186,8 @@ pub fn set_aside_why(state: &Path) -> Option<String> {
 
 /// `why` as the report carries it: one line, cut to fit.
 pub fn why_said(why: &str) -> String {
-    why.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+    cf_daemon::update::plain(why)
+        .chars()
         .take(WHY_CHARS)
         .collect::<String>()
         .trim()

@@ -197,7 +197,15 @@ fn startable_with(
     path: &Path,
     overrides: &console_settings::Overrides,
 ) -> Result<(Config, Settings), String> {
-    let host = startable(path)?;
+    startable_over(path, startable(path)?, overrides)
+}
+
+/// [`startable_with`] over `host`, the host's file as a Runner starts on it.
+fn startable_over(
+    path: &Path,
+    host: Config,
+    overrides: &console_settings::Overrides,
+) -> Result<(Config, Settings), String> {
     let facts = this_host()?;
     let (host_settings, _) = budget_of(facts, &host, disks_of(&host))?;
     if overrides.is_empty() {
@@ -223,7 +231,7 @@ fn startable_with(
             None => said(&error),
         }
     })?;
-    ceiling(&host, &host_settings, overrides).map_err(|error| said(&error))?;
+    ceiling(&host, &host_settings, overrides, &config).map_err(|error| said(&error))?;
     let (settings, _) = budget_of(facts, &config, disks_of(&config)).map_err(|error| said(&error))?;
     settings.check().map_err(|error| said(&error))?;
     Ok((config, settings))
@@ -236,25 +244,24 @@ fn ceiling(
     host: &Config,
     host_settings: &Settings,
     overrides: &console_settings::Overrides,
+    merged: &Config,
 ) -> Result<(), String> {
     let limits = host.console_limits.clone().unwrap_or_default();
-    if let Some(gb) = overrides
-        .get("ci_memory_gb")
-        .and_then(|gb| serde_json::from_value(gb.clone()).ok())
-    {
+    // The values as the merged file reads them, which it checked already; one it cannot read is over the ceiling.
+    if overrides.contains_key("ci_memory_gb") {
         let ceiling = limits.ci_memory_gb.as_ref().or(host.ci_memory_gb.as_ref());
         let most = crate::config::gb_bytes(ceiling)
             .unwrap_or_else(|| host_settings.ci_bytes.unwrap_or(host_settings.away.cap_bytes));
-        if crate::config::gb_bytes(Some(&gb)).is_some_and(|bytes| bytes > most) {
+        if crate::config::gb_bytes(merged.ci_memory_gb.as_ref()).is_none_or(|bytes| bytes > most) {
             return Err(format!(
                 "ci_memory_gb: the console may give CI at most {} GB here; `console_limits` in the host's file raises that",
                 (most as f64 / cf_budget::GIB as f64 * 100.0).floor() / 100.0
             ));
         }
     }
-    if let Some(cpus) = overrides.get("ci_cpus").and_then(serde_json::Value::as_u64) {
+    if overrides.contains_key("ci_cpus") {
         let most = limits.ci_cpus.or(host.ci_cpus).unwrap_or(host_settings.away.cpus);
-        if cpus > u64::from(most) {
+        if merged.ci_cpus.is_none_or(|cpus| cpus > most) {
             return Err(format!(
                 "ci_cpus: the console may give CI at most {most} CPUs here; `console_limits` in the host's file raises that"
             ));
@@ -325,7 +332,7 @@ impl SettingsFile for ConfigFile {
         // Read under the lock `change` writes under: never its new file beside the bytes in force before it.
         let (console, same) = {
             let force = self.console.lock().expect("console");
-            let console = std::fs::read(console_settings::path(self.state())).ok();
+            let console = console_settings::load(self.state()).ok().flatten();
             let same = console == force.bytes && !force.owed;
             (console, same)
         };
@@ -352,6 +359,11 @@ impl SettingsFile for ConfigFile {
             Ok(None) | Err(_) => (console_settings::Overrides::new(), None),
         };
         let next = console_settings::changed(&now, change);
+        if next.is_empty() && bytes.is_none() {
+            // Nothing to write; what was kept aside before is no longer why they do not apply.
+            console_settings::write(self.state(), &next)?;
+            self.console.lock().expect("console").not_applied = None;
+        }
         if next == now && bytes.is_some() == !next.is_empty() {
             // The files say this already; a start may still be waited for to run with it.
             return Ok(if self.console.lock().expect("console").bytes == bytes {
@@ -808,7 +820,8 @@ fn start_on(path: &Path) -> Result<Starting, String> {
         Ok(None) => Ok(None),
         Ok(Some(bytes)) => console_settings::settings_in(&state, &bytes)
             .and_then(|overrides| {
-                startable_with(path, &overrides).map(|(config, _)| Some((config, overrides, bytes)))
+                startable_over(path, host.clone(), &overrides)
+                    .map(|(config, _)| Some((config, overrides, bytes)))
             })
             .map_err(|why| (why, true)),
     };
@@ -845,7 +858,7 @@ fn start_on(path: &Path) -> Result<Starting, String> {
                 host,
                 InForce {
                     // A file that could not be kept aside is the one this Runner runs beside: no start on it again.
-                    bytes: std::fs::read(console_settings::path(&state)).ok(),
+                    bytes: console_settings::load(&state).ok().flatten(),
                     not_applied: Some(console_settings::why_said(&why)),
                     ..InForce::default()
                 },
@@ -2027,6 +2040,53 @@ mod tests {
             Ok(Changed::AtStart)
         );
         assert_eq!(here.start().expect("starts").config.max_jobs, Some(3));
+    }
+
+    /// Clearing a setting the console no longer holds, after its file was kept aside, is a fresh start too: the report
+    /// stops saying why the old file does not apply.
+    #[test]
+    fn a_clear_after_a_file_was_kept_aside_stops_saying_why() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", ""));
+        std::fs::write(console_settings::path(&here.state), b"{").expect("written");
+        let started = here.start().expect("starts");
+        assert!(started.settings.said().not_applied.is_some());
+        assert_eq!(
+            started
+                .settings
+                .change(&change(&[("max_jobs", serde_json::Value::Null)])),
+            Ok(Changed::Unchanged)
+        );
+        assert_eq!(started.settings.said().not_applied, None);
+        drop(started);
+        assert_eq!(here.start().expect("starts").settings.said().not_applied, None);
+        assert!(
+            here.state.join(console_settings::SET_ASIDE).exists(),
+            "the old file stays kept"
+        );
+    }
+
+    /// A pipe in place of the console's file never holds up a start, and is no file of settings.
+    #[test]
+    fn a_pipe_in_place_of_the_consoles_file_never_holds_up_a_start() {
+        let here = Startable::new();
+        here.write(&here.text("2026.10.1", r#", "max_jobs": 3"#));
+        let path = console_settings::path(&here.state);
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+        // SAFETY: a valid, NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a pipe");
+        let started = here.start().expect("starts");
+        assert_eq!(started.config.max_jobs, Some(3));
+        assert!(
+            started
+                .console_said
+                .as_deref()
+                .is_some_and(|said| said.ends_with("no file")),
+            "{:?}",
+            started.console_said
+        );
+        assert_eq!(started.settings.look(), SettingsLook::Same);
+        assert!(!here.state.join(console_settings::SET_ASIDE).exists());
     }
 
     /// A console's file the Runner cannot read now says nothing of what it holds: the Runner starts on the host's file
