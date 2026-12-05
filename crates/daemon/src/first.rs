@@ -134,6 +134,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
         self.machines.held()
     }
 
+    fn place_limit(&self) -> std::time::Duration {
+        self.machines.place_limit()
+    }
+
     fn mark_capped(&self, ticket: Ticket, kind: Capped) {
         self.machines.mark_capped(ticket, kind);
     }

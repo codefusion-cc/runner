@@ -7,7 +7,8 @@ mod common;
 
 use cf_budget::{
     Assigned, Budget, CPU_WINDOW, Charge, EvictionCause, GIB, Hold, HostFacts, HostReading, Level, Limits,
-    MIB, Millis, Mode, Now, Pressure, Profile, Refusal, Settings, Size, SlotId, Thermal, Usage, admit,
+    MIB, Millis, Mode, Now, OVERCOMMIT_WAIT, Pressure, Profile, Refusal, Settings, Size, SlotId, Thermal,
+    Usage, admit,
 };
 use common::*;
 use proptest::prelude::*;
@@ -63,6 +64,8 @@ struct Shape {
     disk_gib: u64,
     disk_reclaimable_gib: u64,
     late_ms: u64,
+    /// How busy the host's cores were, in percent, if it says.
+    busy: Option<u32>,
 }
 
 fn fine() -> Shape {
@@ -77,6 +80,7 @@ fn fine() -> Shape {
         disk_gib: 100,
         disk_reclaimable_gib: 0,
         late_ms: 0,
+        busy: None,
     }
 }
 
@@ -125,16 +129,23 @@ fn shape() -> impl Strategy<Value = Shape> {
                     disk_gib,
                     disk_reclaimable_gib,
                     late_ms,
+                    busy: None,
                 }
             },
         );
     // Mostly a Mac with nothing wrong, or with one thing wrong, so that sixty calm seconds do come together.
-    prop_oneof![
+    let base = prop_oneof![
         12 => Just(fine()),
         3 => (0..16 * 1024u64).prop_map(|available_mib| Shape { available_mib, ..fine() }),
         2 => any.clone().prop_map(|s| Shape { pressure: s.pressure, swap_grew_mib: s.swap_grew_mib, ..fine() }),
         1 => any,
-    ]
+    ];
+    // How busy the cores were decides only past the CPUs, on a host that overcommits.
+    (
+        base,
+        prop_oneof![1 => Just(None), 2 => (0..=100u32).prop_map(Some)],
+    )
+        .prop_map(|(shape, busy)| Shape { busy, ..shape })
 }
 
 fn size() -> impl Strategy<Value = Size> {
@@ -173,6 +184,28 @@ fn settings() -> impl Strategy<Value = Settings> {
             })
             .expect("disk limits in order"),
     })
+}
+
+/// [`settings`], and now and then a headless host that overcommits its CPUs: a job that waits holds it for
+/// `OVERCOMMIT_WAIT` at most, and one that lacks only CPUs not at all.
+fn any_settings() -> impl Strategy<Value = Settings> {
+    let overcommitting = (prop::sample::select(vec![8u64, 16, 32]), 4..16u32, 150..=200u32).prop_map(
+        |(gb, cores, percent)| {
+            Settings::for_headless(
+                HostFacts {
+                    total_bytes: gb * GIB,
+                    cores,
+                },
+                0,
+            )
+            .limited(&Limits {
+                cpu_overcommit_percent: Some(percent),
+                ..Limits::default()
+            })
+            .expect("a headless host may overcommit")
+        },
+    );
+    prop_oneof![3 => settings(), 1 => overcommitting]
 }
 
 fn host_settings() -> impl Strategy<Value = Settings> {
@@ -247,8 +280,8 @@ struct World {
     /// Every call of `observe`: when, and the reading if there was one.
     seen: Vec<(Now, Option<HostReading>)>,
     held: Vec<Held>,
-    /// Assigned jobs that wait, oldest first.
-    waiting: Vec<(SlotId, Size)>,
+    /// Assigned jobs that wait, oldest first, with when each began to wait.
+    waiting: Vec<(SlotId, Size, Millis)>,
     gone: Vec<SlotId>,
     swapouts: u64,
     swap_used: u64,
@@ -335,16 +368,28 @@ impl World {
 
     /// Whether an assigned job waits that everything else has to let go first.
     fn someone_waits(&self) -> bool {
-        self.waiting.iter().any(|(_, size)| self.holds_up(*size))
+        self.waiting
+            .iter()
+            .any(|&(_, size, since)| self.holds_up(size, since))
     }
 
     /// Whether a waiting job of this size surely holds up those behind it: it could run here, and the newest
     /// reading has room for it once nothing of ours runs, counting none of what ours hold as coming back. The
     /// budget counts what they hold too, so it holds up at least these; one the host itself keeps out holds up
     /// nobody.
-    fn holds_up(&self, size: Size) -> bool {
+    ///
+    /// On a host that overcommits its CPUs, a job holds up those behind it only for `OVERCOMMIT_WAIT`, and only
+    /// while it lacks more than CPUs: surely so while its vCPUs fit on the CPUs beside ours, where no CPU refuses it.
+    fn holds_up(&self, size: Size, since: Millis) -> bool {
         if !self.can_run(size) {
             return false;
+        }
+        if self.settings.overcommits() {
+            let ours: u32 = self.held.iter().map(|slot| slot.cpus).sum();
+            let young = self.now.elapsed.0.saturating_sub(since.0) < OVERCOMMIT_WAIT.0;
+            if !young || ours + self.settings.vcpus_of(size) > self.settings.away.cpus {
+                return false;
+            }
         }
         let Some(reading) = self.watched_calm() else {
             return false;
@@ -358,7 +403,7 @@ impl World {
 
     fn name_is_new(&self, id: SlotId) -> Result<(), TestCaseError> {
         prop_assert!(self.held.iter().all(|slot| slot.id != id));
-        prop_assert!(self.waiting.iter().all(|(waiting, _)| *waiting != id));
+        prop_assert!(self.waiting.iter().all(|(waiting, ..)| *waiting != id));
         prop_assert!(!self.gone.contains(&id), "a slot's name came back");
         Ok(())
     }
@@ -386,8 +431,12 @@ impl World {
         prop_assert!(self.committed() + vm <= self.settings.away.cap_bytes);
         let cpus: u32 = self.held.iter().map(|slot| slot.cpus).sum();
         prop_assert!(
-            cpus + self.settings.vcpus_of(size) <= limits.cpus,
-            "CPUs overcommitted"
+            cpus + self.settings.vcpus_of(size) <= self.settings.booked_cpus(limits.cpus),
+            "CPUs overcommitted past the share the owner allows"
+        );
+        prop_assert!(
+            cpus + self.settings.vcpus_of(size) <= limits.cpus || reading.cpu_busy_percent.is_some(),
+            "past the CPUs on a host that did not say how busy it is"
         );
         let to_come: u64 = self
             .charges(reading.at.elapsed)
@@ -423,7 +472,7 @@ impl World {
                     on_battery: reading.on_battery,
                     disk_free_bytes: reading.disk_gib * GIB,
                     disk_reclaimable_bytes: reading.disk_reclaimable_gib * GIB,
-                    cpu_busy_percent: None,
+                    cpu_busy_percent: reading.busy,
                 };
                 self.observe(Some(handed))?;
             }
@@ -490,7 +539,12 @@ impl World {
                     Assigned::Waits { slot, .. } => {
                         prop_assert!(self.can_run(*size), "waits for what can never be");
                         self.name_is_new(slot)?;
-                        self.waiting.push((slot, *size));
+                        // A job that comes later has waited no longer, whatever a clock that went back says.
+                        let since = self
+                            .waiting
+                            .last()
+                            .map_or(self.now.elapsed, |&(.., last)| last.max(self.now.elapsed));
+                        self.waiting.push((slot, *size, since));
                     }
                     Assigned::Never(_) => {
                         prop_assert!(!self.can_run(*size), "refused for good what could run")
@@ -499,7 +553,7 @@ impl World {
             }
             Op::Withdraw(index) => {
                 if *index < self.waiting.len() {
-                    let (id, size) = self.waiting.remove(*index);
+                    let (id, size, _) = self.waiting.remove(*index);
                     prop_assert!(self.budget.release(id).is_err(), "a job that waits holds nothing");
                     prop_assert_eq!(self.budget.withdraw(id), Ok(size));
                     prop_assert!(self.budget.withdraw(id).is_err());
@@ -569,6 +623,9 @@ impl World {
                 slot.deadline = slot.deadline.map(|_| deadline);
             }
             self.last_stop = self.last_stop.map(|_| self.now.elapsed);
+            for (.., since) in &mut self.waiting {
+                *since = (*since).min(self.now.elapsed);
+            }
             // What was measured on the clock before it went back cannot be placed before or after a reading on
             // the clock since: it is as if it had been reported now.
             for slot in &mut self.held {
@@ -666,14 +723,16 @@ impl World {
                 .told_to_stop = true;
         }
         for grant in &observed.started {
-            let next = self.waiting.iter().position(|(id, _)| *id == grant.slot);
+            let next = self.waiting.iter().position(|(id, ..)| *id == grant.slot);
             prop_assert!(next.is_some(), "a job started that did not wait");
             let next = next.unwrap();
             prop_assert!(
-                self.waiting[..next].iter().all(|(_, size)| !self.holds_up(*size)),
+                self.waiting[..next]
+                    .iter()
+                    .all(|&(_, size, since)| !self.holds_up(size, since)),
                 "started past a job that holds up those behind it"
             );
-            let (id, size) = self.waiting.remove(next);
+            let (id, size, _) = self.waiting.remove(next);
             prop_assert_eq!(
                 (grant.slot, grant.size, grant.expires),
                 (id, size, None),
@@ -719,8 +778,8 @@ impl World {
         );
         prop_assert!(self.committed() + self.settings.away.floor_bytes <= self.settings.total_bytes);
         prop_assert!(
-            self.budget.cpus_committed() <= self.settings.away.cpus,
-            "more vCPUs than the CPU cap"
+            self.budget.cpus_committed() <= self.settings.booked_cpus(self.settings.away.cpus),
+            "more vCPUs than the CPU cap allows overcommitted"
         );
         let free = self.budget.free(self.now);
         for size in Size::ALL {
@@ -744,7 +803,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
 
     #[test]
-    fn nothing_is_promised_that_the_rules_do_not_allow(settings in settings(), ops in prop::collection::vec(op(), 1..400)) {
+    fn nothing_is_promised_that_the_rules_do_not_allow(settings in any_settings(), ops in prop::collection::vec(op(), 1..400)) {
         let mut world = World {
             budget: Budget::new(settings.clone()).unwrap(),
             settings,
@@ -769,7 +828,7 @@ proptest! {
             prop_assert!(world.budget.release(slot.id).is_ok());
             prop_assert!(world.budget.release(slot.id).is_err());
         }
-        for (id, size) in std::mem::take(&mut world.waiting) {
+        for (id, size, _) in std::mem::take(&mut world.waiting) {
             prop_assert_eq!(world.budget.withdraw(id), Ok(size));
         }
         prop_assert_eq!((world.budget.committed_bytes(), world.budget.cpus_committed(), world.budget.slots()), (0, 0, 0));
@@ -1056,9 +1115,36 @@ proptest! {
         prop_assert_eq!(run(busy), run(None));
     }
 
+    /// A busier reading never grants more: whatever was claimed, a host whose cores were busier has no more room
+    /// for any size, and grants no size the less busy one refuses.
+    #[test]
+    fn a_busier_reading_never_grants_more(
+        (settings, _) in overcommitting(),
+        busy in (0..=100u32, 0..=100u32),
+        claims in prop::collection::vec(size(), 0..12),
+    ) {
+        let (less, more) = (busy.0.min(busy.1), busy.0.max(busy.1));
+        let total = settings.total_bytes;
+        let mut budget = Budget::new(settings).unwrap();
+        read_busy(&mut budget, 0, 60, total, Some(less));
+        for size in claims {
+            if let Ok(grant) = budget.claim(secs(60), size) {
+                budget.confirm(grant.slot).unwrap();
+            }
+        }
+        let mut busier = budget.clone();
+        read_busy(&mut budget, 61, 61, total, Some(less));
+        read_busy(&mut busier, 61, 61, total, Some(more));
+        let (room, busier_room) = (budget.free(secs(61)), busier.free(secs(61)));
+        for size in Size::ALL {
+            prop_assert!(busier_room.of(size) <= room.of(size), "{:?}: {} at {}%, {} at {}%", size, busier_room.of(size), more, room.of(size), less);
+            prop_assert!(busier.fits(secs(61), size).is_err() || budget.fits(secs(61), size).is_ok());
+        }
+    }
+
     /// With the overcommit on, the vCPUs never add up past their share of the CPUs, no machine has more than the
     /// CPUs, and a sum past the CPUs is granted exactly while the busy cores, with every vCPU of the machines the
-    /// reading cannot show yet (granted less than its window before) and of the new one counted busy, stay within the
+    /// reading cannot show yet (granted less than its window before) and of the new one counted as half a busy core, stay within the
     /// share the owner allows.
     #[test]
     fn the_overcommit_never_books_past_its_share_nor_past_the_spare_cores(
@@ -1088,7 +1174,8 @@ proptest! {
                 .map(|(_, cpus)| cpus)
                 .sum();
             let spare = busy.is_some_and(|busy| {
-                u64::from(settings.cores) * u64::from(busy) + u64::from(unshown + cpus_of) * 100
+                // Half a busy core for each vCPU the reading cannot show yet.
+                u64::from(settings.cores) * u64::from(busy) + u64::from(unshown + cpus_of) * 50
                     <= u64::from(cpus) * u64::from(settings.overcommit_busy_percent)
             });
             let granted = budget.claim(secs(at), size);

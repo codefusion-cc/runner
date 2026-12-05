@@ -427,9 +427,14 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   may use, rounded down (`"cpu_overcommit_percent": 150` lets 6 CPUs carry 9 vCPUs); one machine still never has more
   vCPUs than those CPUs. A machine that takes the sum past the CPUs starts only while the cores the host was busy with
   over the last 10 seconds (`/proc/stat` across all its cores, time a cloud hypervisor took counted busy), with every
-  vCPU of that machine and of the machines started in those 10 seconds counted busy, stay within 75% of the CPUs CI
-  may use; otherwise it waits, and the console's sizes say `cpus-busy`. No running job is ever stopped for
-  CPU. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
+  vCPU of that machine and of the machines started in those 10 seconds counted as half a busy core, stay within 90% of
+  the CPUs CI may use: on 8 CPUs a 2-vCPU machine starts up to 77% busy and a 4-vCPU one up to 65%. Otherwise it
+  waits, and the console's sizes say `cpus-busy`. On such a host a job GitHub assigned that waits only for CPUs, its
+  memory there, does not stop other sizes from starting; it starts the moment the cores let it, before anything newer.
+  A job that waits for memory holds the host as on any other, but for 2 minutes at most: then its scale set stops
+  counting it, so GitHub can hand it to a machine with room. No running job is ever stopped for CPU. The cost: jobs
+  on a fuller host run slower, and timing-sensitive tests may fail; setting 100 brings back the behavior before the
+  overcommit. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
   and a trusted host refuse it. Still missing: the console's `settings` command does not set it and its pages show
   `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
   host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before

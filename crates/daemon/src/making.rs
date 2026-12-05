@@ -14,7 +14,7 @@
 //! later. So a headless host makes room, and offers a place, only for the size the console names it
 //! ([`Making::name`]): the console sees every host and names one, for a size none has room for.
 
-use cf_budget::{Budget, Millis, Now, Refusal, Settings, Size, Status};
+use cf_budget::{Budget, Millis, Now, OVERCOMMIT_WAIT, Refusal, Settings, Size, Status};
 
 /// How long room is made for one size at most. Then its job waits in line as any job does, until GitHub takes it
 /// back, and no room is made, and no place offered, for as long again.
@@ -123,6 +123,12 @@ impl Making {
                     ))
                 } else if now.elapsed.since(room.since) >= MAKE_ROOM_LIMIT {
                     Some((true, "room was made for half an hour and is still not there"))
+                } else if budget.settings().overcommits() && now.elapsed.since(room.since) >= OVERCOMMIT_WAIT
+                {
+                    Some((
+                        true,
+                        "room was made for two minutes on a host that overcommits its CPUs: others may have room",
+                    ))
                 } else if past(room.empty, NO_ROOM_WAIT) {
                     Some((
                         true,
@@ -152,7 +158,7 @@ impl Making {
                 // is room to make: not a hold, a trouble or a Mac that calms down.
                 let mut line = status.waiting.iter().filter(|waiter| !waiter.never).peekable();
                 let first = match line.peek() {
-                    Some(first) if held_back(first.why) => line.find(|waiter| {
+                    Some(first) if held_back(budget.settings(), first.why) => line.find(|waiter| {
                         may_make(budget.settings(), named, waiter.size)
                             && worth(budget.settings(), &status, waiter.size)
                     }),
@@ -219,7 +225,7 @@ impl Making {
         // found none for as long itself.
         let starved = (settings.headless && self.named == Some(size))
             || self.starved[size.index()].is_some_and(|since| now.elapsed.since(since) >= STARVED_AFTER);
-        if !starved || self.rests(now) || !held_back(Some(why)) || budget.slots() == 0 {
+        if !starved || self.rests(now) || !held_back(settings, Some(why)) || budget.slots() == 0 {
             return false;
         }
         // A job of the size that waits has room made for it already ([`Making::check`]), unless it is one to make
@@ -239,8 +245,12 @@ fn may_make(settings: &Settings, named: Option<Size>, size: Size) -> bool {
 }
 
 /// Whether what keeps a machine out is what the Mac's own machines, or the jobs in line, hold: room that making room
-/// frees. Not a hold, a trouble, the person or a Mac that calms down.
-fn held_back(why: Option<Refusal>) -> bool {
+/// frees. Not a hold, a trouble, the person or a Mac that calms down. Nor, on a host that overcommits its CPUs, its
+/// CPUs: a job that lacks only those holds nobody back there ([`cf_budget::OVERCOMMIT_WAIT`]).
+fn held_back(settings: &Settings, why: Option<Refusal>) -> bool {
+    if settings.overcommits() && matches!(why, Some(Refusal::Cpus { .. } | Refusal::CpusBusy { .. })) {
+        return false;
+    }
     matches!(
         why,
         Some(

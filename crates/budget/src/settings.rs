@@ -38,6 +38,11 @@ pub struct Profile {
 /// follows from GitHub's take-back, which no Mac changes, and the scaler orders offered jobs by it too.
 pub const DEFER_LIMIT: Millis = Millis::mins(4);
 
+/// How long an assigned job that waits holds a host that overcommits its CPUs ([`Settings::overcommits`]) at most:
+/// then its place closes the host no more and its scale set counts it no more, so that GitHub takes it back and
+/// hands it to a machine with room. Under GitHub's five minutes, which no host changes. If room comes first, it starts.
+pub const OVERCOMMIT_WAIT: Millis = Millis::mins(2);
+
 /// Every number the budget decides with. Nothing in the budget's code is a number of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -108,11 +113,11 @@ pub struct Settings {
     /// over all the cores CI may use. Not a Mac, nor a trusted host ([`Settings::one_at_a_time`]).
     pub can_overcommit: bool,
     /// A machine whose vCPUs take the sum past the CPUs CI may use starts only while the cores the host was busy
-    /// with ([`crate::HostReading::cpu_busy_percent`], all its cores, its own work too), with the vCPUs of that
-    /// machine and of every machine too new for the reading to show ([`crate::CPU_WINDOW`]) counted busy, add up to
-    /// no more than this share of those CPUs, in percent. A machine that ran a whole window counts as what the reading
-    /// measured, so a burst of jobs on an idle host does not all start past the CPUs at once. A host that will not
-    /// say how busy it is starts none.
+    /// with ([`crate::HostReading::cpu_busy_percent`], all its cores, its own work too), with each vCPU of that
+    /// machine and of every machine too new for the reading to show ([`crate::CPU_WINDOW`]) counted as
+    /// [`Settings::OVERCOMMIT_YOUNG_VCPU`] percent of a busy core, add up to no more than this share of those CPUs, in
+    /// percent. A machine that ran a whole window counts as what the reading measured, so a burst of jobs on an idle
+    /// host does not all start past the CPUs at once. A host that will not say how busy it is starts none.
     pub overcommit_busy_percent: u32,
 }
 
@@ -316,9 +321,17 @@ impl Settings {
     /// reading taken before they start can see coming.
     pub const CPU_OVERCOMMIT: std::ops::RangeInclusive<u32> = 100..=200;
 
-    /// What [`Settings::overcommit_busy_percent`] is unless set: three quarters of the CPUs, so a core and a half
-    /// of six stay free for the host's own work and the jobs' bursts while machines past the CPUs start.
-    pub const OVERCOMMIT_BUSY: u32 = 75;
+    /// What [`Settings::overcommit_busy_percent`] is unless set: 90% of the CPUs. The owner chose a full host over
+    /// headroom on 2026-12-05: at 75%, with every new vCPU counted as a whole busy core, an 8-CPU host started a
+    /// 4-vCPU machine only below 25% busy and sat at 37% with 15.8 GB free. On 8 CPUs a 2-vCPU machine now starts up
+    /// to 77% busy, a 4-vCPU one up to 65%.
+    pub const OVERCOMMIT_BUSY: u32 = 90;
+
+    /// How much of a busy core each vCPU of a machine the reading cannot show yet counts as, in percent: half.
+    /// Jobs measured on the fleet use 0.3 to 1.0 CPU of a 2-vCPU machine's vCPUs by their own figure, and about 1.3
+    /// to 2 host cores at peak with the VM's overhead, so a whole core a vCPU is more than a job takes but at its
+    /// peak. Once a machine ran a whole window, the reading counts what it really takes.
+    pub const OVERCOMMIT_YOUNG_VCPU: u32 = 50;
 
     /// The free disk under which no job starts unless the host's settings name another
     /// ([`Settings::disk_hold_bytes`]).
@@ -858,6 +871,13 @@ impl Settings {
     /// away. Sizes that fail are not worth offering to GitHub from this Mac.
     pub fn can_run(&self, size: Size) -> Result<(), Refusal> {
         admit(self, &self.away, self.total_bytes, &[], size)
+    }
+
+    /// Whether the owner let this host book more vCPUs than its CPUs ([`Settings::cpu_overcommit_percent`] above
+    /// 100). Only then does a job that waits hold the host for [`OVERCOMMIT_WAIT`] at most, and one that lacks only
+    /// CPUs not at all; a host at 100 keeps every job that waits first in line until it starts.
+    pub fn overcommits(&self) -> bool {
+        self.cpu_overcommit_percent > 100
     }
 
     /// The most the vCPUs of all machines may add up to where CI may use `cpus`: those CPUs, overcommitted by

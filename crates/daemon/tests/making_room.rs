@@ -480,3 +480,41 @@ async fn a_mac_the_console_names_still_waits_ten_minutes_before_offering_a_place
         "a Mac offered a cf-6g place at once because the console named it"
     );
 }
+
+// added: a pool host that overcommits its CPUs makes room for two minutes at most, as long as its budget lets any
+// job that waits hold it; then the other sizes start again and GitHub may hand the job to a host with room.
+#[tokio::test]
+async fn a_pool_host_that_overcommits_makes_room_for_two_minutes_at_most() {
+    let log = Log::start();
+    let settings = cf_budget::Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 15_600 * cf_budget::MIB,
+            cores: 8,
+        },
+        8,
+    )
+    .limited(&cf_budget::Limits {
+        cpu_overcommit_percent: Some(200),
+        ..cf_budget::Limits::default()
+    })
+    .unwrap();
+    let mut w = World::on(settings);
+    w.m.with_host(|host| host.set(|r| r.cpu_busy_percent = Some(0)));
+    for _ in 0..3 {
+        w.running_sized(Size::G4).await;
+    }
+    w.m.make_room_for(Some(Size::G6));
+    let (cf6g, _) = waits(w.m.claim(Size::G6, None));
+    pass(&w.m, 1);
+    assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+    pass(&w.m, 118);
+    assert_eq!(
+        w.m.snapshot().room(Size::G2).why,
+        Some("making-room"),
+        "1 min 59 s"
+    );
+    pass(&w.m, 2);
+    assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"), "2 min");
+    assert_eq!(log.lines("two minutes on a host that overcommits").len(), 1);
+    w.m.withdraw(cf6g);
+}
