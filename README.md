@@ -333,6 +333,8 @@ host's `vcpus` for `cf-4g`). A deploy job runs in a machine of its own, as any j
 every job in line but those of `first_labels`, and a job of another size that waits never holds the host against a
 deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host as a
 job put first does. Its scale set offers room before the others' once the Runner has read that a deploy is queued.
+Until then its offer costs the other sets no room, so a repository whose queue is not read, or cannot be, is always
+offered up to one machine more than there is room for: a deploy and another job assigned at once leave one waiting.
 
 Every shared host whose jobs run in machines, and that `only_labels` keeps for no other labels, serves both labels for
 every private repository it serves, whether a workflow names them yet or not. A public repository gets neither: a

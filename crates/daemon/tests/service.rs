@@ -8938,6 +8938,26 @@ async fn an_open_host_with_room_reads_the_queue_every_minute_as_before() {
     assert_eq!(queue_reads(&rig), 11);
 }
 
+/// [`look_each_second`] on a host whose only room is the kept machine: the seconds the service's clock moved between
+/// each read and the one before, as it stamped them. The clock is the wall's plus the time the test moved it, so a
+/// slow machine's looks take part of a second each, and a read may come at the 599th look; it never comes less than
+/// ten minutes after the last read by that clock.
+async fn kept_reads(rig: &Rig, seconds: u64) -> Vec<Duration> {
+    let mut last = rig.service.queue_read_at().expect("read before");
+    let mut gaps = Vec::new();
+    for _ in 0..seconds {
+        if look_each_second(rig, 1).await.is_empty() {
+            continue;
+        }
+        let at = rig.service.queue_read_at().expect("a read");
+        let gap = at.duration_since(last).expect("later");
+        assert!(gap >= Duration::from_secs(600), "{gap:?} after the last read");
+        gaps.push(gap);
+        last = at;
+    }
+    gaps
+}
+
 /// A host serving [`REPO`] with its deploy sets that keeps one cf-deploy and runs no cf-4g, with a cf-2g job
 /// running: full but for the kept machine, which the deploy set alone offers.
 async fn full_but_for_the_kept_machine() -> Rig {
@@ -8963,9 +8983,8 @@ async fn full_but_for_the_kept_machine() -> Rig {
 async fn a_kept_machine_alone_reads_the_queue_every_ten_minutes_and_a_branchs_deploy_gets_its_set() {
     let rig = full_but_for_the_kept_machine().await;
     let before = queue_reads(&rig);
-    let reads = look_each_second(&rig, 1200).await;
+    let reads = kept_reads(&rig, 1200).await;
     assert_eq!(reads.len(), 2, "{reads:?}");
-    assert_eq!(reads[1] - reads[0], 600, "{reads:?}");
     assert_eq!(queue_reads(&rig), before + 2);
 
     rig.github.queue_job_at(
@@ -8974,14 +8993,44 @@ async fn a_kept_machine_alone_reads_the_queue_every_ten_minutes_and_a_branchs_de
         "deploy",
         "refs/heads/release",
     );
-    let reads = look_each_second(&rig, 600).await;
-    assert_eq!(reads, vec![600], "the next read, ten minutes after the last");
+    assert_eq!(
+        kept_reads(&rig, 600).await.len(),
+        1,
+        "the next read, ten minutes after the last"
+    );
     serving(&rig, PR_LABEL).await;
     rig.settles("a machine for the branch's deploy", || {
         rig.github.github_looks();
         rig.standing().len() == 2
     })
     .await;
+}
+
+// added: a deploy GitHub holds back from a full host whose only room is the kept machine gets an Actions runner of its
+// own from the next read, ten minutes after the last, and it starts in the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_github_holds_back_from_the_kept_machine_gets_one_of_its_own_at_the_ten_minute_read() {
+    let rig = full_but_for_the_kept_machine().await;
+    let job = hold(&rig, &[&["cf-deploy"]]).await[0];
+    let deploy_runners = || {
+        rig.github
+            .plain_runners()
+            .into_iter()
+            .filter(|(_, _, labels)| labels.iter().any(|label| label == "cf-deploy"))
+            .count()
+    };
+    assert_eq!(kept_reads(&rig, 600).await.len(), 1, "one read in ten minutes");
+    rig.settles("an Actions runner of its own for the deploy", || {
+        deploy_runners() == 1
+    })
+    .await;
+    rig.settles("its machine beside the cf-2g job's", || rig.standing().len() == 2)
+        .await;
+    assert_eq!(
+        rig.github.job_state(job),
+        Some(JobState::Available),
+        "still GitHub's to hand out"
+    );
 }
 
 // added: a paused host reads nothing of the queue, by its looks or by a discovery, and says no job is held back.

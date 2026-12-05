@@ -1068,6 +1068,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
+    /// When the queue was last read, by the service's clock: what a test measures the reads' spacing with.
+    #[doc(hidden)]
+    pub fn queue_read_at(&self) -> Option<SystemTime> {
+        self.shared.queue_looks.lock().expect("queue looks").last_read()
+    }
+
     /// The scale sets that are served, by name.
     pub fn sets(&self) -> Vec<SetState> {
         let serving = self.shared.serving.lock().expect("serving");

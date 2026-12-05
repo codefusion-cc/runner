@@ -220,6 +220,11 @@ impl QueueLooks {
         })
     }
 
+    /// When the queue was last read, by the clock the looks are asked with.
+    pub fn last_read(&self) -> Option<SystemTime> {
+        self.read
+    }
+
     /// The queue was read at `now`. Says whether the look before it left the read out.
     pub fn read(&mut self, now: SystemTime) -> bool {
         self.read = Some(now);
@@ -244,6 +249,21 @@ pub fn own_done(waited: Duration, unassigned: Option<usize>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_whose_only_room_is_kept_reads_ten_minutes_after_the_last_read_and_not_a_second_sooner() {
+        let t = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(NOW + s);
+        let mut looks = QueueLooks::default();
+        assert!(looks.due_for_kept(t(0)), "never read yet");
+        looks.read(t(0));
+        assert!(!looks.due_for_kept(t(599)));
+        assert!(!looks.due_for_kept(t(600) - Duration::from_nanos(1)));
+        assert!(looks.due_for_kept(t(600)));
+        looks.read(t(600));
+        assert!(!looks.due_for_kept(t(1199)));
+        assert!(looks.due_for_kept(t(1200)));
+        assert!(looks.due_for_kept(t(0)), "a clock set back reads at once");
+    }
 
     #[test]
     fn the_queue_is_read_every_minute_while_the_host_could_act_and_at_once_when_it_can_again() {

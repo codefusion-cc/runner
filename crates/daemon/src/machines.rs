@@ -758,6 +758,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
 
     /// Whether the queue's last read found jobs for this scale set ([`Machines::set_demand`]); `None` when it named
     /// none.
+    #[doc(hidden)]
     pub fn queued(&self, set: &SetKey) -> Option<bool> {
         self.lock().demand.get(set).copied()
     }
