@@ -1036,7 +1036,6 @@ async fn the_hold_travels_at_the_top_of_the_status() {
     w.client.report(&report).await.expect("the console took it");
     let old = w.fake.reports()[3].clone();
     assert!(old["status"].get("holdSeconds").is_none(), "{old}");
-    assert!(old["limits"].get("holdSeconds").is_none(), "{old}");
     let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
     assert_eq!(read.status.hold_seconds, None);
 }

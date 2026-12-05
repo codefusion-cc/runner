@@ -2663,7 +2663,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     })
                     .collect(),
                 cpu_overcommit_percent: Some(settings.cpu_overcommit_percent),
-                hold_seconds: Some(settings.hold_wait.0 / 1000),
+                // Rounded up as the settings' own refusal says it: a hold of part of a second is not "none".
+                hold_seconds: Some(settings.hold_wait.0.div_ceil(1000)),
                 github_calls: {
                     let calls = shared.app.http().calls();
                     GithubCallTotals::of(iso(calls.since()), &calls.counts())
