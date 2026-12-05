@@ -166,6 +166,16 @@ pub fn usable(
     Ok((repos, read_at))
 }
 
+/// The list `file` keeps for `installation` and when it was read, when it is older than [`KEPT_FOR`] at `now`: no
+/// longer used to start anything, it still names the repositories whose sets close unless GitHub confirms them.
+pub fn too_old(file: &CacheFile, installation: i64, now: SystemTime) -> Option<(Vec<Repo>, SystemTime)> {
+    let read_at = crate::time_of(file.installations.get(&installation)?.read_at);
+    let age = now.duration_since(read_at).ok()?;
+    (age > KEPT_FOR)
+        .then(|| usable(file, installation, read_at).ok())
+        .flatten()
+}
+
 /// The kept lists of a Runner: the file as it was read at the start and changed by each read since.
 #[derive(Debug)]
 pub struct Kept {
@@ -209,6 +219,11 @@ impl Kept {
         now: SystemTime,
     ) -> Result<(Vec<Repo>, SystemTime), Option<String>> {
         usable(&self.file.lock().expect("kept"), installation, now)
+    }
+
+    /// [`too_old`] on the lists kept now.
+    pub fn too_old(&self, installation: i64, now: SystemTime) -> Option<(Vec<Repo>, SystemTime)> {
+        too_old(&self.file.lock().expect("kept"), installation, now)
     }
 
     /// Keeps the list `repos` that `installation` gave at `now`, and forgets those of installations not in
@@ -297,6 +312,18 @@ mod tests {
             "{ahead:?}"
         );
         assert_eq!(kept.list(2, at(0)), Err(None), "another installation");
+        assert_eq!(kept.too_old(1, at(90 * 60)), None, "90 minutes is not too old");
+        assert_eq!(
+            kept.too_old(1, at(90 * 60 + 1)).map(|(r, t)| (r.len(), t)),
+            Some((1, at(0))),
+            "too old, still named"
+        );
+        assert_eq!(
+            kept.too_old(1, at(0) - Duration::from_secs(1)),
+            None,
+            "from the future"
+        );
+        assert_eq!(kept.too_old(2, at(100 * 60)), None, "another installation");
 
         // Read back by the Runner that starts next, and only by one reading the same GitHub.
         let again = Kept::open(Some(dir.path().join(FILE)), API);

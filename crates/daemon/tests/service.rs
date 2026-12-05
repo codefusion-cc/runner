@@ -1782,10 +1782,11 @@ async fn a_failed_visibility_question_is_not_asked_again_before_its_hold_ends() 
     }
 }
 
-/// However many private repositories a kept list holds, one look asks the visibility of ten at most.
+/// However many private repositories a kept list holds, one look asks the visibility of ten at most, those GitHub
+/// answered longest ago (or never) first, so the questions go round all of them over the looks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_look_asks_the_visibility_of_ten_repositories_at_most() {
-    let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+async fn one_look_asks_the_visibility_of_ten_repositories_at_most_and_goes_round_them_all() {
+    let (rig, _) = started_again(rate_limited(Some(&reset_in(3 * 3600))), |rig| {
         edit_kept(rig, |file| {
             let repos = &mut file.installations.get_mut(&1).expect("one").repositories;
             let first = repos[0].clone();
@@ -1798,16 +1799,165 @@ async fn one_look_asks_the_visibility_of_ten_repositories_at_most() {
         });
     })
     .await;
-    let asks = |rig: &Rig| {
+    let asked = |rig: &Rig| -> Vec<String> {
         rig.github
             .requests()
             .iter()
             .filter(|l| l.line.starts_with("GET /repos/org/") && l.line.matches('/').count() == 3)
-            .count()
+            .map(|l| l.line.clone())
+            .collect()
     };
-    assert_eq!(asks(&rig), 10);
+    let first = asked(&rig);
+    assert_eq!(first.len(), 10);
+    // Every answer is past its 30 minutes: those never asked go before those asked at the first look.
+    rig.later(Duration::from_secs(31 * 60));
     rig.service.discover().await;
-    assert_eq!(asks(&rig), 20, "the next ten at the next look");
+    let second = asked(&rig)[10..].to_vec();
+    assert_eq!(second.len(), 10, "{second:?}");
+    assert!(
+        second.iter().all(|line| !first.contains(line)),
+        "{first:?} then {second:?}"
+    );
+}
+
+/// A set served from a kept list is closed once the list is older than 90 minutes (by GitHub's clock) and GitHub
+/// has not said within 30 minutes that its repository is still private: the job already running on it ends as
+/// any job does and reaches the console. Once the list is read again, the repository is served again in that look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_served_from_a_kept_list_closes_once_its_last_confirmation_is_older_than_ninety_minutes() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    // A job runs on it while the Runner starts again.
+    let busy = rig.job_running().await;
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    // GitHub no longer answers the question with no token.
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(89 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "89 minutes after the list was read");
+
+    rig.later(Duration::from_secs(2 * 60));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/app: its scale sets are closed: its last confirmation, the list read at ")
+            && error.contains(" is older than 90 minutes; GitHub's limit resets at "),
+        "{error}"
+    );
+
+    // The job that was running goes on, and ends as a job whose set is gone does: its machine ends, its end
+    // reaches the console (as `finished`: the closed set no longer hears GitHub's result) and nothing is left.
+    assert!(rig.standing().contains(&busy), "{:?}", rig.standing());
+    rig.finish(&busy, "succeeded");
+    until("the job's end at the console", || {
+        rig.events()
+            .iter()
+            .any(|(id, _)| *id == format!("{busy}/completed"))
+    })
+    .await;
+    assert_eq!(
+        rig.events(),
+        [
+            (format!("{busy}/started"), Value::Null),
+            (format!("{busy}/completed"), json!("finished"))
+        ]
+    );
+    rig.nothing_left().await;
+
+    // The list is read again: served again in that look.
+    rig.github.recover(LISTING);
+    rig.github.recover("GET /repos/org/app");
+    rig.later(cf_daemon::RETRY_CEILING + cf_daemon::RETRY_SPREAD + Duration::from_secs(1));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served again once the list is read");
+}
+
+/// Past 90 minutes, a "still private" answer from GitHub in the last 30 minutes keeps the set served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_still_private_answer_keeps_a_set_past_ninety_minutes() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    rig.service.discover().await;
+    // Asked again once its first answer is past 30 minutes: a 404, still private, 81 minutes after the read.
+    rig.later(Duration::from_secs(81 * 60));
+    rig.service.discover().await;
+    // Then GitHub stops answering: the answer of 10 minutes ago stands.
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(10 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "91 minutes, answered 10 minutes ago");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("older than 90 minutes, so it starts nothing"),
+        "{error}"
+    );
+}
+
+/// Two installations refused for the rate limit, one whose kept list is fresh and one whose list is past 90 minutes
+/// with no answer from GitHub: only the second's sets close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_sets_of_the_installation_whose_list_is_past_ninety_minutes_close() {
+    let mut rig = Rig::lasting(3).await;
+    rig.github.add_repo(SECOND, true);
+    rig.github.set_workflow(SECOND, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    until("both scale sets' sessions", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 2
+    })
+    .await;
+    rig.restart_after(|rig| {
+        rig.console.set_installations(&[(1, "org"), (2, "org")]);
+        let hour_ago = epoch(rig.clock.now()) - 60 * 60;
+        edit_kept(rig, |file| {
+            let first = file.installations.get_mut(&1).expect("one");
+            let at = first
+                .repositories
+                .iter()
+                .position(|repo| repo.full_name == SECOND)
+                .expect("the second");
+            let second = first.repositories.remove(at);
+            let mut list = first.clone();
+            list.repositories = vec![second];
+            list.read_at = hour_ago;
+            file.installations.insert(2, list);
+        });
+    })
+    .await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    rig.service.discover().await;
+    let repos = |rig: &Rig| -> BTreeSet<String> { rig.service.sets().into_iter().map(|s| s.repo).collect() };
+    assert_eq!(
+        repos(&rig),
+        BTreeSet::from([REPO.to_string(), SECOND.to_string()])
+    );
+
+    rig.github
+        .fail_until_recovered("GET /repos/org/second", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert_eq!(repos(&rig), BTreeSet::from([REPO.to_string()]));
 }
 
 /// A repository of the first installation's kept list that is public now has its sets closed at that look, though
