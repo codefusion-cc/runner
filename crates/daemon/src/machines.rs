@@ -1051,6 +1051,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     /// of a Runner from before), and the rest of the machine's size stays still to come. Either way the log says once
     /// when what a machine whose guest is up holds is not known, or is more than the budget counts it with.
     fn count_held(inner: &mut Inner<H>, name: &str, slot: SlotId, now: Now, state: &JobState) {
+        // How long its vCPUs waited for the host's, with when the vm-host read it: one read again is no news, and
+        // one that grows old stops counting ([`cf_budget::Budget::host_cpu_wait`]).
+        if let (Some(wait), Some(at)) = (state.host_cpu, state.host_cpu_at) {
+            let _ = inner.budget.cpu_wait(slot, Millis(at), wait.some);
+        }
         let counted = inner.budget.host_bytes(slot).ok();
         let resident = state.resident_bytes;
         if let Some(job) = inner.jobs.get_mut(name) {

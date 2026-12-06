@@ -309,9 +309,12 @@ fn a_guest_that_says_why_it_failed_or_speaks_another_protocol_is_not_booted_agai
 #[test]
 fn a_guest_silent_for_60_seconds_is_lost_and_a_heartbeat_keeps_it() {
     let mut machine = running(limits());
-    assert_eq!(machine.handle(Event::Tick, s(60)), []);
+    // A silent guest's machine is still published every 10 s, for what the host reads of it.
+    assert_eq!(machine.handle(Event::Tick, s(59)), [Action::Publish]);
     machine.handle(Event::Guest(GuestMessage::Heartbeat(usage(1))), s(60));
-    assert_eq!(machine.handle(Event::Tick, s(119)), []);
+    assert_eq!(machine.handle(Event::Tick, s(68)), []);
+    assert_eq!(machine.handle(Event::Tick, s(69)), [Action::Publish]);
+    assert_eq!(machine.handle(Event::Tick, s(119)), [Action::Publish]);
     assert_eq!(
         machine.handle(Event::Tick, s(120)),
         [Action::StopVm, Action::Publish]

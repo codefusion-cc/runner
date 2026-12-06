@@ -1024,6 +1024,7 @@ mod tests {
             cpu_load: None,
             pressure_peak: None,
             host_cpu: None,
+            host_cpu_at: None,
             host_cpu_peak: None,
             disk_read_bytes: None,
             disk_written_bytes: None,

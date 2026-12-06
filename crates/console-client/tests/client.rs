@@ -1003,22 +1003,56 @@ fn github_calls_keep_the_first_lines_in_order_and_leave_out_zeros() {
     assert_eq!(totals.since, since());
 }
 
-// added: the CPU overcommit in force travels as a whole number at the top of the status, and a report without it, a
-// Runner's from before, reads as none.
+// added: the CPU overcommit and the wait limit in force travel as whole numbers at the top of the status, and a report
+// without them, a Runner's from before, reads as none.
 #[tokio::test]
 async fn the_cpu_overcommit_travels_at_the_top_of_the_status() {
     let w = world().await;
     let mut report = report("mac-a");
     report.status.cpu_overcommit_percent = Some(150);
+    report.status.overcommit_wait_percent = Some(45);
     w.client.report(&report).await.expect("the console took it");
     let sent = &w.fake.reports()[0]["status"];
     assert_eq!(sent["cpuOvercommitPercent"], json!(150));
+    assert_eq!(sent["overcommitWaitPercent"], json!(45));
     report.status.cpu_overcommit_percent = None;
+    report.status.overcommit_wait_percent = None;
     w.client.report(&report).await.expect("the console took it");
     let old = w.fake.reports()[1].clone();
     assert!(old["status"].get("cpuOvercommitPercent").is_none(), "{old}");
+    assert!(old["status"].get("overcommitWaitPercent").is_none(), "{old}");
     let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
     assert_eq!(read.status.cpu_overcommit_percent, None);
+    assert_eq!(read.status.overcommit_wait_percent, None);
+}
+
+#[test]
+fn the_cpu_wait_travels_with_the_host_and_a_report_without_it_is_what_it_was() {
+    let mut with = status("host-g");
+    let host = with.host.as_mut().expect("a host");
+    host.cpu_wait = Some(cf_console_client::CpuWait {
+        wait: 5230,
+        why: Some("over".into()),
+    });
+    let sent = serde_json::to_value(&with).expect("json");
+    assert_eq!(sent["host"]["cpuWait"], json!({"wait": 5230, "why": "over"}));
+    // Under the limit there is nothing to say of it.
+    with.host.as_mut().expect("a host").cpu_wait = Some(cf_console_client::CpuWait { wait: 100, why: None });
+    let sent = serde_json::to_value(&with).expect("json");
+    assert_eq!(sent["host"]["cpuWait"], json!({"wait": 100}));
+
+    // None, the host's report has no such key: an older console sees the report it saw before.
+    let without = status("host-g");
+    let sent = serde_json::to_value(&without).expect("json");
+    assert!(sent["host"].get("cpuWait").is_none(), "{sent}");
+    // A report of a Runner from before reads back with none.
+    let mut older = sent.clone();
+    older["host"]
+        .as_object_mut()
+        .expect("an object")
+        .remove("cpuWait");
+    let read: cf_console_client::Status = serde_json::from_value(older).expect("read");
+    assert_eq!(read, without);
 }
 
 // added: the hold in force travels as whole seconds at the top of the status, 0 included, and a report without it, a

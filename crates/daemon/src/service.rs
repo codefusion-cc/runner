@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
-    Activity, Answer, Client, Command, CommandResult, DeployReserve, DockerStatus, GithubCallTotals,
+    Activity, Answer, Client, Command, CommandResult, CpuWait, DeployReserve, DockerStatus, GithubCallTotals,
     GithubRateLimit, HeldJobs, HostStatus, JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS,
     MAX_SCALE_SETS, MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob,
     RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update, WaitingJob,
@@ -735,6 +735,30 @@ pub fn job_event(report: &JobReport) -> cf_console_client::JobEvent {
             wall_ms: machine.wall_ms,
             stalls_peak: machine.pressure_peak.map(stalls),
             host_cpu_peak: machine.host_cpu_peak.map(share),
+        }),
+    }
+}
+
+/// The machines' wait for the host's CPUs (hundredths of a percent) as the console takes it, against the limit in
+/// force (percent): while the wait is over it, only deploys and jobs put first start past the CPUs until it falls to
+/// `reopen_percent`, and `why` says so with the owner's limit (`owner_percent`). The limit in force is under the
+/// owner's while the wait closed the host.
+fn cpu_wait(wait: u32, in_force_percent: u32, owner_percent: u32, reopen_percent: u32) -> CpuWait {
+    let shown = format!("{}.{:02}%", wait / 100, wait % 100);
+    CpuWait {
+        wait,
+        why: (wait > in_force_percent.saturating_mul(100)).then(|| {
+            if in_force_percent < owner_percent {
+                format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs: since they went over \
+                     {owner_percent}%, only deploys and jobs put first start past the CPUs until that falls to {reopen_percent}%"
+                )
+            } else {
+                format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs, more than {owner_percent}%: \
+                     only deploys and jobs put first start past the CPUs until that falls to {reopen_percent}%"
+                )
+            }
         }),
     }
 }
@@ -2611,6 +2635,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 boot_time: extras.boot.map(iso),
                 #[allow(clippy::cast_precision_loss)]
                 idle_seconds: reading.idle.0 as f64 / 1000.0,
+                cpu_wait: snapshot.budget.cpu_wait.map(|wait| {
+                    cpu_wait(
+                        wait,
+                        snapshot.budget.cpu_wait_limit_percent,
+                        settings.overcommit_wait_percent,
+                        settings.overcommit_reopen_percent(),
+                    )
+                }),
             }
         });
         let paused = *shared.console_paused.lock().expect("paused");
@@ -2753,6 +2785,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 cpu_overcommit_percent: Some(settings.cpu_overcommit_percent),
                 // Rounded up as the settings' own refusal says it: a hold of part of a second is not "none".
                 hold_seconds: Some(settings.hold_wait.0.div_ceil(1000)),
+                // Where the host does not overcommit, the wait stops nothing: 100.
+                overcommit_wait_percent: Some(if settings.overcommits() {
+                    settings.overcommit_wait_percent
+                } else {
+                    *cf_budget::Settings::OVERCOMMIT_WAIT_LIMITS.end()
+                }),
                 github_calls: {
                     let calls = shared.app.http().calls();
                     GithubCallTotals::of(iso(calls.since()), &calls.counts())
@@ -3958,4 +3996,50 @@ fn held_key_file(path: Option<&Path>) -> Option<String> {
         return None;
     }
     std::fs::symlink_metadata(path).ok().map(|_| text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpu_wait;
+
+    #[test]
+    fn the_cpu_wait_says_in_plain_words_what_it_stops_only_over_its_limit() {
+        // Just over the owner's 40%: the plain sentence.
+        let over = cpu_wait(5230, 40, 40, 35);
+        assert_eq!(over.wait, 5230);
+        assert_eq!(
+            over.why.as_deref(),
+            Some(
+                "the machines waited 52.30% of the last 30 s for the host's CPUs, more than 40%: only deploys and \
+                 jobs put first start past the CPUs until that falls to 35%"
+            )
+        );
+        // Closed, the limit in force is the reopen figure: the text names the owner's limit and where it opens.
+        for (wait, shown) in [(6000, "60.00%"), (3800, "38.00%")] {
+            assert_eq!(
+                cpu_wait(wait, 35, 40, 35).why,
+                Some(format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs: since they went over 40%, only \
+                     deploys and jobs put first start past the CPUs until that falls to 35%"
+                ))
+            );
+        }
+        for (wait, in_force, owner) in [(4000, 40, 40), (3500, 35, 40), (0, 40, 40), (10_000, 100, 100)] {
+            assert_eq!(
+                cpu_wait(wait, in_force, owner, in_force).why,
+                None,
+                "{wait} at {in_force}%"
+            );
+        }
+        assert_eq!(
+            cpu_wait(4001, 40, 40, 35).why.map(|why| why.contains("40.01%")),
+            Some(true)
+        );
+        assert_eq!(
+            cpu_wait(1005, 10, 10, 5)
+                .why
+                .map(|why| why.contains("10.05%") && why.ends_with("to 5%")),
+            Some(true)
+        );
+    }
 }
