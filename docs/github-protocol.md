@@ -95,7 +95,10 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   five minutes. A larger size on a Mac that keeps running smaller jobs would never show room, and its job never come.
   So the Runner makes room for it (`making.rs`): smaller sizes are held back while it waits, for `hold_seconds` at most
   (2 minutes unless set), and again once the size has been passed for ten minutes, until one starts, and its scale
-  set offers a place in line while GitHub has the job back, or after its polls found no room for ten minutes.
+  set offers a place in line while GitHub has the job back, or after its polls found no room for ten minutes. That
+  place is a Mac's own call only for a scale set no other kind of host serves (a host label such as `cf-macos`): a
+  place for a job a Linux host of the pool could run now would win it from that host, so such a set gets one only for
+  the size the console names, as on a headless host, and room made for its job ends once GitHub takes the job back.
 - A message lost with a session cannot be asked for again. The Runner asks the REST view of each Actions runner it
   believes awaits a job before a session opens (`reconcile`), and before it removes the registration of a machine
   that ended unheard (`Service::sweep`). A removal's own answer is evidence too: 204 only for a registration that held

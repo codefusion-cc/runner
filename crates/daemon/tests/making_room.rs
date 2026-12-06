@@ -795,8 +795,8 @@ async fn no_room_is_made_once_a_passed_size_has_no_job_in_line() {
     w.m.withdraw(later);
 }
 
-// added (review): a Mac decides alone with its own ten-minute rule; a makeRoomFor the console sends it changes
-// nothing.
+// added (review): a Mac decides alone with its own ten-minute rule for a set only hosts like it serve; a makeRoomFor
+// the console sends it changes nothing for such a set.
 #[tokio::test]
 async fn a_mac_the_console_names_still_waits_ten_minutes_before_offering_a_place() {
     let (w, _cf4g) = mini_with_a_cf4g().await;
