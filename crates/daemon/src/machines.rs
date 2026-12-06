@@ -817,7 +817,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     }
 
     /// The size the console names this host to make room for ([`Making::name`]): a headless host makes room, and
-    /// offers a place in line, for none other. The polls in flight are told.
+    /// offers a place in line, for none other, and a Mac offers the scale sets a headless host serves too
+    /// ([`Reach::Pool`]) a place for none other. The polls in flight are told.
     pub fn make_room_for(&self, size: Option<Size>) {
         let mut inner = self.lock();
         if !inner.making.name(size) {
