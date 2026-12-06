@@ -13,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
     Activity, Answer, Client, Command, CommandResult, CpuWait, DeployReserve, DockerStatus, GithubCallTotals,
-    GithubRateLimit, HeldJobs, HostStatus, JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS,
-    MAX_SCALE_SETS, MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob,
-    RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update, WaitingJob,
+    GithubRateLimit, HeldJobs, HostStatus, JobKind, JobLimits, JobRef, MAX_HOLDS, MAX_RATE_LIMITS,
+    MAX_RUNNERS, MAX_SCALE_SETS, MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report,
+    RunnerJob, RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update,
+    WaitingJob,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
 use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
@@ -2238,6 +2239,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         };
         for (state, set, ticket) in starts {
             if let Some(runner) = self.own_runner(state, set, ticket).await {
+                shared.machines.evidence().own_started(
+                    &runner,
+                    &state.repo,
+                    &state.labels,
+                    shared.clock.now(),
+                );
                 shared
                     .held
                     .lock()
@@ -2265,7 +2272,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         .set_of(&runner.name)
                         .and_then(|set| views.iter().find(|view| view.name == set))
                         .map(|view| view.unassigned().len());
-                    held::own_done(now.duration_since(runner.started).unwrap_or_default(), unassigned)
+                    let waited = now.duration_since(runner.started).unwrap_or_default();
+                    let done = held::own_done(waited, unassigned);
+                    if done {
+                        // For the report only: what it was retired for.
+                        shared
+                            .machines
+                            .evidence()
+                            .own_asked(&runner.name, held::own_done_why(waited, unassigned));
+                    }
+                    done
                 })
                 .map(|runner| runner.name)
                 .collect();
@@ -2762,6 +2778,18 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         since: iso(secs(job.since)),
                         lacks: job.lacks.map(str::to_string),
                         holds: job.holds,
+                        job: job.job.clone(),
+                    })
+                    .collect(),
+                left_jobs: shared.machines.evidence().left_jobs(shared.clock.now()),
+                own_runner_ends: shared
+                    .machines
+                    .evidence()
+                    .own_runner_ends(shared.clock.now())
+                    .into_iter()
+                    .map(|mut end| {
+                        end.labels.truncate(MAX_LABELS);
+                        end
                     })
                     .collect(),
                 github_rate_limits: shared
@@ -2902,6 +2930,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 labels: set.labels.iter().take(MAX_LABELS).cloned().collect(),
                 jobs: u32::try_from(set.jobs).unwrap_or(u32::MAX),
                 oldest_wait_seconds: now.duration_since(set.queued).unwrap_or_default().as_secs(),
+                oldest_job: Some(JobRef::of_rest(set.repo.clone(), set.oldest)),
             })
             .collect()
     }

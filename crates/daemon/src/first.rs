@@ -80,6 +80,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
         claim
     }
 
+    fn stands_for(&self, ticket: Ticket, job: Option<cf_console_client::JobRef>) {
+        self.machines.stands_for(ticket, job);
+    }
+
     fn set_turn(&self, ticket: Ticket, turn: Turn) {
         {
             let mut plain = self.plain();

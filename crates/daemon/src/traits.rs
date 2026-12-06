@@ -66,6 +66,10 @@ pub trait Slots: Send + Sync {
     /// A ticket that no longer waits is not an error.
     fn set_turn(&self, ticket: Ticket, turn: Turn);
 
+    /// The job that waits with this ticket stands for this job of GitHub's, as the scaler pairs them, for the report
+    /// only ([`cf_console_client::WaitingJob::job`]). A ticket that no longer waits is not an error.
+    fn stands_for(&self, ticket: Ticket, job: Option<cf_console_client::JobRef>);
+
     /// Whether the job that waits with this ticket may start now. From then on the ticket is a slot like any other.
     fn ready(&self, ticket: Ticket) -> bool;
 
@@ -339,4 +343,8 @@ pub trait Events: Send + Sync {
 
     /// A completed job had used up its memory.
     fn out_of_memory(&self, event: &JobEvent);
+
+    /// A job GitHub assigned to the scale set left it at `at` before an Actions runner here started it
+    /// ([`crate::evidence`]). Nothing is decided on it: the report carries it.
+    fn left_unstarted(&self, at: std::time::SystemTime, job: cf_console_client::LeftJob);
 }

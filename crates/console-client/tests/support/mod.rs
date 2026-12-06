@@ -121,6 +121,8 @@ pub fn status(machine: &str) -> Status {
         commands: vec![],
         held_jobs: vec![],
         waiting_jobs: vec![],
+        left_jobs: vec![],
+        own_runner_ends: vec![],
         github_rate_limits: vec![],
         github_calls: None,
         cpu_overcommit_percent: None,

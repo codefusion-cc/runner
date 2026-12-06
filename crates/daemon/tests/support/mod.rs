@@ -244,6 +244,10 @@ impl Slots for Spy {
         self.machines.set_turn(ticket, turn);
     }
 
+    fn stands_for(&self, ticket: Ticket, job: Option<cf_console_client::JobRef>) {
+        self.machines.stands_for(ticket, job);
+    }
+
     fn ready(&self, ticket: Ticket) -> bool {
         let ready = self.machines.ready(ticket);
         if ready {

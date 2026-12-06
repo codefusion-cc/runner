@@ -1844,3 +1844,148 @@ async fn a_place_past_the_place_limit_is_offered_only_while_room_is_made_again_f
 async fn of_two_places_past_the_place_limit_one_is_offered_while_room_is_made_again() {
     assert_eq!(offers_past_the_place_limit(2).await, [2, 0, 0, 1, 1, 0]);
 }
+
+// --- what the report says of assigned jobs: which job waits in line, and those that left before they started ------
+
+/// What the report would carry now of the jobs that left this host unstarted.
+fn left_jobs(h: &Harness) -> Vec<cf_console_client::LeftJob> {
+    use cf_ghapp::Clock as _;
+    h.machines.evidence().left_jobs(h.clock.now())
+}
+
+fn iso_now(h: &Harness) -> String {
+    use cf_ghapp::Clock as _;
+    let secs = h
+        .clock
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    cf_daemon::iso(i64::try_from(secs).unwrap())
+}
+
+/// GitHub's word that a job ended with no Actions runner, as its end names it: with its request ID.
+fn ended_unstarted(job: &JobBase, request: i64, assigned_now: i64) -> Message {
+    let mut named = job.clone();
+    named.runner_request_id = request;
+    Message {
+        completed: vec![completed("", "canceled", named)],
+        statistics: counts(assigned_now),
+        ..Message::default()
+    }
+}
+
+#[tokio::test]
+async fn a_job_in_line_is_named_and_one_github_takes_back_is_reported_as_left_with_its_times() {
+    let (mut h, running) = busy_mac().await;
+    let waits = pull_job(REPO, 2);
+    h.scaler
+        .scale(Some(&assigned(vec![waits.clone()], 2)))
+        .await
+        .unwrap();
+    let given = iso_now(&h);
+    let line = h.machines.snapshot().line;
+    assert_eq!(line.len(), 1);
+    assert_eq!(
+        line[0].job,
+        Some(cf_console_client::JobRef {
+            repo: REPO.into(),
+            job_id: None,
+            run_id: Some(2),
+            name: Some("check".into()),
+            request_id: None,
+        }),
+        "the place in line names the job it stands for, as the assignment named it"
+    );
+    // GitHub takes it back five minutes later: a cancel with no Actions runner.
+    h.clock.advance(Duration::from_secs(5 * 60));
+    h.scaler
+        .scale(Some(&ended_unstarted(&waits, 42, 1)))
+        .await
+        .unwrap();
+    let left = left_jobs(&h);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(
+        left[0],
+        cf_console_client::LeftJob {
+            job: cf_console_client::JobRef {
+                repo: REPO.into(),
+                job_id: None,
+                run_id: Some(2),
+                name: Some("check".into()),
+                request_id: Some(42),
+            },
+            size: "cf-2g".into(),
+            assigned_at: Some(given),
+            left_at: iso_now(&h),
+            why: "taken-back".into(),
+        }
+    );
+    assert!(h.machines.snapshot().line.is_empty(), "it waits no more");
+    // The job that started here and completes is no job that left unstarted, nor is a redelivered end.
+    h.scaler
+        .scale(Some(&Message {
+            completed: vec![completed(&running, "succeeded", pull_job(REPO, 1))],
+            ..Message::default()
+        }))
+        .await
+        .unwrap();
+    h.scaler
+        .scale(Some(&ended_unstarted(&waits, 42, 0)))
+        .await
+        .unwrap();
+    assert_eq!(left_jobs(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancel_sooner_reads_as_a_cancel_and_a_job_the_counts_drop_as_unknown() {
+    let (mut h, _running) = busy_mac().await;
+    let cancelled = pull_job(REPO, 2);
+    let dropped = pull_job(REPO, 3);
+    h.scaler
+        .scale(Some(&assigned(vec![cancelled.clone(), dropped.clone()], 3)))
+        .await
+        .unwrap();
+    h.clock.advance(Duration::from_secs(4 * 60 - 1));
+    h.scaler
+        .scale(Some(&ended_unstarted(&cancelled, 0, 2)))
+        .await
+        .unwrap();
+    // The counts say one job fewer, and no message named it.
+    h.clock.advance(Duration::from_secs(1));
+    let counted = Message::initial(Statistics {
+        total_assigned_jobs: 1,
+        total_running_jobs: 1,
+        ..Statistics::default()
+    });
+    h.scaler.scale(Some(&counted)).await.unwrap();
+    let left = left_jobs(&h);
+    let seen: Vec<(Option<i64>, &str, Option<i64>)> = left
+        .iter()
+        .map(|left| (left.job.run_id, left.why.as_str(), left.job.request_id))
+        .collect();
+    // The counts name no job, so the report names none: the scaler lets go of its oldest, which may not be the one.
+    assert_eq!(seen, [(Some(2), "cancelled", None), (None, "unknown", None)]);
+    assert_eq!(
+        left[1].job,
+        cf_console_client::JobRef::of_message(REPO.to_string(), 0, "", 0)
+    );
+    assert_eq!(left[1].job.name, None);
+    assert!(left[0].assigned_at.is_some());
+    assert_eq!(left[1].assigned_at, None);
+}
+
+#[tokio::test]
+async fn a_job_assigned_and_started_here_never_reads_as_left() {
+    let (mut h, running) = busy_mac().await;
+    h.clock.advance(Duration::from_secs(10 * 60));
+    h.scaler
+        .scale(Some(&Message {
+            completed: vec![completed(&running, "succeeded", pull_job(REPO, 1))],
+            statistics: counts(0),
+            ..Message::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(left_jobs(&h), []);
+}

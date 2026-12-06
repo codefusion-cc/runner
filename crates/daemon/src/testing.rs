@@ -783,6 +783,11 @@ impl<A: Events, B: Events> Events for Both<A, B> {
         self.0.out_of_memory(event);
         self.1.out_of_memory(event);
     }
+
+    fn left_unstarted(&self, at: std::time::SystemTime, job: cf_console_client::LeftJob) {
+        self.0.left_unstarted(at, job.clone());
+        self.1.left_unstarted(at, job);
+    }
 }
 
 /// Collects the job events.
@@ -812,6 +817,8 @@ impl Events for EventLog {
     fn out_of_memory(&self, event: &JobEvent) {
         self.oom.lock().expect("events").push(event.clone());
     }
+
+    fn left_unstarted(&self, _at: std::time::SystemTime, _job: cf_console_client::LeftJob) {}
 }
 
 /// A settings file a test changes: what it says now, how often it was looked at, the changes written into it, and

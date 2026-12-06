@@ -168,6 +168,67 @@ pub struct HeldJobs {
     pub jobs: u32,
     /// For how many seconds the oldest of them has waited since it was queued.
     pub oldest_wait_seconds: u64,
+    /// The oldest of them, as GitHub's REST read of the queue named it: `repo` and `jobId`. Left out by a Runner from
+    /// before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_job: Option<JobRef>,
+}
+
+/// The most characters of a job's name a [`JobRef`] carries, as the console keeps of a job event's.
+pub const MAX_JOB_NAME_CHARS: usize = 300;
+
+/// What GitHub calls one job, as far as the Runner knows it where it names the job, so that the console can follow
+/// the same job across hosts and match it to GitHub's REST API and its `workflow_job` webhooks. A field the Runner
+/// does not have there is left out. The scale set service's messages name a job by its run, its name and its runner
+/// request; only GitHub's REST read of the queue names its job ID, and the two cannot be tied to each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRef {
+    /// `owner/name`: the REST API's and the webhook's `repository.full_name`.
+    pub repo: String,
+    /// The job's ID: the REST API's `id` of a workflow job (`GET /repos/{repo}/actions/jobs/{job_id}`) and the
+    /// webhook's `workflow_job.id`. Known only from the REST read of the queue, so only on held jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    /// The workflow run: the REST API's `run_id` of a workflow job and the webhook's `workflow_job.run_id`; the scale
+    /// set message's `workflowRunId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    /// The job's name as the run page shows it, matrix values included: the REST API's `name` of a workflow job and
+    /// the webhook's `workflow_job.name`; the scale set message's `jobDisplayName`. At most
+    /// [`MAX_JOB_NAME_CHARS`] characters. With `runId` it names one job of a run attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The scale set message's `runnerRequestId`, the job's request at the Actions service. No REST field or webhook
+    /// carries it: it ties together what different hosts' scale sets heard of one job. GitHub's assignment messages
+    /// leave it out (0), so it is here only when the job's offer or its end named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<i64>,
+}
+
+impl JobRef {
+    /// A job as a scale set message names it: its repository, run, name and request, each left out when the message
+    /// left it empty or 0. The name is cut to [`MAX_JOB_NAME_CHARS`] characters.
+    pub fn of_message(repo: String, run_id: i64, name: &str, request_id: i64) -> JobRef {
+        JobRef {
+            repo,
+            job_id: None,
+            run_id: (run_id > 0).then_some(run_id),
+            name: (!name.is_empty()).then(|| name.chars().take(MAX_JOB_NAME_CHARS).collect()),
+            request_id: (request_id > 0).then_some(request_id),
+        }
+    }
+
+    /// A job as GitHub's REST read of the queue names it: its repository and its job ID.
+    pub fn of_rest(repo: String, job_id: i64) -> JobRef {
+        JobRef {
+            repo,
+            job_id: Some(job_id),
+            run_id: None,
+            name: None,
+            request_id: None,
+        }
+    }
 }
 
 /// The most entries of [`Status::waiting_jobs`].
@@ -187,6 +248,83 @@ pub struct WaitingJob {
     /// Whether it holds the host: no machine of any size starts here past it. A job holds it for two minutes at most
     /// unless the host's `hold_seconds` says otherwise, then keeps its place without holding it.
     pub holds: bool,
+    /// The job this place in line stands for, as its scale set's assignment message named it (`repo`, `runId`,
+    /// `name`, and `requestId` when known). GitHub hands a scale set's jobs to its Actions runners itself, so this is
+    /// the Runner's pairing: the places in line stand for the jobs assigned here that no Actions runner of the scale
+    /// set started, oldest first, after those its waiting Actions runners take. Left out when the Runner holds no
+    /// such job for the place, and by a Runner from before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRef>,
+}
+
+/// The most entries of [`Status::left_jobs`].
+pub const MAX_LEFT_JOBS: usize = 16;
+/// The most entries of [`Status::own_runner_ends`].
+pub const MAX_OWN_RUNNER_ENDS: usize = 16;
+/// For how many seconds an entry of [`Status::left_jobs`] or [`Status::own_runner_ends`] is reported after it
+/// happened: 30 minutes. The console keeps the newest report and not the history, so it must take each entry from
+/// a report while it is there: it hears from a host every 5 s while someone watches and every 60 s otherwise, so
+/// half an hour is some thirty reports, and a console or network away for a few minutes still finds the entry.
+/// The caps bound the report on a host that sees more than that in half an hour: the oldest go first. Nothing of
+/// it is stored on disk; a Runner that starts again reports none from before.
+pub const EVIDENCE_KEPT_SECONDS: u64 = 30 * 60;
+
+/// A job GitHub assigned to this host's scale set that left it again before any Actions runner here started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftJob {
+    /// The job, as its scale set's messages named it ([`JobRef`]).
+    pub job: JobRef,
+    /// Its size's label, such as `cf-6g`: the size of the scale set it was assigned to.
+    pub size: String,
+    /// When this host's scale set was last given it (ISO 8601, by this host's clock): when the poll that carried the
+    /// assignment arrived. Left out when the Runner no longer knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_at: Option<String>,
+    /// When it left (ISO 8601, by this host's clock): when the message or the counts that said so arrived.
+    pub left_at: String,
+    /// Why, as far as the Runner can tell: `taken-back`, GitHub's `JobCompleted` `canceled` with no Actions runner
+    /// [`TAKEN_BACK_AFTER_SECONDS`] or more after it was given here, which is how GitHub takes back an assignment
+    /// no Actions runner took within five minutes (`docs/github-protocol.md`, probe J2) and queues the job again;
+    /// `cancelled`, the same message sooner, which is a cancel of the run or the job; `unknown`, the scale set's
+    /// counts dropped a job with no message that named it: the Runner cannot tell which job went, so `job` holds the
+    /// repository alone and `assignedAt` is left out. GitHub sends the same message for a take-back
+    /// and a cancel: the job's later webhooks tell them apart for certain (a job taken back is queued again and starts
+    /// elsewhere).
+    pub why: String,
+}
+
+/// How long after its assignment here a `JobCompleted` `canceled` with no Actions runner reads as GitHub's take-back
+/// in [`LeftJob::why`]: four minutes. GitHub takes an assignment back five minutes after it made it, and this host
+/// hears of the assignment up to a poll (some 50 s) after that.
+pub const TAKEN_BACK_AFTER_SECONDS: u64 = 4 * 60;
+
+/// How an Actions runner of a job's own ended: one registered outside the scale sets, with a scale set's labels, for
+/// jobs GitHub held back from it ([`HeldJobs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnRunnerEnd {
+    /// `owner/name`: the repository it was registered for.
+    pub repo: String,
+    /// Its labels, the scale set's, at most 30.
+    pub labels: Vec<String>,
+    /// Its name at GitHub: the webhook's `workflow_job.runner_name` of a job it ran.
+    pub name: String,
+    /// When it was started (ISO 8601, by this host's clock).
+    pub started: String,
+    /// When its machine was gone (ISO 8601, by this host's clock).
+    pub ended: String,
+    /// `job`: it took a job (GitHub refused its removal for one, or said it ran one); `waited-out`: no job came in
+    /// the five minutes it waits, and its removal was asked for; `queue-empty`: the read of its scale set's queue
+    /// found no job it could take, and its removal was asked for; `other`: its machine ended otherwise, as `end` says
+    /// (it did not start, the host stopped it).
+    pub outcome: String,
+    /// How its machine ended, in the words of a job event's `end`: `no-job`, `success`, `start-failed` and so on.
+    pub end: String,
+    /// The job it took, as far as the Runner heard of it ([`JobRef`]): its repository at least. Left out when it took
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRef>,
 }
 
 /// The most installations [`Status::github_rate_limits`] names.
@@ -502,6 +640,16 @@ pub struct Status {
     /// Runner from before it said them; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_jobs: Vec<WaitingJob>,
+    /// The jobs GitHub assigned to this host's scale sets that left again before an Actions runner here started them,
+    /// in the last [`EVIDENCE_KEPT_SECONDS`], the newest last, at most [`MAX_LEFT_JOBS`]. Left out while there are
+    /// none, and by a Runner from before it said them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_jobs: Vec<LeftJob>,
+    /// How the Actions runners of a job's own this host started for held jobs ended, in the last
+    /// [`EVIDENCE_KEPT_SECONDS`], the newest last, at most [`MAX_OWN_RUNNER_ENDS`]. Left out while there are none,
+    /// and by a Runner from before it said them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_runner_ends: Vec<OwnRunnerEnd>,
     /// Each installation's REST rate limit as GitHub's latest answer to a call of this Runner said it, at most
     /// [`MAX_RATE_LIMITS`]. One whose reset passed is left out. Left out before any answer said it, and by a Runner
     /// from before it said it; a console from before ignores it.
