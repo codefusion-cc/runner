@@ -439,6 +439,7 @@ dependencies = [
  "cf-netlink",
  "cf-nft",
  "cf-secret",
+ "cf-supervisor",
  "cf-test-program",
  "cf-vmhost",
  "cf-vmm",

@@ -5,8 +5,8 @@
 //! have no network, so pasta is not needed.
 //!
 //! It needs `/dev/kvm` and a cgroup delegated to the user, as `systemd-run --user --scope -p Delegate=yes cargo test
-//! -p cf-vmm-ch --test kvm` gives. Without them it says what is missing and passes, unless `CF_REQUIRE_KVM=1`; CI
-//! has no KVM. No test harness: the sandbox this program also is must be the only thread of its process.
+//! -p cf-vmm-ch --test kvm` gives. Without them it says what is missing and passes, unless `CF_REQUIRE_KVM=1`; CI's
+//! test step builds no guest, so it passes there at the first check. CI's `machine` job boots real machines instead. No test harness: the sandbox this program also is must be the only thread of its process.
 
 fn main() {
     #[cfg(target_os = "linux")]

@@ -345,10 +345,14 @@ pub fn run(
         .map_err(|error| ("network", error))?;
     let [a, b, c, d] = network.address;
     say(&format!(
-        "network up in {} ms after {} DHCP questions, address {a}.{b}.{c}.{d}",
+        "network up in {} ms after {} DHCP questions, address {a}.{b}.{c}.{d} and MTU {}",
         network.took.as_millis(),
-        network.questions
+        network.questions,
+        network.mtu
     ));
+    if let Some(refused) = &network.mtu_refused {
+        say(refused);
+    }
 
     let container = |error| ("container", error);
     let name = host_name(&job);

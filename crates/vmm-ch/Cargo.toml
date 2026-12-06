@@ -19,6 +19,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+cf-supervisor = { path = "../supervisor" }
 cf-test-program = { path = "../test-program" }
 cf-vmhost = { path = "../vmhost" }
 proptest.workspace = true

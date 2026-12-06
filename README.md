@@ -455,6 +455,11 @@ printf '[Service]\nEnvironment=PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin\n
 systemctl --user daemon-reload && systemctl --user restart codefusion-runner
 ```
 
+A job's machine on Linux has a network device with an MTU of 65520, not Ethernet's 1500: its link ends at pasta on
+the same host, and large frames keep downloads fast on a busy host. TCP is not affected by it. A job that sizes UDP
+packets by the device's MTU has to set one itself: `wg-quick` without `MTU =` would pick 65440, so give a WireGuard
+tunnel in a job `MTU = 1420`.
+
 `check` lists what Linux needs and the command that brings what is missing: `/dev/kvm` open to the user, lingering,
 memory and pids handed on to the user's systemd, user namespaces, pasta, a state folder that may run programs, and a
 build that carries cloud-hypervisor. `install` copies the program to `<state_dir>/bin`, writes
