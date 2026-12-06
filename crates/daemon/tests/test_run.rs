@@ -647,3 +647,23 @@ async fn the_token_shows_in_no_debug_print_of_the_machines_request() {
         "{wire}"
     );
 }
+
+#[test]
+fn the_runs_address_and_time_stay_readable_in_the_log_tail_and_its_token_does_not() {
+    let run = run(json!({}));
+    let env = run.env(Duration::from_secs(3600));
+    let url = env[0].1.expose().clone();
+    assert!(url.ends_with(RUN), "{url}");
+    let held = cf_daemon::log_tail::Held::new(cf_daemon::log_tail::held_values());
+    // The address is the console's and the run's, which the Runner's own lines name too: removing its pieces would
+    // cut every console address and run in the answer, for a day.
+    let line = format!("a test run started run={RUN} console={CONSOLE}/agent/runners/runs timeout=2700");
+    assert_eq!(cf_daemon::log_tail::filter(&line, &held), line);
+    let token = format!("token={}", run.token.expose());
+    assert_eq!(cf_daemon::log_tail::filter(&token, &held), "token=[removed]");
+    let bare = format!("the token is {} here", run.token.expose());
+    assert_eq!(
+        cf_daemon::log_tail::filter(&bare, &held),
+        "the token is [removed] here"
+    );
+}

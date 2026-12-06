@@ -182,13 +182,14 @@ impl TestRun {
     }
 
     /// What the machine's workload is told: where the run is, its token, and the suite's time on a Runner whose jobs
-    /// run for `longest` at most. Nothing else of the Runner's reaches it, and no value shows in a debug print.
+    /// run for `longest` at most. Nothing else of the Runner's reaches it, and no value shows in a debug print. Only
+    /// the token is a secret to remove from the log: the address and the time are named in the Runner's own lines.
     pub fn env(&self, longest: Duration) -> Vec<(String, Secret<String>)> {
         let timeout = self.timeout_within(longest).unwrap_or(self.timeout_s);
         vec![
-            ("CF_RUN_URL".into(), Secret::new(self.url.clone())),
+            ("CF_RUN_URL".into(), Secret::unheld(self.url.clone())),
             ("CF_RUN_TOKEN".into(), self.token.clone()),
-            ("CF_RUN_TIMEOUT_S".into(), Secret::new(timeout.to_string())),
+            ("CF_RUN_TIMEOUT_S".into(), Secret::unheld(timeout.to_string())),
         ]
     }
 }
