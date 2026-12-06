@@ -14,6 +14,7 @@ use cf_budget::{
     Assigned, Budget, Grant, Hold, Host, HostReading, Level, Millis, Now, Settings, Size, SlotId, Status,
     Turn, Usage,
 };
+use cf_console_client::JobRef;
 use cf_ghapp::Clock;
 use cf_guest_proto::{Pressure, Psi, StopReason, Workload};
 use cf_lifecycle::{BreakerLimits, Effect, End, Event, Limits, Phase, Slot, StartBreaker};
@@ -21,6 +22,7 @@ use cf_vmhost::{JobRequest, JobState, OutOfMemory, Stage};
 
 use crate::docker_check::{self, DockerCheck};
 use crate::ends::{EndKind, machine_end};
+use crate::evidence::Evidence;
 use crate::making::{Making, Offered, theirs};
 use crate::names::job_name;
 use crate::records::{Disagrees, Ending, GithubJob, RULES, Record, Store, TestRunFacts, Upgrade};
@@ -241,7 +243,7 @@ pub struct Snapshot {
 }
 
 /// A job GitHub assigned that waits in line for room ([`Snapshot::line`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InLine {
     /// Its size.
     pub size: Size,
@@ -251,6 +253,8 @@ pub struct InLine {
     pub lacks: Option<&'static str>,
     /// Whether it holds the host: no machine of any size starts past it ([`cf_budget::Waiting::holds`]).
     pub holds: bool,
+    /// The job of GitHub's its scaler pairs it with ([`Slots::stands_for`]), for the report only.
+    pub job: Option<cf_console_client::JobRef>,
 }
 
 impl Snapshot {
@@ -399,8 +403,9 @@ struct Inner<H> {
     budget: Budget,
     breaker: StartBreaker,
     grants: BTreeMap<SlotId, Grant>,
-    /// Places in line, with when each began to wait on the wall clock.
-    waiting: BTreeMap<SlotId, SystemTime>,
+    /// Places in line, with when each began to wait on the wall clock and the job of GitHub's the scaler pairs it
+    /// with, for the report ([`Slots::stands_for`]).
+    waiting: BTreeMap<SlotId, (SystemTime, Option<cf_console_client::JobRef>)>,
     /// Places in line whose turn came and whose Actions runner has not started.
     ready: BTreeSet<SlotId>,
     jobs: BTreeMap<String, Job>,
@@ -481,6 +486,8 @@ pub struct Machines<H, V> {
     clock: Arc<dyn Clock>,
     reports: Arc<dyn Reports>,
     nudge: Box<dyn Fn() + Send + Sync>,
+    /// Recent events the report carries: jobs that left unstarted and how Actions runners of their own ended.
+    evidence: Evidence,
 }
 
 /// Everything [`Machines`] is made of.
@@ -590,6 +597,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             clock,
             reports,
             nudge,
+            evidence: Evidence::default(),
         };
         machines.adopt();
         Ok(machines)
@@ -597,6 +605,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
 
     fn lock(&self) -> MutexGuard<'_, Inner<H>> {
         self.inner.lock().expect("machines")
+    }
+
+    /// The recent events the report carries ([`crate::evidence`]).
+    pub fn evidence(&self) -> &Evidence {
+        &self.evidence
     }
 
     fn wall(&self) -> i64 {
@@ -1345,6 +1358,13 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             "machine gone"
         );
         self.roster.remove(&runner);
+        if job.record.scale_set_id == crate::held::OWN {
+            let took = (ran_job || job.record.github.is_some()).then(|| match &job.record.github {
+                Some(github) => JobRef::of_message(github.repo.clone(), github.run_id, &github.job, 0),
+                None => JobRef::of_message(job.record.repo.clone(), 0, "", 0),
+            });
+            self.evidence.own_ended(&runner, self.clock.now(), kind, took);
+        }
         self.store.save(&job.record);
         self.vms.clean(name);
         if oom {
@@ -1944,8 +1964,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                     since: inner
                         .waiting
                         .get(&waiting.slot)
-                        .copied()
-                        .unwrap_or_else(|| self.clock.now()),
+                        .map_or_else(|| self.clock.now(), |(since, _)| *since),
+                    job: inner.waiting.get(&waiting.slot).and_then(|(_, job)| job.clone()),
                     // `never` as the sizes say it, for a size the settings no longer run.
                     lacks: if waiting.never {
                         Some("never")
@@ -2248,7 +2268,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 Claim::Start(grant.slot)
             }
             Assigned::Waits { slot, why } => {
-                inner.waiting.insert(slot, self.clock.now());
+                inner.waiting.insert(slot, (self.clock.now(), None));
                 // Room is made for it, if it is one to make room for, before another job asks.
                 self.holds(&mut inner, now);
                 Claim::Waits {
@@ -2322,6 +2342,12 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
 
     fn set_turn(&self, ticket: Ticket, turn: Turn) {
         self.place_turn(ticket, not_first(turn));
+    }
+
+    fn stands_for(&self, ticket: Ticket, job: Option<cf_console_client::JobRef>) {
+        if let Some((_, stands)) = self.lock().waiting.get_mut(&ticket) {
+            *stands = job;
+        }
     }
 
     fn ready(&self, ticket: Ticket) -> bool {
@@ -2783,4 +2809,8 @@ impl<H: Host + Send, V: Vms> Events for Machines<H, V> {
     }
 
     fn out_of_memory(&self, _event: &JobEvent) {}
+
+    fn left_unstarted(&self, at: SystemTime, job: cf_console_client::LeftJob) {
+        self.evidence.left(at, job);
+    }
 }

@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use cf_console_client::{JobRef, LeftJob};
 use cf_ghapp::Clock;
 use cf_scaleset::{Error, JobBase, Message, Statistics};
 use time::OffsetDateTime;
 
+use crate::evidence::{Left, left_why};
 use crate::first::goes_first;
 use crate::machines::Answer;
 use crate::names::runner_name;
@@ -257,12 +259,26 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
                 .iter_mut()
                 .find(|assigned| same_job(&assigned.job, job))
             {
-                Some(assigned) => assigned.left = None,
+                Some(assigned) => {
+                    assigned.left = None;
+                    assigned.given = now;
+                }
                 None => self.assigned_since.push(Assigned {
                     job: job.clone(),
                     since: now,
+                    given: now,
                     left: None,
                 }),
+            }
+        }
+        // A job assigned here that completes with no Actions runner left unstarted: the report names it.
+        for done in message
+            .completed
+            .iter()
+            .filter(|done| done.runner_name.is_empty())
+        {
+            if let Some(assigned) = self.pending.iter().find(|p| same_job(p, &done.job)) {
+                self.left_here(now, assigned, Some(&done.job), Left::Completed);
             }
         }
         // A job an Actions runner took, here or elsewhere, waits in no line. One taken back (a cancel with no Actions
@@ -343,7 +359,9 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             Some(stats) => {
                 // A start or an end GitHub's word did not tie to its assignment leaves no job behind for long.
                 let gone = self.pending.len().saturating_sub(stats.unstarted());
-                self.pending.drain(..gone);
+                for job in self.pending.drain(..gone).collect::<Vec<_>>() {
+                    self.left_here(now, &job, None, Left::Counted);
+                }
                 self.wanted = Some(stats.assigned());
                 self.counted_mark = Some(self.hosts.unheard_mark());
                 *self.last.lock().expect("statistics") = Some(stats);
@@ -593,12 +611,63 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
     }
 
     /// Gives each place in line the turn of the job it stands for now: jobs started, ended or went away since it was
-    /// taken, and the places that went were the newest, whatever job went.
+    /// taken, and the places that went were the newest, whatever job went. The report names that job with it.
     fn retune(&self) {
         let idle = self.idle();
         for (k, &ticket) in self.waiting.iter().enumerate() {
             self.slots.set_turn(ticket, self.turn_for(idle + k));
+            let job = self.pending.get(idle + k).map(|job| self.job_ref(job, None));
+            self.slots.stands_for(ticket, job);
         }
+    }
+
+    /// The job as the report names it: what `heard` (a later message of it) says, else what its assignment said.
+    fn job_ref(&self, assigned: &JobBase, heard: Option<&JobBase>) -> JobRef {
+        let base = heard.unwrap_or(assigned);
+        let repo = [base.repository(), assigned.repository()]
+            .into_iter()
+            .find(|repo| !repo.is_empty())
+            .unwrap_or_else(|| self.config.repo.clone());
+        let run = if base.workflow_run_id > 0 {
+            base.workflow_run_id
+        } else {
+            assigned.workflow_run_id
+        };
+        let name = if base.job_display_name.is_empty() {
+            &assigned.job_display_name
+        } else {
+            &base.job_display_name
+        };
+        let request = base.runner_request_id.max(assigned.runner_request_id);
+        JobRef::of_message(repo, run, name, request)
+    }
+
+    /// Tells of a job assigned here that left at `now` before an Actions runner here started it.
+    fn left_here(&self, now: SystemTime, assigned: &JobBase, heard: Option<&JobBase>, how: Left) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let given = self
+            .assigned_since
+            .iter()
+            .find(|since| same_job(&since.job, assigned))
+            .map(|since| since.given);
+        let job = self.job_ref(assigned, heard);
+        let why = left_why(how, given, now);
+        tracing::info!(
+            repo = %job.repo, run = job.run_id, job = job.name.as_deref().unwrap_or_default(), %why,
+            "a job assigned here left before it started here"
+        );
+        events.left_unstarted(
+            now,
+            LeftJob {
+                job,
+                size: self.config.size.label().to_string(),
+                assigned_at: given.map(|given| crate::service::iso(crate::secs(given))),
+                left_at: crate::service::iso(crate::secs(now)),
+                why: why.to_string(),
+            },
+        );
     }
 
     /// The Actions runners of this scale set that wait for a job here.
@@ -829,6 +898,8 @@ struct Assigned {
     job: JobBase,
     /// When it was first assigned here.
     since: SystemTime,
+    /// When it was last assigned here.
+    given: SystemTime,
     /// When GitHub took it back, while it is away.
     left: Option<SystemTime>,
 }

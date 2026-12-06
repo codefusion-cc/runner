@@ -246,6 +246,16 @@ pub fn own_done(waited: Duration, unassigned: Option<usize>) -> bool {
     waited >= OWN_WAIT || unassigned == Some(0)
 }
 
+/// Why [`own_done`] says so, for the report: the queue's emptiness when it found none, else the wait.
+pub fn own_done_why(waited: Duration, unassigned: Option<usize>) -> crate::evidence::Asked {
+    use crate::evidence::Asked;
+    if unassigned == Some(0) || waited < OWN_WAIT {
+        Asked::QueueEmpty
+    } else {
+        Asked::WaitedOut
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +461,24 @@ mod tests {
         assert!(own_done(OWN_WAIT, Some(1)));
         assert!(own_done(OWN_WAIT, None));
         assert!(!own_done(OWN_WAIT - Duration::from_secs(1), None));
+    }
+
+    #[test]
+    fn a_retirement_is_put_down_to_the_empty_queue_before_the_wait() {
+        use crate::evidence::Asked;
+        let minute = Duration::from_secs(60);
+        assert_eq!(own_done_why(minute, Some(0)), Asked::QueueEmpty);
+        assert_eq!(
+            own_done_why(OWN_WAIT, Some(0)),
+            Asked::QueueEmpty,
+            "both: the queue says more"
+        );
+        assert_eq!(own_done_why(OWN_WAIT, Some(1)), Asked::WaitedOut);
+        assert_eq!(
+            own_done_why(OWN_WAIT, None),
+            Asked::WaitedOut,
+            "its scale set's queue not read"
+        );
     }
 
     fn labels(names: &[&str]) -> Vec<String> {

@@ -82,7 +82,15 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   five minutes at most, and a paused or full host none. It carries all the set's labels, so GitHub could give it a
   queued job of the repository that asks for only some of them and wants another size: while one waits, it gets
   none, and the log says why. The console's report names the held jobs per repository and
-  label set (`heldJobs`).
+  label set (`heldJobs`, with the oldest one's REST job ID), and how each Actions runner of its own ended
+  (`ownRunnerEnds`: it took a job, waited out its five minutes, or its set's queue held none it could take).
+- What a host can say of a job, for the console to follow it across hosts (`JobRef`): the scale set messages name
+  a job by its repository, run (`workflowRunId`, REST `run_id`), name (`jobDisplayName`, REST `name`) and request
+  (`runnerRequestId`, which no REST field or webhook carries; an assignment leaves it 0), never by its REST job ID;
+  the REST read of the queue names the job ID and not its request. So a waiting job carries its run and name, and a
+  held one its job ID, and the two are not tied together here. A take-back and a cancel come as the same
+  `JobCompleted` `canceled` with no Actions runner (J2): the report's `leftJobs` reads one four minutes or more after
+  the assignment as a take-back, and the job's later webhooks tell them apart for certain.
 - GitHub hands a job only to a scale set whose polls show room, and takes back one that waits in line unacquired after
   five minutes. A larger size on a Mac that keeps running smaller jobs would never show room, and its job never come.
   So the Runner makes room for it (`making.rs`): smaller sizes are held back while it waits, for `hold_seconds` at most

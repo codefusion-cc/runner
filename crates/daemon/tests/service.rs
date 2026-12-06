@@ -9528,3 +9528,123 @@ async fn a_paused_host_drops_the_queued_sets_of_a_repository_it_no_longer_serves
     })
     .await;
 }
+
+/// How the Actions runners of their own ended, as the report says it: each one's name, outcome and machine's end.
+fn own_ends(rig: &Rig) -> Vec<(String, String, String)> {
+    let status = rig.report()["status"].clone();
+    status
+        .get("ownRunnerEnds")
+        .and_then(Value::as_array)
+        .map(|ends| {
+            ends.iter()
+                .map(|end| {
+                    assert_eq!(end["repo"], json!(REPO), "{end}");
+                    assert_eq!(end["labels"], json!(set_labels()), "{end}");
+                    assert!(
+                        end["started"]
+                            .as_str()
+                            .is_some_and(|t| t < end["ended"].as_str().unwrap()),
+                        "{end}"
+                    );
+                    let text = |key: &str| end[key].as_str().expect(key).to_string();
+                    (text("name"), text("outcome"), text("end"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// added: the report names the oldest held job by the ID GitHub's REST API and webhooks know it by, and an Actions
+// runner of its own retired because its scale set got the job ends as `queue-empty`, having run nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_jobs_name_the_oldest_and_an_own_runner_left_with_nothing_to_take_says_so() {
+    let rig = Rig::new(2).await;
+    let job = held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own = the_own_runner(&rig).await;
+    let status = rig.report()["status"].clone();
+    assert_eq!(
+        status["heldJobs"][0]["oldestJob"],
+        json!({"repo": REPO, "jobId": job})
+    );
+    assert_eq!(status.get("ownRunnerEnds"), None, "none ended yet");
+
+    rig.github.runner_online(&own);
+    rig.github.start_job(&own);
+    rig.settles("a machine for the job", || rig.standing().len() == 2)
+        .await;
+    let runner = rig
+        .standing()
+        .into_iter()
+        .find(|r| *r != own)
+        .expect("the scale set's");
+    rig.github.start_job(&runner);
+    rig.later(Duration::from_secs(60));
+    rig.service.look_at_queue().await;
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    assert_eq!(
+        own_ends(&rig),
+        [(own, "queue-empty".to_string(), "no-job".to_string())]
+    );
+    assert_eq!(rig.report()["status"]["ownRunnerEnds"][0].get("job"), None);
+}
+
+// added: an Actions runner of its own that took the held job ends as `job`, with the job's repository, although its
+// removal was asked for first: GitHub refused it for the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_runner_that_took_the_job_ends_as_job() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own = the_own_runner(&rig).await;
+    rig.github.start_job(&own);
+    rig.github.runner_online(&own);
+    rig.github.github_looks();
+    rig.later(Duration::from_secs(60));
+    rig.service.look_at_queue().await;
+    rig.settles("its job heard from the refused removal", || {
+        heard(&rig, &own) == (true, false)
+    })
+    .await;
+    assert_eq!(own_ends(&rig), [], "it runs its job");
+    rig.finish(&own, "succeeded");
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    let ends = own_ends(&rig);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!((ends[0].0.as_str(), ends[0].1.as_str()), (own.as_str(), "job"));
+    assert_eq!(
+        rig.report()["status"]["ownRunnerEnds"][0]["job"]["repo"],
+        json!(REPO)
+    );
+}
+
+// added: an Actions runner of its own that no job came to while the held job still waited asks for its removal after
+// five minutes and ends as `waited-out`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_runner_no_job_came_to_ends_as_waited_out() {
+    let rig = Rig::new(2).await;
+    let job = held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own = the_own_runner(&rig).await;
+    rig.later(cf_daemon::held::OWN_WAIT - Duration::from_secs(1));
+    rig.service.look_at_queue().await;
+    assert!(rig.standing().contains(&own), "a second short of its wait");
+    rig.later(Duration::from_secs(1));
+    rig.service.look_at_queue().await;
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    assert_eq!(
+        rig.github.job_state(job),
+        Some(JobState::Available),
+        "GitHub still holds it"
+    );
+    assert_eq!(
+        own_ends(&rig),
+        [(own, "waited-out".to_string(), "no-job".to_string())]
+    );
+}
