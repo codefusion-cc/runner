@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
 use crate::first::{self, First};
-use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
+use crate::held::{self, ChaseWord, Chasing, HeldSet, OwnRunners, QueueLooks, SetView};
 use crate::holds::{self as local, Hold, LocalStatus, StatusKept, StatusMachine, StatusSize, StatusWaiting};
 use crate::log_tail;
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
@@ -289,6 +289,18 @@ struct QueueRead {
     problems: Vec<String>,
 }
 
+/// The console's word on held jobs in force at `now`, said in the log when it lapsed just now.
+fn chase_in_force(word: &mut ChaseWord, now: SystemTime) -> Chasing {
+    let (chasing, lapsed) = word.in_force(now);
+    if lapsed {
+        tracing::info!(
+            after_s = held::CHASE_KEPT.as_secs(),
+            "this host chases every group of held jobs it sees again: the console has not answered for as long"
+        );
+    }
+    chasing
+}
+
 /// The jobs the REST view calls queued in the repositories one look read.
 #[derive(Debug, Default)]
 struct QueuedNow {
@@ -307,12 +319,14 @@ struct QueuedJobs {
     jobs: Vec<(i64, i64)>,
 }
 
-/// The jobs GitHub holds back from scale sets with room, as the last look at the queue found them, and the Actions
-/// runners of their own the scale sets got ([`crate::held`]).
+/// The jobs GitHub holds back from scale sets with room, as the last look at the queue found them, the Actions
+/// runners of their own the scale sets got, and which of them the console's word says this host chases
+/// ([`crate::held`]).
 #[derive(Debug, Default)]
 struct Held {
     sets: Vec<HeldSet>,
     own: OwnRunners,
+    chase: ChaseWord,
 }
 
 #[derive(Clone)]
@@ -2211,6 +2225,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             held.own.retain(|name| sets.iter().any(|set| set.name == name));
             self.retire_own(&held.own, &sets, &views, now);
             held.sets.clone_from(&found);
+            let chasing = chase_in_force(&mut held.chase, now);
             let mut starts = Vec::new();
             // One that took a job waits for none: the jobs held behind it get another.
             let waits = |runner: &str| shared.roster.get(runner).is_some_and(|runner| runner.waits());
@@ -2218,7 +2233,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 let Some(state) = sets.iter().find(|state| state.name == set.name) else {
                     continue;
                 };
-                if !held.own.due(now, &set.name, waits) {
+                if !held::spare_due(&chasing, &held.own, now, set, waits) {
                     continue;
                 }
                 // It carries all the set's labels, so GitHub could give it a job that asks for only some of them
@@ -2978,8 +2993,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         *shared.told.lock().expect("told") = (queued, delivered.is_ok());
         if delivered.is_ok() {
             shared.unanswered.store(0, Ordering::SeqCst);
-        } else if shared.unanswered.fetch_add(1, Ordering::SeqCst) + 1 >= NAME_KEPT_UNANSWERED {
-            shared.machines.make_room_for(None);
+        } else {
+            if shared.unanswered.fetch_add(1, Ordering::SeqCst) + 1 >= NAME_KEPT_UNANSWERED {
+                shared.machines.make_room_for(None);
+            }
+            // The word on held jobs goes by time, not by reports: said here as soon as it lapses.
+            let now = shared.clock.now();
+            chase_in_force(&mut shared.held.lock().expect("held").chase, now);
         }
         match delivered {
             Ok(answer) => {
@@ -3004,6 +3024,44 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     }
                 }
             }
+        }
+    }
+
+    /// Keeps the console's word on which held jobs this host chases, and says in the log when it changed.
+    fn heard_chase(&self, chase: Option<&cf_console_client::Chase>) {
+        let now = self.shared.clock.now();
+        let heard = self.shared.held.lock().expect("held").chase.answered(now, chase);
+        if heard.unreadable {
+            let said = chase
+                .map(|chase| serde_json::to_string(chase).unwrap_or_default())
+                .unwrap_or_default();
+            tracing::warn!(
+                chase = %cut(said, 200),
+                "the console's word on which held jobs this host chases cannot be read: this host chases every \
+                 group it sees held"
+            );
+        }
+        if !heard.changed {
+            return;
+        }
+        match chase {
+            Some(cf_console_client::Chase::Group(group)) => tracing::info!(
+                repo = %group.repo,
+                labels = %group.labels.join(","),
+                size = %group.size.as_deref().unwrap_or(""),
+                job = %group.job.as_ref().and_then(|job| job.job_id).map(|id| id.to_string()).unwrap_or_default(),
+                "this host chases one group of held jobs, the one the console names: Actions runners of their own \
+                 start for it alone"
+            ),
+            Some(cf_console_client::Chase::Nothing) => tracing::info!(
+                "this host chases no held jobs: the console names it for none, and no Actions runner of their own \
+                 starts here"
+            ),
+            None => tracing::info!(
+                "this host chases every group of held jobs it sees: the console names no host for them"
+            ),
+            // Said at WARN above.
+            Some(cf_console_client::Chase::Unreadable(_)) => {}
         }
     }
 
@@ -3034,6 +3092,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         shared
             .machines
             .make_room_for(answer.make_room_for.as_deref().and_then(Size::from_label));
+        self.heard_chase(answer.chase.as_ref());
         for command in answer.commands {
             // A result names its command by the id. One the console would not read back cannot be answered, and a
             // result it refuses would hold up every report after it: such a command is not done at all.

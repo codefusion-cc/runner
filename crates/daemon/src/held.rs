@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use cf_budget::Size;
+use cf_console_client::Chase;
+use cf_workflows::LabelSet;
 
 /// The scale set ID of an Actions runner of its own: GitHub numbers its scale sets from 1.
 pub const OWN: i64 = 0;
@@ -161,6 +163,118 @@ impl OwnRunners {
     /// Forgets the scale sets that are not served any more.
     pub fn retain(&mut self, served: impl Fn(&str) -> bool) {
         self.last.retain(|set, _| served(set));
+    }
+}
+
+/// How long the console's word on which held jobs this host chases ([`ChaseWord`]) stands with no answer after it: a
+/// console that cannot be reached leaves no held job with nobody to chase it.
+pub const CHASE_KEPT: Duration = Duration::from_secs(5 * 60);
+
+/// Which groups of held jobs this host starts Actions runners of their own for, as the console's `chase` says.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Chasing {
+    /// Every group it sees held: no console chooses, or none answered for [`CHASE_KEPT`].
+    #[default]
+    Every,
+    /// None: the console chooses and names this host for none.
+    Nothing,
+    /// Only the jobs of this repository, lowercased, and label set.
+    Only {
+        /// `owner/name`, lowercased: GitHub's names are the same in any case.
+        repo: String,
+        /// The labels, folded as every label set is.
+        labels: LabelSet,
+    },
+}
+
+impl Chasing {
+    /// What the console's answer says: the key left out, or a value that is no group, is [`Chasing::Every`].
+    pub fn of(chase: Option<&Chase>) -> Chasing {
+        match chase {
+            None | Some(Chase::Unreadable(_)) => Chasing::Every,
+            Some(Chase::Nothing) => Chasing::Nothing,
+            Some(Chase::Group(group)) => Chasing::Only {
+                repo: group.repo.to_lowercase(),
+                labels: LabelSet::new(&group.labels),
+            },
+        }
+    }
+
+    /// Whether the held jobs of `repo` and `labels` are this host's to chase.
+    pub fn allows(&self, repo: &str, labels: &[String]) -> bool {
+        match self {
+            Chasing::Every => true,
+            Chasing::Nothing => false,
+            Chasing::Only {
+                repo: named,
+                labels: named_labels,
+            } => named.eq_ignore_ascii_case(repo) && *named_labels == LabelSet::new(labels),
+        }
+    }
+}
+
+/// Whether an Actions runner of its own is due now for the held jobs of `set`: they are the host's to chase, and
+/// [`OwnRunners::due`] says the scale set may get one.
+pub fn spare_due(
+    chasing: &Chasing,
+    own: &OwnRunners,
+    now: SystemTime,
+    set: &HeldSet,
+    stands: impl Fn(&str) -> bool,
+) -> bool {
+    chasing.allows(&set.repo, &set.labels) && own.due(now, &set.name, stands)
+}
+
+/// The console's last word on which held jobs this host chases, kept in memory only: a Runner that starts again
+/// chases every group until the console answers.
+#[derive(Debug, Default)]
+pub struct ChaseWord {
+    chasing: Chasing,
+    /// When the console last answered, by the clock the word is asked with.
+    answered: Option<SystemTime>,
+    /// The last `chase` that could not be read, said in the log once.
+    unreadable: Option<serde_json::Value>,
+}
+
+/// What an answer changed in a [`ChaseWord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heard {
+    /// The groups this host chases are others now.
+    pub changed: bool,
+    /// The answer's `chase` could not be read, and an answer before it said something else.
+    pub unreadable: bool,
+}
+
+impl ChaseWord {
+    /// The console answered at `now` with this `chase`.
+    pub fn answered(&mut self, now: SystemTime, chase: Option<&Chase>) -> Heard {
+        self.answered = Some(now);
+        let unreadable = match chase {
+            Some(Chase::Unreadable(value)) => self.unreadable.replace(value.clone()).as_ref() != Some(value),
+            _ => {
+                self.unreadable = None;
+                false
+            }
+        };
+        let chasing = Chasing::of(chase);
+        let changed = chasing != self.chasing;
+        self.chasing = chasing;
+        Heard { changed, unreadable }
+    }
+
+    /// The word in force at `now`, and whether it lapsed just now: one the console said is [`Chasing::Every`] again
+    /// once no answer came for [`CHASE_KEPT`], or the clock went back as far.
+    pub fn in_force(&mut self, now: SystemTime) -> (Chasing, bool) {
+        let lapsed = self.chasing != Chasing::Every
+            && self.answered.is_none_or(|at| {
+                let apart = now.duration_since(at).unwrap_or_else(|back| back.duration());
+                apart >= CHASE_KEPT
+            });
+        if lapsed {
+            self.chasing = Chasing::Every;
+            self.unreadable = None;
+        }
+        (self.chasing.clone(), lapsed)
     }
 }
 
@@ -577,5 +691,221 @@ mod tests {
             ),
             "another repository's: its Actions runners are not this one's"
         );
+    }
+
+    fn chase_group(repo: &str, names: &[&str]) -> Chase {
+        Chase::Group(cf_console_client::ChaseGroup {
+            repo: repo.into(),
+            labels: labels(names),
+            size: None,
+            job: None,
+        })
+    }
+
+    fn named(repo: &str, names: &[&str]) -> Chasing {
+        Chasing::of(Some(&chase_group(repo, names)))
+    }
+
+    #[test]
+    fn no_key_and_a_word_that_cannot_be_read_chase_every_group_and_null_none() {
+        assert_eq!(Chasing::default(), Chasing::Every);
+        assert_eq!(Chasing::of(None), Chasing::Every);
+        assert_eq!(
+            Chasing::of(Some(&Chase::Unreadable(serde_json::json!("org/app")))),
+            Chasing::Every
+        );
+        assert_eq!(Chasing::of(Some(&Chase::Nothing)), Chasing::Nothing);
+        let set = labels(&["self-hosted", "cf-2g"]);
+        assert!(Chasing::Every.allows("org/app", &set));
+        assert!(!Chasing::Nothing.allows("org/app", &set));
+    }
+
+    #[test]
+    fn a_named_group_matches_in_any_order_case_and_repeats_and_not_with_a_label_more_or_fewer() {
+        let held = labels(&["cf-2g", "self-hosted"]);
+        for (chase, repo) in [
+            (named("org/app", &["self-hosted", "cf-2g"]), "org/app"),
+            (named("ORG/App", &["CF-2G", "Self-Hosted", "cf-2g"]), "org/app"),
+            (named("org/app", &["cf-2g", "self-hosted"]), "Org/APP"),
+        ] {
+            assert!(chase.allows(repo, &held), "{chase:?} {repo}");
+        }
+        // The held set's own labels in another order and case.
+        let chase = named("org/app", &["cf-2g", "self-hosted"]);
+        assert!(chase.allows("org/app", &labels(&["Self-Hosted", "CF-2G"])));
+        let chase = named("org/app", &["self-hosted", "cf-2g"]);
+        assert!(
+            !chase.allows("org/app", &labels(&["self-hosted", "cf-2g", "cf-macos"])),
+            "one more"
+        );
+        assert!(!chase.allows("org/app", &labels(&["cf-2g"])), "one fewer");
+        assert!(!chase.allows("org/shop", &held), "another repository");
+        assert!(!chase.allows("org/app-x", &held), "a longer name");
+    }
+
+    #[test]
+    fn size_and_job_never_change_the_group() {
+        let job = cf_console_client::JobRef {
+            repo: "org/elsewhere".into(),
+            job_id: Some(9),
+            run_id: None,
+            name: None,
+            request_id: None,
+        };
+        let bare = named("org/app", &["cf-2g"]);
+        for (size, job) in [
+            (Some("cf-2g"), None),
+            (Some("cf-8g"), Some(job.clone())),
+            (None, Some(job)),
+        ] {
+            let with = Chasing::of(Some(&Chase::Group(cf_console_client::ChaseGroup {
+                repo: "org/app".into(),
+                labels: labels(&["cf-2g"]),
+                size: size.map(String::from),
+                job,
+            })));
+            assert_eq!(with, bare);
+        }
+    }
+
+    #[test]
+    fn a_change_of_word_is_heard_once_and_an_unreadable_one_once_while_it_lasts() {
+        let mut word = ChaseWord::default();
+        let heard = |changed, unreadable| Heard { changed, unreadable };
+        assert_eq!(word.answered(now(), None), heard(false, false));
+        assert_eq!(word.answered(now(), Some(&Chase::Nothing)), heard(true, false));
+        assert_eq!(word.answered(now(), Some(&Chase::Nothing)), heard(false, false));
+        assert_eq!(
+            word.answered(now(), Some(&chase_group("org/app", &["a", "b"]))),
+            heard(true, false)
+        );
+        assert_eq!(
+            word.answered(now(), Some(&chase_group("ORG/app", &["B", "a"]))),
+            heard(false, false),
+            "the same group"
+        );
+        let bad = Chase::Unreadable(serde_json::json!(7));
+        assert_eq!(word.answered(now(), Some(&bad)), heard(true, true));
+        assert_eq!(word.answered(now(), Some(&bad)), heard(false, false), "said once");
+        let other = Chase::Unreadable(serde_json::json!("x"));
+        assert_eq!(
+            word.answered(now(), Some(&other)),
+            heard(false, true),
+            "another value"
+        );
+        assert_eq!(word.answered(now(), None), heard(false, false));
+        assert_eq!(
+            word.answered(now(), Some(&other)),
+            heard(false, true),
+            "again after a readable one"
+        );
+    }
+
+    #[test]
+    fn the_word_stands_five_minutes_without_an_answer_and_lapses_once() {
+        let mut word = ChaseWord::default();
+        word.answered(at(CHASE_KEPT.as_secs()), Some(&Chase::Nothing));
+        assert_eq!(
+            word.in_force(now() - Duration::from_secs(1)),
+            (Chasing::Nothing, false)
+        );
+        assert_eq!(word.in_force(now()), (Chasing::Every, true));
+        assert_eq!(word.in_force(now()), (Chasing::Every, false), "said once");
+        // An answer again: it stands again.
+        word.answered(now(), Some(&Chase::Nothing));
+        assert_eq!(word.in_force(now()), (Chasing::Nothing, false));
+        // A clock set back a little keeps it; set back five minutes, it lapses.
+        assert_eq!(
+            word.in_force(now() - Duration::from_secs(1)),
+            (Chasing::Nothing, false)
+        );
+        assert_eq!(word.in_force(now() - CHASE_KEPT), (Chasing::Every, true));
+        // Every group never lapses: nothing to say.
+        let mut every = ChaseWord::default();
+        assert_eq!(every.in_force(now()), (Chasing::Every, false));
+        every.answered(at(3600), None);
+        assert_eq!(every.in_force(now()), (Chasing::Every, false));
+    }
+
+    mod chase_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn label() -> impl Strategy<Value = String> {
+            prop::sample::select(vec![
+                "self-hosted",
+                "cf-2g",
+                "cf-4g",
+                "CF-4G",
+                "cf-macos",
+                "lane-a",
+                "Lane-A",
+            ])
+            .prop_map(String::from)
+        }
+
+        fn repo() -> impl Strategy<Value = String> {
+            prop::sample::select(vec!["org/app", "Org/App", "org/shop", "ORG/SHOP"]).prop_map(String::from)
+        }
+
+        fn held_set() -> impl Strategy<Value = HeldSet> {
+            (repo(), prop::collection::vec(label(), 1..4), 0u8..3).prop_map(|(repo, labels, name)| HeldSet {
+                name: format!("s{name}"),
+                repo,
+                labels,
+                jobs: 1,
+                oldest: 7,
+                queued: at(600),
+                room: Duration::from_secs(600),
+            })
+        }
+
+        /// Runner `r{k}` stands for each `k` in `standing`, and set `s{k}` last tried `tried[k]` seconds ago.
+        fn own_of(tried: &[Option<u64>]) -> OwnRunners {
+            let mut own = OwnRunners::default();
+            for (k, ago) in tried.iter().enumerate() {
+                if let Some(ago) = ago {
+                    own.tried(at(*ago), &format!("s{k}"), format!("r{k}"));
+                }
+            }
+            own
+        }
+
+        proptest! {
+            #[test]
+            fn every_group_is_the_old_rule(
+                set in held_set(),
+                tried in prop::collection::vec(prop::option::of(0u64..900), 3),
+                standing in prop::collection::vec(any::<bool>(), 3),
+            ) {
+                let own = own_of(&tried);
+                let stands = |runner: &str| standing.iter().enumerate().any(|(k, s)| *s && runner == format!("r{k}"));
+                prop_assert_eq!(
+                    spare_due(&Chasing::Every, &own, now(), &set, stands),
+                    own.due(now(), &set.name, stands)
+                );
+            }
+
+            #[test]
+            fn named_for_a_group_never_another_and_for_nothing_none(
+                set in held_set(),
+                named_repo in repo(),
+                named_labels in prop::collection::vec(label(), 0..5),
+                tried in prop::collection::vec(prop::option::of(0u64..900), 3),
+            ) {
+                let own = own_of(&tried);
+                let gone = |_: &str| false;
+                prop_assert!(!spare_due(&Chasing::Nothing, &own, now(), &set, gone));
+                let chasing = named(&named_repo, &named_labels.iter().map(String::as_str).collect::<Vec<_>>());
+                let same = named_repo.eq_ignore_ascii_case(&set.repo)
+                    && LabelSet::new(&named_labels) == LabelSet::new(&set.labels);
+                let due = spare_due(&chasing, &own, now(), &set, gone);
+                if same {
+                    prop_assert_eq!(due, own.due(now(), &set.name, gone));
+                } else {
+                    prop_assert!(!due);
+                }
+            }
+        }
     }
 }
