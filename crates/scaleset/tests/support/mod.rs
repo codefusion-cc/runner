@@ -34,4 +34,5 @@ pub fn keyed(h: &Harness, machine: &str) -> ScaleSetClient {
         &format!("https://github.com/{REPO}"),
         Duration::from_secs(10),
     )
+    .with_ticks(h.clock.clone())
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use cf_fake_github::Options;
 use cf_fake_github::httpd::Reply;
-use cf_scaleset::{Error, REFRESH_FAILED_WAIT, ScaleSet, listen_nudged, shutdown};
+use cf_scaleset::{Error, MAX_RETRY_AFTER, REFRESH_FAILED_WAIT, ScaleSet, listen_nudged, shutdown};
 use serde_json::json;
 use support::recorder::Recorder;
 use support::*;
@@ -312,20 +312,20 @@ async fn a_refresh_refused_with_a_retry_after_is_not_asked_for_again_before_it()
     let (set, session) = with_session(&h).await;
     h.fake.set_poll_timeout(Duration::from_millis(100));
     h.fake.expire_session_token(set.id);
+    h.clock.hold();
     let wait = REFRESH_FAILED_WAIT + Duration::from_secs(1);
     h.console.fail_next_waiting(1, 429, wait.as_secs() as u32);
     let calls = h.console.calls();
     let error = session.poll(0, 1).await.unwrap_err();
-    let failed = Instant::now();
     assert_eq!(error.status(), Some(429));
     assert_eq!(error.retry_after(), Some(wait));
     assert_eq!(h.console.calls() - calls, 1);
     let again = session.poll(0, 1).await.unwrap_err();
     assert_eq!(again, error, "the refresh's error, with its wait");
-    tokio::time::sleep_until((failed + wait - Duration::from_millis(400)).into()).await;
+    h.clock.advance(wait - Duration::from_millis(1));
     assert_eq!(session.poll(0, 1).await.unwrap_err(), error);
     assert_eq!(h.console.calls() - calls, 1, "no call before the wait was over");
-    tokio::time::sleep_until((failed + wait).into()).await;
+    h.clock.advance(Duration::from_millis(1));
     assert_eq!(session.poll(0, 1).await, Ok(None));
     assert_eq!(h.console.calls() - calls, 2);
     assert_eq!(
@@ -343,20 +343,20 @@ async fn a_refresh_that_fails_with_a_5xx_holds_back_the_next_one() {
     let (set, session) = with_session(&h).await;
     h.fake.set_poll_timeout(Duration::from_millis(100));
     h.fake.expire_session_token(set.id);
+    h.clock.hold();
     h.console.fail_next(3, 503);
     let calls = h.console.calls();
     let error = session.poll(0, 1).await.unwrap_err();
-    let failed = Instant::now();
     assert!(error.is_transient() && error.retry_after().is_none(), "{error:?}");
     assert_eq!(
         h.console.calls() - calls,
         3,
         "the first try and the console client's two retries"
     );
-    tokio::time::sleep_until((failed + REFRESH_FAILED_WAIT - Duration::from_millis(400)).into()).await;
+    h.clock.advance(REFRESH_FAILED_WAIT - Duration::from_millis(1));
     assert_eq!(session.poll(0, 1).await.unwrap_err(), error);
     assert_eq!(h.console.calls() - calls, 3, "no call within the wait");
-    tokio::time::sleep_until((failed + REFRESH_FAILED_WAIT).into()).await;
+    h.clock.advance(Duration::from_millis(1));
     assert_eq!(session.poll(0, 1).await, Ok(None));
     assert_eq!(h.console.calls() - calls, 4);
     assert_eq!(h.fake.count(&refresh_line(&set)), 1);
@@ -428,8 +428,13 @@ async fn a_refresh_refused_with_a_wait_past_any_clock_is_its_error_and_holds_bac
     let refused = Reply::status_json(429, &json!({"message": "slow down"}))
         .with_header("retry-after", &u64::MAX.to_string());
     h.fake.fail(&refresh_line(&set), refused, 1);
+    h.clock.hold();
     let error = session.poll(0, 1).await.unwrap_err();
     assert_eq!(error.status(), Some(429), "{error:?}");
+    h.clock.advance(MAX_RETRY_AFTER - Duration::from_millis(1));
     assert_eq!(session.poll(0, 1).await.unwrap_err(), error, "held back");
     assert_eq!(h.fake.count(&refresh_line(&set)), 1);
+    h.clock.advance(Duration::from_millis(1));
+    assert_eq!(session.poll(0, 1).await, Ok(None), "refreshed after the hour");
+    assert_eq!(h.fake.count(&refresh_line(&set)), 2);
 }

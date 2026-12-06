@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cf_console_client::OpenedSession;
 use cf_ghapp::Response;
@@ -8,7 +8,6 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 use crate::client::{API_VERSION, ScaleSetClient, decode, encode};
 use crate::error::Error;
@@ -157,7 +156,7 @@ impl MessageSession {
             match (&s.refreshing, &s.failed) {
                 (Some(refreshing), _) => refreshing.clone(),
                 (None, _) if !s.taken => return Err(refusal),
-                (None, Some((until, error))) if Instant::now() < *until => return Err(error.clone()),
+                (None, Some((until, error))) if self.inner.client.now() < *until => return Err(error.clone()),
                 (None, _) => {
                     let (tell, waiting) = watch::channel(None);
                     s.refreshing = Some(Refreshing(waiting.clone()));
@@ -216,7 +215,7 @@ impl MessageSession {
                     // An hour at most, as every wait obeyed here: a `Retry-After` past any clock must not panic.
                     let wait =
                         (error.retry_after().unwrap_or_default()).clamp(REFRESH_FAILED_WAIT, MAX_RETRY_AFTER);
-                    s.failed = Some((Instant::now() + wait, error.clone()));
+                    s.failed = Some((self.inner.client.now() + wait, error.clone()));
                     Err(error)
                 }
             }

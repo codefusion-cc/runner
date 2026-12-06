@@ -6,7 +6,7 @@ use cf_console_client::{
     BAD_ADDRESS, Client as Console, Error as ConsoleError, NAME_TAKEN, OpenedSession, RefreshedSession,
     Removal, SESSION_EXISTS, SESSION_LOST,
 };
-use cf_ghapp::{Error as ApiError, GitHubApp, KeyTokens, Response};
+use cf_ghapp::{Error as ApiError, GitHubApp, KeyTokens, Monotonic, Response, SystemMonotonic};
 use cf_secret::Secret;
 use reqwest::header::AUTHORIZATION;
 use reqwest::{Method, Url};
@@ -35,6 +35,8 @@ pub const ACTIONS_HOST: &str = "actions.githubusercontent.com";
 #[derive(Clone)]
 pub struct ScaleSetClient {
     inner: Arc<Inner>,
+    /// The clock a session's holds are read on.
+    ticks: Arc<dyn Monotonic>,
 }
 
 /// Who makes the administrator's calls.
@@ -204,7 +206,15 @@ impl ScaleSetClient {
                 repo: repo.to_string(),
                 poll_timeout,
             }),
+            ticks: Arc::new(SystemMonotonic),
         }
+    }
+
+    /// The client with the clock its sessions read for how long a refresh is held back, the machine's otherwise.
+    #[must_use]
+    pub fn with_ticks(mut self, ticks: Arc<dyn Monotonic>) -> ScaleSetClient {
+        self.ticks = ticks;
+        self
     }
 
     /// Whether this client makes the administrator's calls with the App's key on this host, not through the console.
@@ -263,6 +273,10 @@ impl ScaleSetClient {
 
     pub(crate) fn poll_timeout(&self) -> Duration {
         self.inner.poll_timeout
+    }
+
+    pub(crate) fn now(&self) -> std::time::Instant {
+        self.ticks.now()
     }
 
     /// One call with a session's token to GitHub's queue or service.
