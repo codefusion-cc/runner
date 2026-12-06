@@ -6,23 +6,67 @@
 //! found with a search.
 //!
 //! Every value wrapped is also written down in [`held`], for the filter that removes them from text that leaves the
-//! host: a new kind of secret is collected the moment it is wrapped.
+//! host: a new kind of secret is collected the moment it is wrapped. A value is zeroed when its last [`Secret`] goes,
+//! and the record's copy when it leaves the record.
 
+mod core;
 mod file;
 mod held;
+#[cfg(any(test, feature = "watch"))]
+pub mod watch;
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+pub use core::no_core_dumps;
 pub use file::{private_dir, replace_private, replace_private_as};
-pub use held::{HISTORY, HISTORY_BYTES, Remember, held};
+pub use held::{HISTORY, HISTORY_BYTES, HISTORY_FOR, Remember, forget_held, held, keep_time_by};
+use zeroize::Zeroize;
 
 /// A value that must not be printed. See the [crate documentation](crate).
 #[derive(Clone)]
-pub struct Secret<T> {
+pub struct Secret<T: Remember> {
     value: T,
     /// Keeps the value in [`held`] while this or a clone of it lives.
     _held: Option<Arc<held::Mark>>,
+}
+
+impl<T: Remember> Drop for Secret<T> {
+    fn drop(&mut self) {
+        self.value.wipe();
+    }
+}
+
+/// A copy of a secret's bytes that is zeroed when it is dropped, and shows nothing of itself: no `Debug`, `Display`
+/// or `Serialize`. Built with the room it needs: a buffer that grows leaves its old bytes behind.
+pub struct Wiped<T: Zeroize>(T);
+
+impl<T: Zeroize> Wiped<T> {
+    /// Takes `value`, to zero it when it is dropped.
+    pub fn new(value: T) -> Wiped<T> {
+        Wiped(value)
+    }
+}
+
+impl<T: Zeroize> Deref for Wiped<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Zeroize> DerefMut for Wiped<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Zeroize> Drop for Wiped<T> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl<T: Remember> Secret<T> {
@@ -31,24 +75,30 @@ impl<T: Remember> Secret<T> {
         let _held = held::remember(value.bytes());
         Secret { value, _held }
     }
+
+    /// Wraps a value that must not be printed but is not written down in [`held`], so the filter leaves it in
+    /// text: one the host's own lines name anyway, such as an address, whose pieces would cut every line like it.
+    pub fn unheld(value: T) -> Self {
+        Secret { value, _held: None }
+    }
 }
 
-impl<T> Secret<T> {
+impl<T: Remember> Secret<T> {
     /// The value. Whoever calls this is responsible for where it goes: not into a log line, an error or a file.
     pub fn expose(&self) -> &T {
         &self.value
     }
 }
 
-impl<T: PartialEq> PartialEq for Secret<T> {
+impl<T: Remember + PartialEq> PartialEq for Secret<T> {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
     }
 }
 
-impl<T: Eq> Eq for Secret<T> {}
+impl<T: Remember + Eq> Eq for Secret<T> {}
 
-impl<T> fmt::Debug for Secret<T> {
+impl<T: Remember> fmt::Debug for Secret<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(..)")
     }

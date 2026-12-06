@@ -36,6 +36,7 @@ cf-host-macos = { path = "../host-macos" }
 cf-host-linux = { path = "../host-linux" }
 
 [dev-dependencies]
+cf-secret = { path = "../secret", features = ["watch"] }
 cf-fake-console = { path = "../fake-console" }
 cf-fake-github = { path = "../fake-github" }
 cf-harness = { path = "../harness" }

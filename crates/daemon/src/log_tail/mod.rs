@@ -14,6 +14,7 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use cf_secret::Wiped;
 use serde_json::Value;
 
 pub use filter::{HELD_MIN, Held, REMOVED, filter};
@@ -101,16 +102,24 @@ impl Tail {
     }
 }
 
-/// The held values the filter removes now: every secret this process wrapped ([`cf_secret::held`]) and the values
-/// of its environment variables whose names end in one of [`SECRET_ENV_ENDINGS`], in any case.
+/// The held values the filter removes now: every secret this process wrapped ([`held_values`]) and the values of its
+/// environment variables whose names end in one of [`SECRET_ENV_ENDINGS`], in any case ([`secret_env`]).
 pub fn held_now() -> Held {
-    let wrapped = cf_secret::held()
-        .into_iter()
-        .filter_map(|value| String::from_utf8(value).ok());
-    Held::new(wrapped.chain(secret_env(std::env::vars_os())))
+    Held::new(held_values().chain(secret_env(std::env::vars_os())))
 }
 
-/// The values of the variables among `vars` whose names end in one of [`SECRET_ENV_ENDINGS`], in any case.
+/// Every secret this process wrapped, held now or lately ([`cf_secret::held`]), moved out of the record's copies
+/// without another copy. One that is not UTF-8 cannot be in the log as it is, and is zeroed.
+pub fn held_values() -> impl Iterator<Item = String> {
+    cf_secret::held().into_iter().filter_map(|mut value| {
+        String::from_utf8(std::mem::take(&mut *value))
+            .map_err(|not| drop(Wiped::new(not.into_bytes())))
+            .ok()
+    })
+}
+
+/// The values of the variables among `vars` whose names end in one of [`SECRET_ENV_ENDINGS`], in any case: each
+/// moved, not copied; one that is not UTF-8 is read as well as it can be and zeroed.
 pub fn secret_env(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> impl Iterator<Item = String> {
@@ -119,13 +128,20 @@ pub fn secret_env(
         SECRET_ENV_ENDINGS
             .iter()
             .any(|ending| name.ends_with(ending))
-            .then(|| value.to_string_lossy().into_owned())
+            .then(|| {
+                value.into_string().unwrap_or_else(|value| {
+                    let bytes = Wiped::new(value.into_encoded_bytes());
+                    String::from_utf8_lossy(&bytes).into_owned()
+                })
+            })
     })
 }
 
 /// Reads the end of the log at `path` and returns the lines asked for. Blocking: the daemon runs it off its executor.
 pub fn run(path: &Path, held: &Held, args: &Args) -> Result<Tail, String> {
     let (window, whole) = read_window(path)?;
+    // The window holds what the filter removes: it is zeroed when it is done with.
+    let window = Wiped::new(window);
     Ok(tail(&window, whole, held, args))
 }
 
@@ -187,8 +203,10 @@ pub fn tail(window: &[u8], whole: bool, held: &Held, args: &Args) -> Tail {
             .position(|b| *b == b'\n')
             .map_or(&[][..], |at| &window[at + 1..])
     };
-    let text = String::from_utf8_lossy(window);
-    let filtered = filter(&text, held);
+    let filtered = match std::str::from_utf8(window) {
+        Ok(text) => filter(text, held),
+        Err(_) => filter(&lossy(window), held),
+    };
     let mut lines: Vec<String> = split_lines(&filtered)
         .map(|line| cut(&printable(line), LINE_MAX))
         .filter(|line| {
@@ -212,6 +230,19 @@ pub fn tail(window: &[u8], whole: bool, held: &Held, args: &Args) -> Tail {
         lines: lines.len(),
         cut: dropped > 0,
     }
+}
+
+/// `bytes` with each byte that is no part of UTF-8 as U+FFFD, in a copy made with the room it needs (three bytes for
+/// each one), so that no copy of what it holds is left behind by a buffer that grew; zeroed when it is dropped.
+fn lossy(bytes: &[u8]) -> Wiped<String> {
+    let mut text = Wiped::new(String::with_capacity(bytes.len() * 3));
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push('\u{fffd}');
+        }
+    }
+    text
 }
 
 /// The lines of `text`: split at `\n`, each without a `\r` that ended it, none after a final `\n`.
