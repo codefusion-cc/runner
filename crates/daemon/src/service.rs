@@ -30,6 +30,7 @@ use crate::adapters::SetRegistry;
 use crate::first::{self, First};
 use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
 use crate::holds::{self as local, Hold, LocalStatus, StatusKept, StatusMachine, StatusSize, StatusWaiting};
+use crate::log_tail;
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
 use crate::names::{ServePolicy, scale_set_name};
 use crate::queued::{Bounds, Look, Queued, QueuedSet};
@@ -374,6 +375,9 @@ pub struct ServiceParts<H, V> {
     /// The Runners App's key the host still holds, until the console's scale set calls answered it; none on a host
     /// that goes through the console alone. `app` signs with it too.
     pub held_key: Option<HeldKey>,
+    /// The service's own log ([`crate::log_tail::log_file`]), whose newest lines the console's `log-tail` reads;
+    /// none for a service that offers no `log-tail`.
+    pub log: Option<PathBuf>,
 }
 
 struct Shared<H, V> {
@@ -427,6 +431,7 @@ struct Shared<H, V> {
     updates: Option<Arc<dyn SelfUpdate>>,
     results_file: Option<PathBuf>,
     pause_file: Option<PathBuf>,
+    log_file: Option<PathBuf>,
     update: Mutex<Updating>,
     settings: Option<Arc<dyn SettingsFile>>,
     applying: Mutex<Applying>,
@@ -910,6 +915,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 results: Mutex::new(kept_results(parts.results.as_deref())),
                 results_file: parts.results,
                 pause_file: parts.pause,
+                log_file: parts.log,
             }),
         }
     }
@@ -948,6 +954,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     }
 
     fn push_result(&self, id: String, ok: bool, message: String) {
+        self.push_result_with(id, ok, message, None);
+    }
+
+    /// [`Service::push_result`] with the lines of a `log-tail`, which are not logged: a log that held its own tail
+    /// would grow by it with every command.
+    fn push_result_with(&self, id: String, ok: bool, message: String, log: Option<String>) {
         let shared = &self.shared;
         tracing::info!(%id, ok, %message, "a result for the console");
         let mut results = shared.results.lock().expect("results");
@@ -963,6 +975,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             ok,
             message: cut(message, STATUS_TEXT_MAX),
             at: iso(secs(shared.clock.now())),
+            log,
         });
         self.keep(&results);
     }
@@ -2945,11 +2958,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut report = self.status();
         // Kept until the console has them, so that one said meanwhile is written down beside them. The oldest go
         // first, as many as a report carries; the rest go with the next.
+        // At most one with a `log-tail`'s lines: two would come near the most the console reads in one report.
+        let mut with_log = false;
         let results: Vec<CommandResult> = shared
             .results
             .lock()
             .expect("results")
             .iter()
+            .filter(|result| !(result.log.is_some() && std::mem::replace(&mut with_log, true)))
             .take(cf_console_client::MAX_RESULTS)
             .cloned()
             .collect();
@@ -3050,6 +3066,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             }
             tracing::info!(id = %command.id, kind = %command.kind, "a command of the console");
             // An update says what came of it when it is over.
+            if command.kind == log_tail::KIND
+                && let Some(path) = &shared.log_file
+            {
+                let (ok, message, log) = self.log_tail(path.clone(), command.args.as_ref()).await;
+                self.push_result_with(command.id, ok, message, log);
+                continue;
+            }
             let Some((ok, message)) = self.command(&command).await else {
                 continue;
             };
@@ -3115,6 +3138,30 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         })
     }
 
+    /// The newest lines of the service's own log at `path`, filtered ([`log_tail`]): whether they came, what to tell the
+    /// owner, and the lines. Neither the arguments nor the lines are logged. A failure carries no lines.
+    async fn log_tail(
+        &self,
+        path: PathBuf,
+        args: Option<&serde_json::Value>,
+    ) -> (bool, String, Option<String>) {
+        let args = match log_tail::Args::from_args(args) {
+            Ok(args) => args,
+            Err(why) => return (false, why, None),
+        };
+        // Reading up to a megabyte and searching it is blocking work.
+        let read = tokio::task::spawn_blocking(move || {
+            let held = log_tail::held_now();
+            log_tail::run(&path, &held, &args)
+        })
+        .await;
+        match read {
+            Ok(Ok(tail)) => (true, tail.message(), Some(tail.log)),
+            Ok(Err(why)) => (false, why, None),
+            Err(_) => (false, "the log could not be read".into(), None),
+        }
+    }
+
     /// The kinds of command this Runner does, for the console to offer no other. `pause` and `resume` are the
     /// console's `paused` in each answer, which every Runner on every system takes: no new job, running ones finish.
     fn commands(&self) -> Vec<String> {
@@ -3128,6 +3175,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         if shared.settings.is_some() {
             kinds.push("settings");
+        }
+        if shared.log_file.is_some() {
+            kinds.push(log_tail::KIND);
         }
         // A trusted host runs main's own jobs and nothing else, a test run neither.
         if shared.console.is_some() && shared.config.policy.trusted.is_none() {

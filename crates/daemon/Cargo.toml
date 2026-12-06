@@ -12,6 +12,7 @@ cf-guest-proto = { path = "../guest-proto" }
 cf-lifecycle = { path = "../lifecycle" }
 cf-vmhost = { path = "../vmhost" }
 cf-vmm-oci = { path = "../vmm-oci" }
+base64.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

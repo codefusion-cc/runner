@@ -170,6 +170,7 @@ dependencies = [
 name = "cf-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cf-budget",
  "cf-console-client",
  "cf-fake-console",

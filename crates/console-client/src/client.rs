@@ -23,6 +23,10 @@ pub const MACHINE_NAME_MAX: usize = 24;
 pub const RUNNER_NAME_MAX: usize = 100;
 /// The longest command id in a result.
 pub const RESULT_ID_MAX: usize = 64;
+/// The most bytes of a `log-tail`'s lines in a result.
+pub const LOG_MAX: usize = 65536;
+/// What a result whose lines did not fit in a report says instead.
+pub const LOG_DID_NOT_FIT: &str = "the lines did not fit in a report; ask for fewer";
 
 /// Whether `name` is a Mac name the console accepts: lower case letters and digits in groups joined by single
 /// hyphens, 1 to 24 characters.
@@ -133,6 +137,18 @@ pub async fn enroll(http: &Http, base: &str, enroll: &Enroll) -> Result<Enrolled
     })
 }
 
+/// `report` with each result that carries lines sent as failed, without them.
+fn without_logs(report: &Report) -> Report {
+    let mut fitted = report.clone();
+    for result in &mut fitted.results {
+        if result.log.take().is_some() {
+            result.ok = false;
+            result.message = LOG_DID_NOT_FIT.to_string();
+        }
+    }
+    fitted
+}
+
 /// Checks a report against what the console refuses outright, so that nothing is sent that cannot be accepted.
 fn check(report: &Report, body: &[u8]) -> Result<(), Error> {
     let refuse = |why: &str| Err(Error::Protocol(why.to_string()));
@@ -231,8 +247,18 @@ impl Client {
     /// Refuses as [`Error::Protocol`], without sending, what the console would refuse: a name that is not a Mac name,
     /// more than 500 job events, 50 results, 64 Actions runners or 500 scale sets, an event without an Actions runner
     /// or with one over 100 characters, a body over 512 KiB. To send events from the outbox use [`Client::deliver`].
+    ///
+    /// A report over 512 KiB with a `log-tail`'s lines in it goes without them: each such result is sent as failed,
+    /// so the console stops asking, and every report after it still arrives.
     pub async fn report(&self, report: &Report) -> Result<Answer, Error> {
-        let body = body_of(report)?;
+        let mut body = body_of(report)?;
+        let fitted;
+        let mut report = report;
+        if body.len() > MAX_BODY_BYTES && report.results.iter().any(|r| r.log.is_some()) {
+            fitted = without_logs(report);
+            body = body_of(&fitted)?;
+            report = &fitted;
+        }
         check(report, &body)?;
         let response = self.post("report", body).await?;
         let answer: Answer = read("the report's answer", &response)?;

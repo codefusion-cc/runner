@@ -304,6 +304,7 @@ async fn a_report_gets_the_answer_and_arrives_as_the_contract_has_it() {
         ok: true,
         message: "done".into(),
         at: "2026-10-10T08:00:00Z".into(),
+        log: None,
     });
     let answer = w.client.report(&report).await.expect("answer");
     assert!(answer.paused);
@@ -381,6 +382,7 @@ async fn a_report_the_console_would_refuse_is_not_sent() {
             ok: true,
             message: String::new(),
             at: "2026-10-10".into(),
+            log: None,
         })
         .collect();
     cases.push(("51 results", r));
@@ -414,6 +416,7 @@ async fn a_report_the_console_would_refuse_is_not_sent() {
         ok: true,
         message: String::new(),
         at: "2026-10-10".into(),
+        log: None,
     }];
     cases.push(("a result without an id", r));
     let mut r = report("mac-a");
@@ -422,6 +425,7 @@ async fn a_report_the_console_would_refuse_is_not_sent() {
         ok: true,
         message: String::new(),
         at: "2026-10-10".into(),
+        log: None,
     }];
     cases.push(("a result id of 65", r));
     for (label, report) in cases {
@@ -442,6 +446,7 @@ async fn every_bound_at_its_maximum_is_sent_and_accepted() {
             ok: true,
             message: "m".repeat(1000),
             at: "2026-10-10".into(),
+            log: None,
         })
         .collect();
     r.status.runners = (0..MAX_RUNNERS)
@@ -1072,4 +1077,63 @@ async fn the_hold_travels_at_the_top_of_the_status() {
     assert!(old["status"].get("holdSeconds").is_none(), "{old}");
     let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
     assert_eq!(read.status.hold_seconds, None);
+}
+
+fn result_with_log(id: &str, log: Option<String>) -> cf_console_client::CommandResult {
+    cf_console_client::CommandResult {
+        id: id.into(),
+        ok: true,
+        message: "2 lines".into(),
+        at: "2026-12-06T10:00:00Z".into(),
+        log,
+    }
+}
+
+#[tokio::test]
+async fn a_log_tails_lines_go_in_their_result_and_every_other_result_leaves_the_field_out() {
+    let w = world().await;
+    let mut r = report("mac-a");
+    r.results = vec![
+        result_with_log("tail", Some("one\ntwo".into())),
+        result_with_log("other", None),
+    ];
+    w.client.report(&r).await.expect("accepted");
+    let sent = &w.fake.reports()[0]["results"];
+    assert_eq!(sent[0]["log"], json!("one\ntwo"));
+    assert_eq!(
+        sent[1].as_object().expect("result").keys().collect::<Vec<_>>(),
+        ["at", "id", "message", "ok"],
+        "no `log`, not even null: a console from before reads what it always read"
+    );
+    // A Runner from before, or one reading results it kept before, reads a result with no `log`.
+    let old: cf_console_client::CommandResult =
+        serde_json::from_value(json!({"id": "x", "ok": false, "message": "m", "at": "2026-12-06"}))
+            .expect("read");
+    assert_eq!(old.log, None);
+}
+
+#[tokio::test]
+async fn a_report_too_big_for_its_log_tails_goes_without_their_lines_and_says_so() {
+    let w = world().await;
+    let mut r = report("mac-a");
+    // Lines whose JSON is twice their size: nine of 64 KiB are over 512 KiB.
+    let lines = "\"\\".repeat(cf_console_client::LOG_MAX / 2);
+    assert_eq!(lines.len(), cf_console_client::LOG_MAX);
+    r.results = (0..9)
+        .map(|i| result_with_log(&format!("t{i}"), Some(lines.clone())))
+        .chain([result_with_log("plain", None)])
+        .collect();
+    w.client.report(&r).await.expect("sent all the same");
+    let sent = w.fake.reports()[0]["results"]
+        .as_array()
+        .expect("results")
+        .clone();
+    assert_eq!(sent.len(), 10);
+    for result in &sent[..9] {
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["message"], json!(cf_console_client::LOG_DID_NOT_FIT));
+        assert!(result.get("log").is_none(), "{result}");
+    }
+    assert_eq!(sent[9]["ok"], json!(true));
+    assert_eq!(sent[9]["message"], json!("2 lines"));
 }

@@ -445,7 +445,9 @@ fn command_result(v: &Value, path: &str) -> Check {
     field(o, path, "id", Required, |v, p| string(v, p, 1, 64))?;
     field(o, path, "ok", Required, boolean)?;
     field(o, path, "message", Default, text(1000))?;
-    field(o, path, "at", Required, time)
+    field(o, path, "at", Required, time)?;
+    // A `log-tail`'s lines: at most 65536 bytes, which is never more UTF-16 units. A console from before drops it.
+    field(o, path, "log", Nullish, |v, p| string(v, p, 0, 65536))
 }
 
 /// `reportSchema`. `os` refuses nothing ([`os`]).
