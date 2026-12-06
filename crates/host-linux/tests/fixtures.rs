@@ -11,6 +11,7 @@ use cf_host_linux::{
     program_of,
 };
 use common::*;
+use proptest::prelude::Strategy as _;
 
 fn host(tree: &Tree) -> LinuxHost {
     LinuxHost::under(tree.root(), tree.root()).expect("a host")
@@ -122,6 +123,113 @@ fn a_kernel_without_psi_reads_as_no_pressure_signal_not_as_zero() {
     tree.remove("/proc/pressure/memory");
     tree.file("/proc/pressure/memory/inside", "");
     assert_eq!(host(&tree).raw().unwrap().memory_pressure, None);
+}
+
+/// `/proc/pressure/io` as the kernel writes it.
+fn io_psi(some: &str, full: &str) -> String {
+    format!(
+        "some avg10={some} avg60=41.18 avg300=12.07 total=489251843\nfull avg10={full} avg60=30.02 avg300=8.84 total=401127756\n"
+    )
+}
+
+/// What the budget reads of the host's files: all it reads but the free space of the disk this test runs on, which
+/// other programs change.
+fn budget_files(host: &LinuxHost) -> cf_host_linux::Raw {
+    cf_host_linux::Raw {
+        disk_free_bytes: 0,
+        ..host.raw().expect("a reading")
+    }
+}
+
+#[test]
+fn the_hosts_disk_wait_is_read_to_the_hundredth() {
+    let tree = Tree::board();
+    tree.file("/proc/pressure/io", &io_psi("99.00", "61.50"));
+    assert_eq!(
+        host(&tree).io_pressure(),
+        Some(Psi {
+            some: 9900,
+            full: 6150
+        })
+    );
+    tree.file("/proc/pressure/io", &io_psi("0.00", "0.00"));
+    assert_eq!(
+        cf_host_linux::io_pressure(tree.root()),
+        Some(Psi { some: 0, full: 0 })
+    );
+    tree.file("/proc/pressure/io", &io_psi("100.00", "100.00"));
+    assert_eq!(
+        host(&tree).io_pressure(),
+        Some(Psi {
+            some: 10_000,
+            full: 10_000
+        })
+    );
+}
+
+#[test]
+fn a_disk_wait_that_cannot_be_read_is_none_and_fails_no_reading() {
+    let calm = Tree::board();
+    let expected = budget_files(&host(&calm));
+    let broken: [&[u8]; 7] = [
+        b"",
+        b"some avg10=oops\n",
+        // A kernel's cpu file before 5.13 has no `full` line; an io file without one is no reading either.
+        b"some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n",
+        b"some avg10=100.01 avg60=0 avg300=0 total=1\nfull avg10=0.00 avg60=0 avg300=0 total=1\n",
+        b"some avg10=-1.00 avg60=0 avg300=0 total=1\nfull avg10=0.00 avg60=0 avg300=0 total=1\n",
+        b"some avg10=\xff\n",
+        b"\0\0\0\0",
+    ];
+    for contents in broken {
+        let tree = Tree::board();
+        tree.bytes("/proc/pressure/io", contents);
+        let host = host(&tree);
+        assert_eq!(
+            host.io_pressure(),
+            None,
+            "{:?}",
+            String::from_utf8_lossy(contents)
+        );
+        assert_eq!(budget_files(&host), expected, "the budget's reading is the same");
+    }
+    let tree = Tree::board();
+    tree.file(
+        "/proc/pressure/io",
+        &io_psi("1.00", "1.00").repeat(cf_host_linux::parse::MAX_FILE_BYTES),
+    );
+    assert_eq!(host(&tree).io_pressure(), None, "longer than the kernel writes");
+    // A kernel without PSI, and a folder in the file's place.
+    let tree = Tree::board();
+    assert_eq!(host(&tree).io_pressure(), None);
+    tree.remove("/proc/pressure");
+    assert_eq!(host(&tree).io_pressure(), None);
+    tree.file("/proc/pressure/io/inside", "");
+    assert_eq!(host(&tree).io_pressure(), None);
+    assert!(read(&tree).is_ok());
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn any_disk_wait_file_is_read_without_a_panic_and_changes_no_reading(
+        contents in proptest::prop_oneof![
+            proptest::collection::vec(proptest::prelude::any::<u8>(), 0..300),
+            "\\PC{0,200}".prop_map(String::into_bytes),
+            "(some|full) avg10=[0-9.]{0,6}( avg60=[0-9.]{0,6})?\n(some|full) avg10=[0-9.]{0,6}\n"
+                .prop_map(String::into_bytes),
+        ],
+    ) {
+        let tree = Tree::board();
+        let expected = budget_files(&host(&tree));
+        tree.bytes("/proc/pressure/io", &contents);
+        let host = host(&tree);
+        let read = host.io_pressure();
+        let parsed = std::str::from_utf8(&contents).ok().and_then(|text| cf_host_linux::parse::psi(text).ok());
+        proptest::prop_assert_eq!(read, parsed);
+        proptest::prop_assert_eq!(budget_files(&host), expected);
+    }
 }
 
 #[test]

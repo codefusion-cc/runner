@@ -1,7 +1,7 @@
 //! `cargo xtask it`: the Runner against real virtual machines on this host, one small machine at a time.
 //!
 //! It runs by hand, on a Mac or on a Linux host (arm64 or x86_64) with KVM, with the image release of the host's
-//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall` on one. It
+//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io` on one. It
 //! needs the built binary (`cargo xtask build`) and a signed image release in a folder (`gh release download <tag>
 //! -R <repository> -D target/it/release`), which it installs through the verifying store. Each scenario
 //! starts `codefusion-runner vm` the way the daemon does, with a shell script in place of the Actions runner, and
@@ -298,6 +298,7 @@ pub fn run(root: &Path, args: &[String]) -> Fallible<()> {
         ("sigterm", sigterm),
         ("sigkill", sigkill),
         ("firewall", firewall),
+        ("disk-io", disk_io),
         ("inside", inside),
         ("docker", docker),
         ("docker-oom", docker_oom),
@@ -1323,6 +1324,123 @@ fn host_targets(_other: Option<&str>) -> (Vec<Target>, String) {
         routers.len()
     );
     (targets, report)
+}
+
+/// What a job's machine wrote to its disk, as the vm-host counts it from the monitor's `/proc/<pid>/io`, and the
+/// host's disk wait it kept: the job writes 64 MiB past the guest's page cache and syncs. While it runs, every look
+/// reads the monitor's own `/proc/<pid>/io`, the monitor in pasta's user namespace as under the service; one that
+/// cannot be read fails with the process and the errno. The machine's other processes are read too and only said.
+fn disk_io(bench: &Bench) -> Fallible<Vec<String>> {
+    const WRITTEN: u64 = 64 * MB;
+    if cfg!(target_os = "macos") {
+        return Ok(vec![
+            "a Mac keeps no account of a machine's disk bytes or of the host's disk wait".into(),
+        ]);
+    }
+    // `date +%s%N` in nanoseconds. The sleep is longer than the vm-host's 10 s between two looks, so one look counts
+    // the written bytes while the job still runs, not only the one at its end, which races the guest's power off.
+    let script = r#"began=$(date +%s%N)
+dd if=/dev/zero of="$HOME/it-disk-io" bs=1M count=64 oflag=direct status=none && sync; echo dd=$?
+echo write_ms=$(( ($(date +%s%N) - began) / 1000000 ))
+rm -f "$HOME/it-disk-io"; sleep 12"#;
+    let running = start(bench, "it-disk-io", 1024, 120, script, &[])?;
+    #[cfg(target_os = "linux")]
+    let host = running.child.id();
+    let mut monitor_reads = 0u32;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut others: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let finished = finish(bench, running, Duration::from_secs(180), &mut |_, monitors| {
+        // A process that ended since it was listed has no file left: ENOENT on the open, ESRCH on the read.
+        let gone = |error: &std::io::Error| matches!(error.raw_os_error(), Some(2 | 3));
+        let read = |pid: u32| {
+            let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            let comm = comm.trim().to_string();
+            let io = fs::read_to_string(format!("/proc/{pid}/io"));
+            (comm, io)
+        };
+        let why = |pid: u32, comm: &str, error: &std::io::Error| {
+            format!(
+                "/proc/{pid}/io of {comm:?}: {error} (errno {})",
+                error
+                    .raw_os_error()
+                    .map_or("none".into(), |code| code.to_string())
+            )
+        };
+        for &pid in monitors {
+            let (comm, io) = read(pid);
+            let io = match io {
+                Ok(io) => io,
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(why(pid, &comm, &error).into()),
+            };
+            expect(
+                io.contains("\nwrite_bytes: "),
+                format!("/proc/{pid}/io of {comm:?} has no storage counts: {io:?}"),
+            )?;
+            monitor_reads += 1;
+        }
+        #[cfg(target_os = "linux")]
+        for pid in machine_processes(host) {
+            if monitors.contains(&pid) {
+                continue;
+            }
+            match read(pid) {
+                (_, Err(error)) if gone(&error) => {}
+                (comm, Err(error)) => {
+                    _ = others.insert(comm.clone(), format!("unreadable: {}", why(pid, &comm, &error)))
+                }
+                (comm, Ok(_)) => _ = others.insert(comm, "readable".into()),
+            }
+        }
+        Ok(())
+    })?;
+    let figure = |key: &str| finished.state[key].as_u64();
+    let (written, read) = (figure("disk_written_bytes"), figure("disk_read_bytes"));
+    let peak = &finished.state["host_io_peak"];
+    let pressure = Path::new("/proc/pressure/io").exists();
+    let write_ms = number_after(&finished.console, "write_ms=");
+    let mut lines = vec![
+        format!(
+            "the job's machine wrote {} bytes and read {} bytes; the job's 64 MiB took {} ms in the guest",
+            written.map_or("no".into(), |bytes| bytes.to_string()),
+            read.map_or("no".into(), |bytes| bytes.to_string()),
+            write_ms.map_or("an unknown".into(), |ms| format!("{ms:.0}")),
+        ),
+        if pressure {
+            format!("the host's worst disk wait while it ran: {peak}")
+        } else {
+            "this kernel has no /proc/pressure/io: no host disk wait to keep".into()
+        },
+        format!("the monitor's /proc/<pid>/io was read {monitor_reads} times while the job ran"),
+    ];
+    lines.extend(
+        others
+            .iter()
+            .map(|(comm, how)| format!("the machine's {comm}: {how}")),
+    );
+    // A failure says the figures too, so a red run shows them as a green one does.
+    let check = |holds: bool, what: String| expect(holds, format!("{what}\n{}", indent(&lines)));
+    if let Err(why) = ended(&finished, "ok") {
+        check(false, why.to_string())?;
+    }
+    check(
+        finished.console.contains("dd=0"),
+        format!("the write failed; the console's end: {}", tail(&finished.console)),
+    )?;
+    check(
+        monitor_reads > 0,
+        "the monitor was never seen while the job ran".into(),
+    )?;
+    check(
+        written.is_some_and(|written| (WRITTEN..10 * WRITTEN).contains(&written)),
+        format!("the machine wrote {written:?} bytes for a job that wrote {WRITTEN}"),
+    )?;
+    check(
+        !pressure || peak.is_object(),
+        format!("the host has /proc/pressure/io and the job's state kept no host_io_peak: {peak}"),
+    )?;
+    tidy(bench, "it-disk-io")?;
+    Ok(lines)
 }
 
 fn firewall(bench: &Bench) -> Fallible<Vec<String>> {

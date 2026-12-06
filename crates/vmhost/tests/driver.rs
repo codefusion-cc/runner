@@ -365,6 +365,10 @@ fn a_guest_that_never_answers_is_booted_twice_and_the_job_fails_to_boot() {
         (Some(600 << 20), Some(2 << 20)),
         "both machines' counts add up, the formatter's not among them"
     );
+    assert_eq!(
+        state.host_io_peak, None,
+        "a host that keeps no such account says none, not 0"
+    );
     let ended = state.end.unwrap();
     assert_eq!((ended.end, state.boots), (End::BootFailed, 2));
     assert!(ended.message.unwrap().contains("not ready"));
@@ -462,6 +466,12 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
         full: 300,
     };
     vmm.stall(Some(stalled));
+    // The host's tasks wait for its disks most of the time.
+    let disk_bound = Psi {
+        some: 9900,
+        full: 6150,
+    };
+    vmm.host_io(Some(disk_bound));
     // It read and wrote its disks.
     vmm.disk(Some(DiskIo {
         read_bytes: 7 << 30,
@@ -480,6 +490,7 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
             };
             // The wait eases before the stop: the job's worst stays what it was.
             vmm.stall(Some(Psi { some: 100, full: 0 }));
+            vmm.host_io(Some(Psi { some: 0, full: 0 }));
             // A look that finds only the machine's network helper, its monitor gone: the counts never shrink.
             vmm.disk(Some(DiskIo {
                 read_bytes: 4096,
@@ -537,6 +548,11 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
         (None, Some(stalled)),
         "the job's end keeps its worst wait"
     );
+    assert_eq!(
+        (running.host_io_peak, state.host_io_peak),
+        (Some(disk_bound), Some(disk_bound)),
+        "the worst wait for the host's disks while the job ran, not the calm before its end"
+    );
     assert_eq!(JobState::read(&layout, "a").unwrap().resident_bytes, None);
     let stop = stops.recv().unwrap();
     assert_eq!((stop.reason, stop.grace_ms), (StopReason::EvictedMemory, 20_000));
@@ -544,6 +560,192 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
     assert!(
         control::ask(&layout, "a", &Request::State, Duration::from_millis(200)).is_err(),
         "the socket outlived the job"
+    );
+}
+
+/// The job's state as its socket answers it, once `holds` says yes, within 3 s; `None` when it never did.
+fn until(layout: &Layout, job: &str, holds: impl Fn(&JobState) -> bool) -> Option<JobState> {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(3) {
+        match control::ask(layout, job, &Request::State, Duration::from_secs(2)) {
+            Ok(state) if holds(&state) => return Some(state),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    None
+}
+
+#[test]
+fn the_hosts_disk_wait_is_kept_by_each_shares_worst_and_through_readings_of_none() {
+    let (_dir, layout) = state_dir();
+    let (finish_now, told) = mpsc::channel::<()>();
+    let vmm = FakeVmm::new([
+        formatter(),
+        job(move |mut stream, _, _| {
+            while told.try_recv().is_err() {
+                say(&mut stream, GuestMessage::Heartbeat(usage()));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            finish(stream, summary(GuestEnd::Exited, Some(0)));
+        }),
+    ]);
+    vmm.host_io(None);
+    let (seen, state) = std::thread::scope(|scope| {
+        let asker = scope.spawn(|| {
+            let peak = |wanted: Option<Psi>| {
+                until(&layout, "a", |state| {
+                    state.stage == Stage::Running && state.usage.is_some() && state.host_io_peak == wanted
+                })
+                .map(|state| state.host_io_peak)
+            };
+            // A host without the file yet: no peak. Then many tasks wait a little for the disks; the file goes
+            // again; then few tasks wait, but all of them at once.
+            let before = peak(None);
+            vmm.host_io(Some(Psi {
+                some: 5000,
+                full: 100,
+            }));
+            let first = peak(Some(Psi {
+                some: 5000,
+                full: 100,
+            }));
+            vmm.host_io(None);
+            std::thread::sleep(Duration::from_millis(150));
+            let gone = peak(Some(Psi {
+                some: 5000,
+                full: 100,
+            }));
+            vmm.host_io(Some(Psi {
+                some: 1000,
+                full: 900,
+            }));
+            let worst = peak(Some(Psi {
+                some: 5000,
+                full: 900,
+            }));
+            vmm.host_io(None);
+            finish_now.send(()).unwrap();
+            [before, first, gone, worst]
+        });
+        let state = go(&vmm, &layout, request("a"), quick()).unwrap();
+        (asker.join().unwrap(), state)
+    });
+    assert_eq!(
+        seen,
+        [
+            Some(None),
+            Some(Some(Psi {
+                some: 5000,
+                full: 100
+            })),
+            Some(Some(Psi {
+                some: 5000,
+                full: 100
+            })),
+            Some(Some(Psi {
+                some: 5000,
+                full: 900
+            })),
+        ],
+        "none before the host had a reading, a reading of none keeps the worst, and each share's worst is its own"
+    );
+    assert_eq!(
+        state.host_io_peak,
+        Some(Psi {
+            some: 5000,
+            full: 900
+        })
+    );
+}
+
+#[test]
+fn a_reading_of_the_hosts_disk_wait_after_the_machine_ended_does_not_count() {
+    let (_dir, layout) = state_dir();
+    // A guest that is ready and then says nothing: the heartbeat's limit stops its machine, and the publish that
+    // follows the stop comes after the machine ended. The fake's machine ends at its stop; cloud-hypervisor's is seen
+    // ended a moment later, so there the reading at the stop may still count.
+    let vmm = FakeVmm::new([
+        formatter(),
+        job(|stream, power, _| {
+            power.wait_for_the_end();
+            drop(stream);
+        }),
+    ]);
+    let calm = Psi { some: 120, full: 40 };
+    vmm.host_io(Some(calm));
+    let mut limits = quick();
+    limits.publish = Duration::from_secs(60);
+    let (seen, state) = std::thread::scope(|scope| {
+        let asker = scope.spawn(|| {
+            let seen = until(&layout, "a", |state| {
+                state.stage == Stage::Running && state.host_io_peak == Some(calm)
+            });
+            // The host's disks get busy only as the machine goes.
+            vmm.host_io(Some(Psi {
+                some: 9900,
+                full: 9900,
+            }));
+            seen.map(|state| state.host_io_peak)
+        });
+        let state = go(&vmm, &layout, request("a"), limits).unwrap();
+        (asker.join().unwrap(), state)
+    });
+    assert_eq!(seen, Some(Some(calm)), "the running machine's reading");
+    assert_eq!(state.end.unwrap().end, End::GuestLost);
+    assert_eq!(
+        state.host_io_peak,
+        Some(calm),
+        "the wait of a host whose job's machine is gone is not the job's"
+    );
+}
+
+#[test]
+fn the_hosts_disk_wait_of_a_first_boot_stays_through_the_second() {
+    let (_dir, layout) = state_dir();
+    let (close, told) = mpsc::channel::<()>();
+    let vmm = FakeVmm::new([
+        formatter(),
+        // A guest that tells of an out-of-memory kill while it boots, which the host publishes, then closes its
+        // channel before it is ready: a second boot.
+        Script::boot(move |mut stream, _| {
+            greet(&mut stream);
+            say(
+                &mut stream,
+                GuestMessage::Oom(cf_guest_proto::OomEvent {
+                    process: cf_guest_proto::Process {
+                        pid: 7,
+                        name: "init".into(),
+                        memory_bytes: 1 << 20,
+                    },
+                    limit_bytes: 1 << 30,
+                    largest: Vec::new(),
+                }),
+            );
+            let _ = told.recv();
+        }),
+        job(|stream, _, _| finish(stream, summary(GuestEnd::Exited, Some(0)))),
+    ]);
+    let busy = Psi {
+        some: 4200,
+        full: 2100,
+    };
+    vmm.host_io(Some(busy));
+    let (seen, state) = std::thread::scope(|scope| {
+        let asker = scope.spawn(|| {
+            let seen = until(&layout, "a", |state| state.host_io_peak == Some(busy));
+            // The second machine's host has no reading to give.
+            vmm.host_io(None);
+            close.send(()).unwrap();
+            seen.map(|state| (state.boots, state.host_io_peak))
+        });
+        let state = go(&vmm, &layout, request("a"), quick()).unwrap();
+        (asker.join().unwrap(), state)
+    });
+    assert_eq!(seen, Some((1, Some(busy))), "the first boot's reading");
+    assert_eq!(
+        (state.boots, state.end.unwrap().end, state.host_io_peak),
+        (2, End::Ok, Some(busy)),
+        "the second boot keeps the first's worst"
     );
 }
 
@@ -1540,4 +1742,39 @@ fn every_machine_of_a_job_is_let_go_of_before_its_end_is_told() {
             assert_eq!((vmm.started().len(), vmm.dropped()), (2, 2), "{stop:?}");
         }
     }
+}
+
+#[test]
+fn a_state_file_with_or_without_the_disk_figures_reads_across_builds() {
+    let older = serde_json::json!({
+        "job": "a", "pid": 7, "started_at": 1, "stage": "running", "vm_bytes": 1u64 << 30,
+        "limit_bytes": 768u64 << 20, "cpus": 2, "image": "image-1", "boots": 1,
+    });
+    // A vm-host from before the host's disk wait: none, never a calm 0.
+    let read: JobState = serde_json::from_value(older.clone()).unwrap();
+    assert_eq!(
+        (read.host_io_peak, read.disk_read_bytes, read.disk_written_bytes),
+        (None, None, None)
+    );
+    // This build's figures read back as written, the largest counts too.
+    let mut newer = older;
+    newer["host_io_peak"] = serde_json::json!({"some": 10_000, "full": 0});
+    newer["disk_read_bytes"] = serde_json::json!(0);
+    newer["disk_written_bytes"] = serde_json::json!(u64::MAX);
+    let read: JobState = serde_json::from_value(newer.clone()).unwrap();
+    assert_eq!(
+        (read.host_io_peak, read.disk_read_bytes, read.disk_written_bytes),
+        (
+            Some(Psi {
+                some: 10_000,
+                full: 0
+            }),
+            Some(0),
+            Some(u64::MAX)
+        )
+    );
+    assert_eq!(serde_json::to_value(&read).unwrap(), newer);
+    // A field of a later build is no reason to refuse the file.
+    newer["host_io_later"] = serde_json::json!({"some": 1, "full": 1});
+    assert_eq!(serde_json::from_value::<JobState>(newer).unwrap(), read);
 }

@@ -262,6 +262,7 @@ fn run_in(
         host_cpu: None,
         host_cpu_at: None,
         host_cpu_peak: None,
+        host_io_peak: None,
         disk_read_bytes: None,
         disk_written_bytes: None,
         oom: machine.and_then(Machine::oom).cloned(),
@@ -359,6 +360,8 @@ fn run_in(
     let (mut machine, first) = Machine::new(limits, started.elapsed());
     // The worst wait of the machine's vCPUs for the host's CPUs: only the host sees it, so the guest's peaks have it not.
     let mut host_cpu_peak: Option<cf_vmm::Psi> = None;
+    // The worst wait of the host's tasks for its disks while a machine of the job ran.
+    let mut host_io_peak: Option<cf_vmm::Psi> = None;
     // What the job's machines read and wrote: the earlier boots' machines, and the last look at the current one. A
     // machine that ended can no longer be read, so each is looked at before it is put down.
     let mut disk = Disk::default();
@@ -458,6 +461,14 @@ fn run_in(
                     host_cpu_peak = host_cpu
                         .map(|now| host_cpu_peak.map_or(now, |peak| peak.max(now)))
                         .or(host_cpu_peak);
+                    // The host's disk wait counts while the job's machine is up, as its CPU wait does: not once the
+                    // machine is seen ended. The reading comes first: where the host has none (a Mac), the machine
+                    // is not asked, which there waits on its queue.
+                    if let Some(now) = vmm.host_io_pressure()
+                        && vm.as_ref().is_some_and(|vm| vm.wait(Duration::ZERO).is_none())
+                    {
+                        host_io_peak = Some(host_io_peak.map_or(now, |peak| peak.max(now)));
+                    }
                     if let Some(vm) = &vm {
                         disk.look(vm.as_ref());
                     }
@@ -467,6 +478,7 @@ fn run_in(
                         host_cpu,
                         host_cpu_at: host_cpu.map(|_| cf_clock::now().elapsed.0),
                         host_cpu_peak,
+                        host_io_peak,
                         disk_read_bytes: io.map(|io| io.read_bytes),
                         disk_written_bytes: io.map(|io| io.written_bytes),
                         ..snapshot(Some(&machine), machine.stage())
@@ -486,6 +498,7 @@ fn run_in(
                     let io = disk.total();
                     let state = JobState {
                         host_cpu_peak,
+                        host_io_peak,
                         disk_read_bytes: io.map(|io| io.read_bytes),
                         disk_written_bytes: io.map(|io| io.written_bytes),
                         ..snapshot(Some(&machine), Stage::Ended)

@@ -89,6 +89,7 @@ pub struct FakeVmm {
     stalls: Arc<Mutex<Option<Psi>>>,
     disks: Arc<Mutex<Option<DiskIo>>>,
     layers: Arc<Mutex<Option<u64>>>,
+    host_io: Mutex<Option<Psi>>,
     containers: bool,
     linger: Duration,
     dropped: Arc<AtomicUsize>,
@@ -172,6 +173,12 @@ impl FakeVmm {
         *self.disks.lock().unwrap() = io;
     }
 
+    /// How long the host's tasks wait for its disks from now on ([`Vmm::host_io_pressure`]); `None`, the start, when
+    /// it cannot be told.
+    pub fn host_io(&self, share: Option<Psi>) {
+        *self.host_io.lock().unwrap() = share;
+    }
+
     /// What each machine of this monitor holds in its writable layer from now on ([`Vm::layer_bytes`]); `None`,
     /// the start, when it cannot be told.
     pub fn layer(&self, bytes: Option<u64>) {
@@ -182,6 +189,10 @@ impl FakeVmm {
 impl Vmm for FakeVmm {
     fn containers(&self) -> bool {
         self.containers
+    }
+
+    fn host_io_pressure(&self) -> Option<Psi> {
+        *self.host_io.lock().unwrap()
     }
 
     fn start(&self, spec: &VmSpec) -> Result<Box<dyn Vm>, VmmError> {

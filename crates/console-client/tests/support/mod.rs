@@ -104,6 +104,10 @@ pub fn status(machine: &str) -> Status {
             boot_time: Some("2026-10-01T06:00:00Z".into()),
             idle_seconds: -1.0,
             cpu_wait: None,
+            io_pressure: Some(Share {
+                some: 6025,
+                full: 4210,
+            }),
         }),
         host_error: None,
         discovery_error: None,
@@ -205,6 +209,12 @@ pub fn event(n: usize) -> JobEvent {
                 io: Share { some: 0, full: 0 },
             }),
             host_cpu_peak: Some(Share { some: 1550, full: 0 }),
+            host_io_peak: Some(Share {
+                some: 9900,
+                full: 6150,
+            }),
+            disk_read_bytes: Some(3 << 30),
+            disk_written_bytes: Some(41 << 30),
         }),
     }
 }

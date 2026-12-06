@@ -87,6 +87,7 @@ impl Platform for Linux {
                     .unwrap_or(-1.0),
                 boot: boot_time(root),
                 battery: battery(root),
+                io_pressure: host.io_pressure(),
             }
         }))
     }

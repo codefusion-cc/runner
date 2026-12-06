@@ -237,6 +237,9 @@ pub struct HostExtras {
     pub boot: Option<i64>,
     /// The battery, on a Mac that has one.
     pub battery: Option<Battery>,
+    /// How long the host's tasks waited for its disks over the last 10 s; `None` on a Mac and on a kernel without
+    /// pressure stall information.
+    pub io_pressure: Option<cf_guest_proto::Psi>,
 }
 
 /// One scale set the Mac serves, as a report shows it.
@@ -757,6 +760,9 @@ pub fn job_event(report: &JobReport) -> cf_console_client::JobEvent {
             wall_ms: machine.wall_ms,
             stalls_peak: machine.pressure_peak.map(stalls),
             host_cpu_peak: machine.host_cpu_peak.map(share),
+            host_io_peak: machine.host_io_peak.map(share),
+            disk_read_bytes: machine.disk_read_bytes,
+            disk_written_bytes: machine.disk_written_bytes,
         }),
     }
 }
@@ -2690,6 +2696,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         settings.overcommit_reopen_percent(),
                     )
                 }),
+                io_pressure: extras.io_pressure.map(share),
             }
         });
         let paused = *shared.console_paused.lock().expect("paused");
@@ -2918,6 +2925,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             file_bytes: machine.file_bytes,
                             stalls: machine.pressure.map(stalls),
                             host_cpu: machine.host_cpu.map(share),
+                            disk_read_bytes: machine.disk_read_bytes,
+                            disk_written_bytes: machine.disk_written_bytes,
                         }),
                         size: machine.size.map(|size| size.label().to_string()),
                         counted_bytes: machine.counted_bytes,

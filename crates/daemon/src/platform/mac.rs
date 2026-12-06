@@ -84,6 +84,7 @@ impl Platform for Mac {
                     .unwrap_or(-1.0),
                 boot: boot_time(),
                 battery: *battery.lock().expect("battery"),
+                io_pressure: None,
             }
         }))
     }

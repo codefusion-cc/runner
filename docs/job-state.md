@@ -24,6 +24,15 @@ The Runner's own record keeps only what was written; a crash loses whatever was 
 | The machine is gone | `ended` | the vm-host |
 | Reported | `start_reported`, `end_reported` | the outbox took the report |
 
+The `ended` record also keeps what was measured of the machine (its worst stalls, its waits for the host's CPUs and
+disks, what it read from and wrote to the host's disks). Each comes from the vm-host's state file, not the daemon's
+memory, so a daemon that starts again and adopts the machine records the job's whole figures, not those since it
+started. The bytes read are reads that reached storage: a read the host's page cache served, as of the shared
+read-only root image another machine read first, is not counted, and the machine that missed the cache is charged.
+The bytes written are what the machine's processes wrote, writes cancelled before they reached the disk not taken
+off. The worst wait for the host's disks is the kernel's `avg10`, the share of the 10 s before each reading, read
+while the machine was up; the last reading counted is the last one before it ended.
+
 Whether GitHub must be asked is derived: the VM came up, nobody heard of a job, and the registration is still there
 (`Record::unheard`). Every write agrees with itself (`Record::agrees`): a slot that waits for, asks about, runs or
 finishes a job came up; one that asks heard of no job and still has its registration; an end without a job stands
