@@ -74,8 +74,11 @@ async fn a_nudge_during_the_refresh_costs_no_second_refresh_and_the_next_poll_ha
     });
     until("the first wait", || polls(&h, &set) == 1).await;
     h.fake.expire_session_token(set.id);
-    h.fake.delay(&refresh_line(&set), Duration::from_millis(600), 10);
+    // GitHub takes two seconds for the new token, so that a busy host still rings the second bell inside them.
+    let making = Duration::from_secs(2);
+    h.fake.delay(&refresh_line(&set), making, 10);
     // A slot opened: the wait ends, the next poll is refused and the refresh goes out.
+    let asked = Instant::now();
     nudge.notify_one();
     until("the refresh to reach GitHub", || {
         h.fake.count(&refresh_line(&set)) == 1
@@ -83,6 +86,11 @@ async fn a_nudge_during_the_refresh_costs_no_second_refresh_and_the_next_poll_ha
     .await;
     // Another slot opened while GitHub makes the new token.
     nudge.notify_one();
+    assert!(
+        asked.elapsed() < making,
+        "the second bell rang after the refresh had its answer, which shows nothing: {:?}",
+        asked.elapsed()
+    );
     until("the next wait with the new token", || polls(&h, &set) == 3).await;
     // The wait has the new token: a job queued now arrives on it.
     h.fake.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
@@ -243,19 +251,21 @@ async fn a_refresh_that_returns_while_the_listener_stops_is_kept() {
     });
     until("the first wait", || polls(&h, &set) == 1).await;
     h.fake.expire_session_token(set.id);
-    h.fake.delay(&refresh_line(&set), Duration::from_millis(500), 1);
+    // GitHub takes three seconds for the new token: a stop that waited for it shows, however busy the host is.
+    let making = Duration::from_secs(3);
+    h.fake.delay(&refresh_line(&set), making, 1);
+    let asked = Instant::now();
     nudge.notify_one();
     until("the refresh to reach GitHub", || {
         h.fake.count(&refresh_line(&set)) == 1
     })
     .await;
-    let stopping = Instant::now();
     trigger.trigger();
     assert_eq!(task.await.unwrap(), Ok(()));
     assert!(
-        stopping.elapsed() < Duration::from_millis(300),
+        asked.elapsed() < making - Duration::from_secs(1),
         "the stop waited for the refresh: {:?}",
-        stopping.elapsed()
+        asked.elapsed()
     );
     h.fake.set_poll_timeout(Duration::from_millis(100));
     assert_eq!(
