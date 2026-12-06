@@ -524,6 +524,39 @@ fn a_line_still_being_written_shows_no_start_of_a_held_value() {
     assert_eq!(out.log, "one\n2026 INFO  x Prob");
 }
 
+#[test]
+fn the_half_of_a_value_that_starts_with_a_space_goes_at_the_start_of_its_line() {
+    // Found by the property below on CI: 9 bytes, of which 7 are not spaces, cut after `é`. The second half, 5 bytes,
+    // starts with the value's own space.
+    let value = "a é 0^ 0";
+    let out = tail_of("a é\n 0^ 0", &held(&[value]), &lines(10));
+    assert_eq!(out.log, "a é\n[removed]");
+}
+
+#[test]
+fn a_half_with_a_space_or_tab_at_its_edge_goes_whatever_whitespace_its_line_has() {
+    let value = "a é 0^ 0";
+    for (text, expected) in [
+        // A CRLF line end.
+        ("a é\r\n 0^ 0", "a é\n[removed]"),
+        // The first half ends with the value's own space.
+        ("x a é \n0^ 0 y", "x [removed]\n0^ 0 y"),
+        // An indent before the second half, which starts with a space.
+        ("a é\n    0^ 0", "a é\n   [removed]"),
+    ] {
+        assert_eq!(
+            tail_of(text, &held(&[value]), &lines(10)).log,
+            expected,
+            "{text:?}"
+        );
+    }
+    let tabs = "a\té\t0^\t0";
+    assert_eq!(
+        tail_of("a\té\n\t0^\t0", &held(&[tabs]), &lines(10)).log,
+        "a\té\n[removed]"
+    );
+}
+
 // ---- the console asking ----
 
 #[test]
@@ -896,10 +929,21 @@ proptest! {
             cut += 1;
         }
         prop_assume!(cut > 0 && cut < secret.len());
-        let text = format!("{before}{}\n{}{after}", &secret[..cut], &secret[cut..]);
+        let (first, second) = secret.split_at(cut);
+        let text = format!("{before}{first}\n{second}{after}");
         let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
         let joined = out.log.replace('\n', "");
         prop_assert!(!joined.contains(secret.as_str()), "{secret:?} in {:?}", out.log);
+        // A piece at a line's edge goes when it is at least half the value or 6 bytes long, and at least 4; one of 8
+        // or more goes wherever it is. The longer piece is always one of these.
+        let least = secret.len().div_ceil(2).clamp(4, 6);
+        let (one, two) = out.log.split_once('\n').expect("two lines");
+        if first.len() >= least {
+            prop_assert!(!one.ends_with(first), "{first:?} of {secret:?} in {:?}", out.log);
+        }
+        if second.len() >= least {
+            prop_assert!(!two.starts_with(second), "{second:?} of {secret:?} in {:?}", out.log);
+        }
     }
 
     #[test]
@@ -1097,6 +1141,44 @@ proptest! {
         );
         let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
         prop_assert_eq!(pieces_in(&out.log, &secret), Vec::<String>::new(), "{}", out.log);
+    }
+
+    /// A short value of spaces, tabs and characters of several bytes, whose bytes that are not whitespace may be fewer
+    /// than 8 (so the text joined without whitespace does not find it), cut in two on a character: each piece at
+    /// least the edge minimum long goes from its line's edge, with whitespace beside the break, a CRLF, and the window
+    /// starting or ending on the piece. The general strategies above seldom make such a value.
+    #[test]
+    fn a_short_value_with_spaces_cut_in_two_loses_each_long_enough_piece(
+        secret in "[a0^é漢 \t]{8,14}",
+        cut in 1usize..64,
+        before in "[a-z ]{0,6}",
+        after in "[a-z ]{0,6}",
+        space_before in prop::sample::select(vec!["", " ", "\t", "  "]),
+        space_after in prop::sample::select(vec!["", " ", "\t", "  "]),
+        crlf in any::<bool>(),
+        whole in any::<bool>(),
+    ) {
+        let mut cut = cut % secret.len();
+        while !secret.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        prop_assume!(cut > 0);
+        let (first, second) = secret.split_at(cut);
+        let line_end = if crlf { "\r\n" } else { "\n" };
+        // Not whole: the window starts inside the first line, which is dropped, and the second is its first.
+        let text = format!("{before}{first}{space_before}{line_end}{space_after}{second}{after}");
+        let out = tail(text.as_bytes(), whole, &Held::new([secret.clone()]), &lines(500));
+        let least = secret.len().div_ceil(2).clamp(4, 6);
+        let got: Vec<&str> = out.log.split('\n').collect();
+        prop_assert_eq!(got.len(), if whole { 2 } else { 1 }, "{:?}", out.log);
+        prop_assert!(!out.log.replace('\n', "").contains(secret.as_str()), "{secret:?} in {:?}", out.log);
+        if whole && first.len() >= least {
+            prop_assert!(got[0].trim_end_matches([' ', '\t']).ends_with(REMOVED), "{first:?} of {secret:?} in {:?}", out.log);
+        }
+        if second.len() >= least {
+            let line = got[got.len() - 1];
+            prop_assert!(line.trim_start_matches([' ', '\t']).starts_with(REMOVED), "{second:?} of {secret:?} in {:?}", out.log);
+        }
     }
 }
 

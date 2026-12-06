@@ -294,29 +294,32 @@ impl Edges {
         Edges { starts, ends }
     }
 
+    /// A line's edge is its first or last byte, or any byte of the whitespace there (an indent, a trailing space, the
+    /// `\r` of a CRLF): a piece may itself start or end with a space, so the whitespace is not trimmed away first.
     fn find(&self, text: &[u8], found: &mut Vec<(usize, usize)>) {
         if self.starts.is_empty() && self.ends.is_empty() {
             return;
         }
         for (line_start, line) in lines(text) {
-            let a = line_start + line.len() - line.trim_ascii_start().len();
-            let line = line.trim_ascii();
-            let b = a + line.len();
-            let longest = line.len().min(PIECE - 1);
+            let lead = line.len() - line.trim_ascii_start().len();
+            let trail = line.len() - line.trim_ascii_end().len();
             // The start of a value at the end of the line, the longest first.
-            if let Some(k) = (EDGE_MIN..=longest).rev().find(|&k| {
-                self.starts
-                    .binary_search(&packed(&line[line.len() - k..]))
-                    .is_ok()
-            }) {
-                found.push((b - k, b));
+            for b in line.len() - trail..=line.len() {
+                if let Some(k) = (EDGE_MIN..=b.min(PIECE - 1))
+                    .rev()
+                    .find(|&k| self.starts.binary_search(&packed(&line[b - k..b])).is_ok())
+                {
+                    found.push((line_start + b - k, line_start + b));
+                }
             }
             // The end of a value at the start of the line.
-            if let Some(k) = (EDGE_MIN..=longest)
-                .rev()
-                .find(|&k| self.ends.binary_search(&packed(&line[..k])).is_ok())
-            {
-                found.push((a, a + k));
+            for a in 0..=lead {
+                if let Some(k) = (EDGE_MIN..=(line.len() - a).min(PIECE - 1))
+                    .rev()
+                    .find(|&k| self.ends.binary_search(&packed(&line[a..a + k])).is_ok())
+                {
+                    found.push((line_start + a, line_start + a + k));
+                }
             }
         }
     }
