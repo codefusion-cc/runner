@@ -38,8 +38,8 @@ type Outcome = Option<Result<(), Error>>;
 struct Refreshing(watch::Receiver<Outcome>);
 
 /// How long a failed refresh holds back the next one of the session, the first step of
-/// [`crate::Backoff::standard`]; a `Retry-After` that asks for more is obeyed, up to [`MAX_RETRY_AFTER`]. The console client's own retries of a
-/// 5xx or a timeout came before the refresh failed.
+/// [`crate::Backoff::standard`]; a `Retry-After` that asks for more is obeyed, up to [`MAX_RETRY_AFTER`]. The console
+/// client's own retries of a 5xx or a timeout came before the refresh failed.
 pub const REFRESH_FAILED_WAIT: Duration = Duration::from_secs(5);
 
 /// The least time between two refreshes of a session's token, which lasts an hour. A token refused sooner after the
@@ -221,8 +221,10 @@ impl MessageSession {
                 }
                 Err(error) => {
                     // An hour at most, as every wait obeyed here: a `Retry-After` past any clock must not panic.
-                    let wait =
-                        (error.retry_after().unwrap_or_default()).clamp(REFRESH_FAILED_WAIT, MAX_RETRY_AFTER);
+                    let wait = error
+                        .retry_after()
+                        .unwrap_or_default()
+                        .clamp(REFRESH_FAILED_WAIT, MAX_RETRY_AFTER);
                     s.failed = Some((self.inner.client.now() + wait, error.clone()));
                     Err(error)
                 }

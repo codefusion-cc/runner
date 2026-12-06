@@ -1463,7 +1463,7 @@ async fn a_session_whose_close_the_console_refused_is_closed_before_the_next_ope
         rig.github.scale_sets()[0].has_session,
         "the session is still open at GitHub"
     );
-    // The next try, after the console's wait, meets the same refusal: the close is kept for the one after.
+    // The tries after the console's wait meet the same refusal; nothing reaches GitHub meanwhile.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(rig.github.count(&closes), 0);
     assert_eq!(rig.github.count(&opens), 1);
