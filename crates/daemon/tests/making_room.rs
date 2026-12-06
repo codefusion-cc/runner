@@ -1155,9 +1155,9 @@ async fn a_mac_with_a_pool_set_and_a_set_only_it_serves_of_one_size_gives_the_pl
 }
 
 /// Two cf-6g jobs wait on the mini beside its cf-4g, of sets of reach `first` and `second` in that order, and GitHub
-/// takes them back in that order. Says whether, once both are gone, the host still makes room for the size and a
-/// set only it serves is offered a place.
-async fn two_jobs_of_one_size_taken_back(first: Reach, second: Reach) -> (bool, bool) {
+/// takes them back in that order, a second apart or (`together`) at one look. Says whether, once both are gone, the
+/// host still makes room for the size, a set only it serves is offered a place, and a pool set is.
+async fn two_jobs_of_one_size_taken_back(first: Reach, second: Reach, together: bool) -> (bool, bool, bool) {
     let (w, _cf4g) = mini_with_a_cf4g().await;
     w.m.set_settings(holding(300)).expect("settings");
     let (one, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(first)));
@@ -1165,30 +1165,46 @@ async fn two_jobs_of_one_size_taken_back(first: Reach, second: Reach) -> (bool, 
     pass(&w.m, 30);
     assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
     w.m.withdraw(one);
-    pass(&w.m, 1);
-    assert_eq!(
-        w.m.snapshot().room(Size::G2).why,
-        Some("making-room"),
-        "the other job of the size is still here"
-    );
+    if !together {
+        pass(&w.m, 1);
+        assert_eq!(
+            w.m.snapshot().room(Size::G2).why,
+            Some("making-room"),
+            "the other job of the size is still here"
+        );
+    }
     w.m.withdraw(two);
     pass(&w.m, 1);
     let making = w.m.snapshot().room(Size::G2).why == Some("making-room");
-    (making, offer(&w, &alone_set(), Size::G6, Reach::Alone) == 1)
+    (
+        making,
+        offer(&w, &alone_set(), Size::G6, Reach::Alone) == 1,
+        offer(&w, &pool_set(), Size::G6, Reach::Pool) == 1,
+    )
 }
 
 #[tokio::test]
-async fn room_made_for_a_size_follows_the_last_of_its_jobs_github_took_back() {
-    assert_eq!(
-        two_jobs_of_one_size_taken_back(Reach::Pool, Reach::Alone).await,
-        (true, true),
-        "the last job gone was of a set only hosts like this serve: room and its place are kept"
-    );
-    assert_eq!(
-        two_jobs_of_one_size_taken_back(Reach::Alone, Reach::Pool).await,
-        (false, false),
-        "the last job gone was a pool job: a host of the pool may run it"
-    );
+async fn room_made_for_a_size_is_kept_while_a_job_only_hosts_like_this_serve_was_taken_back_and_never_for_pool_jobs_alone()
+ {
+    for together in [false, true] {
+        for (first, second) in [
+            (Reach::Pool, Reach::Alone),
+            (Reach::Alone, Reach::Pool),
+            (Reach::Alone, Reach::Alone),
+        ] {
+            assert_eq!(
+                two_jobs_of_one_size_taken_back(first, second, together).await,
+                (true, true, false),
+                "{first:?} then {second:?}, together {together}: a job of a set only hosts like this serve went, as on \
+                 main; the pool set's poll gets no place"
+            );
+        }
+        assert_eq!(
+            two_jobs_of_one_size_taken_back(Reach::Pool, Reach::Pool, together).await,
+            (false, false, false),
+            "two pool jobs, together {together}: a host of the pool may run them"
+        );
+    }
 }
 
 /// The mini with a cf-4g machine of 2 vCPUs running, its job holding 4109 MiB: a cf-6g one of 4 fits beside it by

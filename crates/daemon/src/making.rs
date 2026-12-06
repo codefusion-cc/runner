@@ -57,8 +57,9 @@ struct Room {
     empty: Option<Millis>,
     /// Made because the size was passed for [`PASSED_LIMIT`]: it lasts past the hold, until one starts.
     again: bool,
-    /// Whether the job it was last made for is one a headless host could run too ([`Waiting::pool`]): once GitHub
-    /// took it back, a host that decides alone gives the room up at once, unless the console names the size.
+    /// Whether every job of the size it was made for is one a headless host could run too ([`Waiting::pool`]): once
+    /// GitHub took them back, a host that decides alone gives the room up at once, unless the console names the size.
+    /// One job of a set only hosts like it serve keeps the room as for any job GitHub took back.
     pool: bool,
 }
 
@@ -160,9 +161,11 @@ impl Making {
                     Some(_) => None,
                     None => room.alone.or(Some(now.elapsed)),
                 };
-                if let Some(waiter) = waiter {
-                    room.pool = waiter.pool;
-                }
+                room.pool &= status
+                    .waiting
+                    .iter()
+                    .filter(|waiter| waiter.size == size)
+                    .all(|waiter| waiter.pool);
                 room.empty = if short && status.slots.is_empty() {
                     room.empty.or(Some(now.elapsed))
                 } else {
@@ -251,7 +254,11 @@ impl Making {
                         alone: None,
                         empty: None,
                         again,
-                        pool: waiter.pool,
+                        pool: status
+                            .waiting
+                            .iter()
+                            .filter(|other| other.size == waiter.size)
+                            .all(|other| other.pool),
                     });
                 }
             }
