@@ -99,6 +99,19 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   place is a Mac's own call only for a scale set no other kind of host serves (a host label such as `cf-macos`): a
   place for a job a Linux host of the pool could run now would win it from that host, so such a set gets one only for
   the size the console names, as on a headless host, and room made for its job ends once GitHub takes the job back.
+- A deploy on a host the queue keeps full needs a place, not room. As a machine's job ends, GitHub looks at its queue
+  and hands that machine's own scale set its next job against the polls that still counted the ended one (inferred:
+  the end is among the looks above, and the smaller room of the last two polls is read). The deploy set's poll can show
+  the room only after that, so with jobs of the same set queued a deploy waiting at GitHub never gets in, however long
+  (previews waited 8 to 15 minutes on 2026-12-05, a set with 20 jobs and more queued). So the console names a deploy
+  size (`makeRoomFor`: `cf-deploy` or `cf-deploy-4g`) to one host, and that host's deploy set offers a place in line
+  whatever sizes the host runs, also when the host overcommits its CPUs and only the vCPUs our machines book keep the
+  deploy out (not cores busy with other work or machines waiting for them). GitHub hands
+  the deploy there at its next look; it goes first in line (`Budget::line`), and the room the next machine
+  leaves is its own while the job GitHub hands that machine's set waits behind it. One place at a time: none while a
+  deploy of the size waits there. No room is made for a deploy, so a place no job comes to, a name taken back and a
+  take-back hold nothing back; a deploy already in line stays first when the name goes, and one GitHub takes back after
+  five minutes is handed to the same place at once if its set still offers it (J2).
 - A message lost with a session cannot be asked for again. The Runner asks the REST view of each Actions runner it
   believes awaits a job before a session opens (`reconcile`), and before it removes the registration of a machine
   that ended unheard (`Service::sweep`). A removal's own answer is evidence too: 204 only for a registration that held

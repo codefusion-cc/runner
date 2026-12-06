@@ -10555,3 +10555,348 @@ async fn of_two_hosts_that_see_one_held_group_only_the_one_the_console_names_sta
         own_runners(&rig)
     );
 }
+
+// ---- a place in line for a deploy the console names, against GitHub's rules as the fake keeps them ----
+//
+// The incident of 2026-12-05: previews waited 8 to 15 minutes while the hosts were full and the monorepo's cf-4g set had
+// 20 jobs and more queued. As a machine's job ends GitHub hands the next job of that machine's own scale set, against
+// polls that still counted the ended job (inferred, `docs/github-protocol.md`; the fake does so), so a deploy waiting at
+// GitHub never got the room. The console names the deploy's size to one host, which offers its set a place in line
+// whatever sizes it runs; once GitHub hands the deploy there, it goes first for the next room any machine frees.
+
+const CF4G: &[&str] = &["self-hosted", "cf-4g"];
+const DEPLOY_4G: &[&str] = &["cf-deploy-4g"];
+const CF4G_WORKFLOW: &str = "on: push\njobs:\n  build:\n    runs-on: [self-hosted, cf-4g]\n    steps: []\n";
+
+/// A headless host of the Google hosts' size, 15.6 GB and 8 CPUs, at this CPU overcommit.
+fn google_host(overcommit: Option<u32>) -> Settings {
+    let settings = Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 15_600 * cf_budget::MIB,
+            cores: 8,
+        },
+        8,
+    );
+    match overcommit {
+        None => settings,
+        Some(percent) => settings
+            .limited(&cf_budget::Limits {
+                cpu_overcommit_percent: Some(percent),
+                ..cf_budget::Limits::default()
+            })
+            .expect("a headless host may overcommit"),
+    }
+}
+
+/// A headless host at 200% with 64 GB and 4 cores: full by its CPUs long before its memory.
+fn few_cores() -> Settings {
+    Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 64 * GIB,
+            cores: 4,
+        },
+        4,
+    )
+    .limited(&cf_budget::Limits {
+        cpu_overcommit_percent: Some(200),
+        ..cf_budget::Limits::default()
+    })
+    .expect("a headless host may overcommit")
+}
+
+/// A full host: `machines` cf-4g jobs of the one set run, two more of it and a cf-deploy-4g are queued, and GitHub
+/// holds all three.
+struct Full {
+    rig: Rig,
+    running: Vec<String>,
+    next: Vec<i64>,
+    deploy: i64,
+}
+
+/// [`Full`] on a host of `settings`. Its cores report idle while it fills, then `busy`.
+async fn full_with_a_deploy_queued(settings: Settings, machines: usize, busy: u32) -> Full {
+    let mut rig = Rig::with_settings(settings).await;
+    rig.machines.with_host(|host| {
+        host.set(|r| {
+            r.cpu_busy_percent = Some(0);
+            r.available_bytes = r.available_bytes.max(60 * GIB);
+        })
+    });
+    rig.github.set_workflow(REPO, "ci.yml", CF4G_WORKFLOW);
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    let mut running = Vec::new();
+    for k in 0..machines {
+        rig.settles("the cf-4g set offers room", || {
+            rig.github.offers_room_to(REPO, CF4G)
+        })
+        .await;
+        let before = rig.standing();
+        rig.github.queue_job(REPO, CF4G, &format!("build {k}"));
+        rig.settles("a machine for it", || rig.standing().len() > before.len())
+            .await;
+        let runner = rig
+            .standing()
+            .into_iter()
+            .find(|runner| !before.contains(runner))
+            .expect("runner");
+        rig.github.start_job(&runner);
+        running.push(runner);
+    }
+    rig.machines
+        .with_host(|host| host.set(|r| r.cpu_busy_percent = Some(busy)));
+    rig.settles("full, and no poll offers room", || {
+        rig.machines.room_now() == Some(false) && !rig.github.offers_room(REPO)
+    })
+    .await;
+    let next = vec![
+        rig.github.queue_job(REPO, CF4G, "next"),
+        rig.github.queue_job(REPO, CF4G, "after"),
+    ];
+    let deploy = rig.github.queue_job(REPO, DEPLOY_4G, "preview");
+    rig.github.github_looks();
+    for job in next.iter().chain([&deploy]) {
+        assert_eq!(rig.github.job_state(*job), Some(JobState::Available));
+    }
+    Full {
+        rig,
+        running,
+        next,
+        deploy,
+    }
+}
+
+impl Full {
+    /// The console names `size` to this host, or none, and the host has read it.
+    async fn named(&self, size: Option<&str>) {
+        self.rig.console.make_room_for(size);
+        answered_since(&self.rig, MACHINE).await;
+    }
+
+    /// Named, the deploy set's polls offer a place; GitHub's next look hands the deploy there, where it waits first in
+    /// line.
+    async fn deploy_waits_here(&self) {
+        let rig = &self.rig;
+        rig.settles("the deploy set offers its place", || {
+            rig.github.offers_room_to(REPO, DEPLOY_4G)
+        })
+        .await;
+        rig.github.github_looks();
+        assert!(
+            matches!(rig.github.job_state(self.deploy), Some(JobState::Acquired(_))),
+            "{:?}",
+            rig.github.job_state(self.deploy)
+        );
+        self.first_in_line().await;
+        for job in &self.next {
+            assert_eq!(
+                rig.github.job_state(*job),
+                Some(JobState::Available),
+                "no cf-4g job handed"
+            );
+        }
+    }
+
+    async fn first_in_line(&self) {
+        self.rig
+            .settles("the deploy waits first in line", || {
+                let snapshot = self.rig.machines.snapshot();
+                snapshot.line.first().is_some_and(|job| job.size == Size::Deploy4)
+            })
+            .await;
+    }
+
+    /// The first machine's cf-4g job ends: GitHub hands its set the next one at once. Says the Actions runner of the
+    /// machine that starts in the room it leaves, with its job started.
+    async fn one_ends(&self, busy_after: Option<u32>) -> String {
+        let rig = &self.rig;
+        let before = rig.standing();
+        rig.finish(&self.running[0], "succeeded");
+        assert!(
+            matches!(rig.github.job_state(self.next[0]), Some(JobState::Acquired(_))),
+            "GitHub hands the ended machine's set its next job: {:?}",
+            rig.github.job_state(self.next[0])
+        );
+        if let Some(busy) = busy_after {
+            rig.machines
+                .with_host(|host| host.set(|r| r.cpu_busy_percent = Some(busy)));
+        }
+        rig.settles("a machine in the room it left", || {
+            rig.standing().iter().any(|runner| !before.contains(runner))
+        })
+        .await;
+        let runner = rig
+            .standing()
+            .into_iter()
+            .find(|runner| !before.contains(runner))
+            .expect("runner");
+        rig.github.start_job(&runner);
+        runner
+    }
+}
+
+// added: the fix, on a host that does not overcommit, and on one at 200% full by memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_named_deploy_takes_the_room_a_machine_leaves_before_its_sets_next_job() {
+    for overcommit in [None, Some(200)] {
+        let full = full_with_a_deploy_queued(google_host(overcommit), 3, 0).await;
+        assert_eq!(
+            full.rig.machines.snapshot().room(Size::Deploy4).why,
+            Some("full"),
+            "{overcommit:?}"
+        );
+        full.named(Some("cf-deploy-4g")).await;
+        full.deploy_waits_here().await;
+        assert_eq!(
+            full.rig.machines.snapshot().reason,
+            "assigned-first",
+            "{overcommit:?}"
+        );
+        let runner = full.one_ends(None).await;
+        assert_eq!(
+            full.rig.github.job_state(full.deploy),
+            Some(JobState::Running(runner)),
+            "{overcommit:?}"
+        );
+        assert!(
+            matches!(
+                full.rig.github.job_state(full.next[0]),
+                Some(JobState::Acquired(_))
+            ),
+            "its set's next job waits"
+        );
+        assert_eq!(full.rig.github.job_state(full.next[1]), Some(JobState::Available));
+    }
+}
+
+// added: the control, the incident: with no name the deploy stays at GitHub and the room goes to the job GitHub hands
+// the ended machine's set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_name_the_deploy_stays_at_github_and_the_room_goes_to_the_ended_machines_set() {
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    answered_since(&full.rig, MACHINE).await;
+    assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G));
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.next[0]),
+        Some(JobState::Running(runner))
+    );
+    full.rig.github.github_looks();
+    assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
+}
+
+// added: GitHub takes the deploy back after five minutes and, at the same look, hands it to the place its set still
+// offers: it waits first in line again and takes the next room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_taken_back_is_handed_to_its_place_again_and_takes_the_next_room() {
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    full.named(Some("cf-deploy-4g")).await;
+    full.deploy_waits_here().await;
+    let handed = full.rig.github.assignments();
+    // The take-back is a look at the queue: the deploy set's last polls still counted the job, so the room they
+    // offered goes to it again at once (J2).
+    full.rig
+        .github
+        .pass(cf_fake_github::TAKE_BACK_AFTER + Duration::from_secs(1));
+    assert_eq!(full.rig.github.assignments(), handed + 1, "handed out again");
+    assert!(matches!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Acquired(_))
+    ));
+    full.first_in_line().await;
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Running(runner))
+    );
+}
+
+// added: the console takes the name back. While only the place stood, it goes, and GitHub keeps the deploy; once the
+// deploy waits here, it stays first in line and takes the next room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_name_taken_back_ends_the_place_but_not_the_deploy_already_here() {
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    full.named(Some("cf-deploy-4g")).await;
+    full.rig
+        .settles("the deploy set offers its place", || {
+            full.rig.github.offers_room_to(REPO, DEPLOY_4G)
+        })
+        .await;
+    full.named(None).await;
+    full.rig
+        .settles("the place is gone", || {
+            !full.rig.github.offers_room_to(REPO, DEPLOY_4G)
+        })
+        .await;
+    full.rig.github.github_looks();
+    assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.next[0]),
+        Some(JobState::Running(runner)),
+        "a place no job came to cost nothing"
+    );
+
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    full.named(Some("cf-deploy-4g")).await;
+    full.deploy_waits_here().await;
+    full.named(None).await;
+    full.first_in_line().await;
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Running(runner))
+    );
+}
+
+// added: on a host at 200% full by the vCPUs its machines book, its memory free and its cores idle, the named deploy
+// gets its place, waits first in line, and takes the vCPUs the next machine to end gives back, before the job GitHub
+// hands that machine's set. Unnamed, it stays at GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_host_full_by_booked_vcpus_alone_the_named_deploy_gets_its_place_and_the_next_cores() {
+    let full = full_with_a_deploy_queued(few_cores(), 4, 0).await;
+    assert_eq!(full.rig.machines.snapshot().room(Size::Deploy4).why, Some("cpus"));
+    answered_since(&full.rig, MACHINE).await;
+    assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G), "unnamed");
+    full.named(Some("cf-deploy-4g")).await;
+    full.deploy_waits_here().await;
+    assert_eq!(
+        full.rig.machines.snapshot().room(Size::G4).why,
+        Some("cpus"),
+        "lacking only CPUs it holds nobody back: nothing else fits either"
+    );
+    // The vCPUs one machine gives back carry one more: the deploy's, so its set's next job keeps waiting.
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Running(runner))
+    );
+    assert!(
+        matches!(
+            full.rig.github.job_state(full.next[0]),
+            Some(JobState::Acquired(_))
+        ),
+        "its set's next job waits"
+    );
+}
+
+// added: the control: the same host short only of cores to spare, its vCPUs not all booked, offers the named deploy
+// no place, as before: busy cores need not come back as our machines end. The deploy stays at GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_host_short_only_of_busy_cores_the_named_deploy_stays_at_github() {
+    let full = full_with_a_deploy_queued(few_cores(), 2, 100).await;
+    assert_eq!(
+        full.rig.machines.snapshot().room(Size::Deploy4).why,
+        Some("cpus-busy")
+    );
+    full.named(Some("cf-deploy-4g")).await;
+    // A place would show within a few of the Runner's rounds, as it does on the host full by booked vCPUs.
+    let from = full.rig.rounds();
+    full.rig
+        .settles("30 rounds", || full.rig.rounds() >= from + 30)
+        .await;
+    assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G));
+    full.rig.github.github_looks();
+    assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
+}
