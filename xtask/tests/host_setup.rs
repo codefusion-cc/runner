@@ -1119,6 +1119,8 @@ enum Download {
     Stall(usize),
     /// This status and no file.
     Status(u16),
+    /// A redirect to storage that does not answer, as GitHub's downloads redirect to theirs.
+    RedirectNowhere,
 }
 
 /// A request for a file of a release: the file and the `Range` it asked for.
@@ -1214,6 +1216,7 @@ fn answer(file: &str, range: Option<&str>, ranges: bool, step: Download) -> Repl
         },
         Download::Stall(sent) => Reply::Stalled { body, sent },
         Download::Status(status) => Reply::empty(status),
+        Download::RedirectNowhere => Reply::empty(302).with_header("location", "http://127.0.0.1:1/nowhere"),
     }
 }
 
@@ -1449,5 +1452,28 @@ fn a_stalled_download_is_given_up_and_goes_on() {
     assert_eq!(
         release.ranges("rootfs.erofs.000"),
         [None, Some("bytes=100000-".to_string())]
+    );
+}
+
+/// GitHub's downloads redirect to its storage: storage that does not answer is tried again, not taken for the redirect's
+/// own answer, which curl still reports as its status.
+#[test]
+fn storage_that_does_not_answer_after_a_redirect_is_tried_again() {
+    let release = release(
+        true,
+        &[(
+            "rootfs.erofs.000",
+            vec![Download::RedirectNowhere, Download::Serve],
+        )],
+    );
+    let (out, _, folder) = fetch_files(&release.server.url(), &[NO_PAUSE]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "install\n");
+    assert_all_whole(&folder);
+    assert_eq!(release.ranges("rootfs.erofs.000"), [None, None]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("rootfs.erofs.000: curl failed with status 7, trying again in 0s"),
+        "{said}"
     );
 }

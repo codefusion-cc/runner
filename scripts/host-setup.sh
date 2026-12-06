@@ -278,11 +278,13 @@ fetch() {
       # The server sent the whole file for a range (curl keeps none of it): the next try takes it whole.
       rm -f -- "$file"
       why="the server sent no rest of the file"
-    elif [[ $code =~ ^[1-9] && ! $code =~ ^(2..|408|429|5..)$ ]]; then
+    elif ((status == 22)) && [[ ! $code =~ ^(408|429|5..)$ ]]; then
+      # Only curl's 22 is the server's answer: after a redirect, %{http_code} is still the redirect's when the place it
+      # leads to does not answer.
       echo "host-setup: $step: no download of $file from $url: the server answered $code" >&2
       rm -f -- "$file"
       return 1
-    elif [[ $code =~ ^[1-9] && ! $code =~ ^2 ]]; then
+    elif ((status == 22)); then
       why="the server answered $code"
     else
       why="curl failed with status $status"
