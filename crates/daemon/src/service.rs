@@ -2186,7 +2186,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     /// Finds the jobs GitHub holds back from this host's scale sets while they have room ([`crate::held`]), keeps
     /// them for the report, retires the Actions runners of their own that have nothing left to take, and gives
-    /// each scale set with held jobs one of its own when a slot of its size is free. A paused host (the console's
+    /// each scale set with held jobs the console's word lets this host chase ([`Chasing`]) one of its own when a
+    /// slot of its size is free. A paused host (the console's
     /// pause is [`Machines::pause`]) and a full one give no slot, so they start none.
     async fn held_jobs(&self, queued: &QueuedNow) {
         let shared = &self.shared;
