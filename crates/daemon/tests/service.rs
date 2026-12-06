@@ -10850,42 +10850,53 @@ async fn the_name_taken_back_ends_the_place_but_not_the_deploy_already_here() {
     );
 }
 
-// added: on a host at 200% full by its CPUs alone, its memory free, the named deploy gets its place, waits first in
-// line while the cores are busy, and starts once a machine ends and the cores come back. Unnamed, it stays at GitHub.
+// added: on a host at 200% full by the vCPUs its machines book, its memory free and its cores idle, the named deploy
+// gets its place, waits first in line, and takes the vCPUs the next machine to end gives back, before the job GitHub
+// hands that machine's set. Unnamed, it stays at GitHub.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_a_host_full_by_cpus_alone_the_named_deploy_gets_its_place_and_the_next_cores() {
-    let full = full_with_a_deploy_queued(few_cores(), 2, 100).await;
-    assert_eq!(
-        full.rig.machines.snapshot().room(Size::Deploy4).why,
-        Some("cpus-busy")
-    );
+async fn on_a_host_full_by_booked_vcpus_alone_the_named_deploy_gets_its_place_and_the_next_cores() {
+    let full = full_with_a_deploy_queued(few_cores(), 4, 0).await;
+    assert_eq!(full.rig.machines.snapshot().room(Size::Deploy4).why, Some("cpus"));
     answered_since(&full.rig, MACHINE).await;
     assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G), "unnamed");
     full.named(Some("cf-deploy-4g")).await;
     full.deploy_waits_here().await;
     assert_eq!(
         full.rig.machines.snapshot().room(Size::G4).why,
-        Some("cpus-busy"),
+        Some("cpus"),
         "lacking only CPUs it holds nobody back: nothing else fits either"
     );
-    // Once the cores come back the room may carry both: the deploy's machine starts, whichever stands first.
-    let first = full.one_ends(Some(10)).await;
-    let mut started = vec![first];
-    for _ in 0..400 {
-        if matches!(full.rig.github.job_state(full.deploy), Some(JobState::Running(_))) {
-            break;
-        }
-        for runner in full.rig.standing() {
-            if !started.contains(&runner) && !full.running.contains(&runner) {
-                full.rig.github.start_job(&runner);
-                started.push(runner);
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        matches!(full.rig.github.job_state(full.deploy), Some(JobState::Running(_))),
-        "{:?}",
-        full.rig.github.jobs()
+    // The vCPUs one machine gives back carry one more: the deploy's, so its set's next job keeps waiting.
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Running(runner))
     );
+    assert!(
+        matches!(
+            full.rig.github.job_state(full.next[0]),
+            Some(JobState::Acquired(_))
+        ),
+        "its set's next job waits"
+    );
+}
+
+// added: the control: the same host short only of cores to spare, its vCPUs not all booked, offers the named deploy
+// no place, as before: busy cores need not come back as our machines end. The deploy stays at GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_host_short_only_of_busy_cores_the_named_deploy_stays_at_github() {
+    let full = full_with_a_deploy_queued(few_cores(), 2, 100).await;
+    assert_eq!(
+        full.rig.machines.snapshot().room(Size::Deploy4).why,
+        Some("cpus-busy")
+    );
+    full.named(Some("cf-deploy-4g")).await;
+    // A place would show within a few of the Runner's rounds, as it does on the host full by booked vCPUs.
+    let from = full.rig.rounds();
+    full.rig
+        .settles("30 rounds", || full.rig.rounds() >= from + 30)
+        .await;
+    assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G));
+    full.rig.github.github_looks();
+    assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
 }

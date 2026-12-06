@@ -1866,8 +1866,8 @@ async fn the_name_taken_back_ends_the_place_but_not_the_deploy_already_in_line()
 }
 
 /// A headless host at 200% CPU overcommit with plenty of memory and few cores, as the Google hosts can be: four
-/// cores, two cf-4g machines, and its cores as busy as `busy`.
-async fn overcommitted_by_cpus(busy: u32) -> (World, Vec<String>) {
+/// cores, so many cf-4g machines, and its cores as busy as `busy`. Four book all the vCPUs the host allows.
+async fn overcommitted_by_cpus(machines: usize, busy: u32) -> (World, Vec<String>) {
     let settings = cf_budget::Settings::for_headless(
         cf_budget::HostFacts {
             total_bytes: 64 * GIB,
@@ -1882,9 +1882,16 @@ async fn overcommitted_by_cpus(busy: u32) -> (World, Vec<String>) {
     .expect("settings");
     assert!(settings.overcommits());
     let mut w = World::on(settings);
-    w.m.with_host(|host| host.set(|r| r.available_bytes = 60 * GIB));
+    w.m.with_host(|host| {
+        host.set(|r| {
+            r.available_bytes = 60 * GIB;
+            r.cpu_busy_percent = Some(0);
+        })
+    });
     let mut runners = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..machines {
+        // Past the CPUs, a start waits for the last one to show in how busy the cores are.
+        pass(&w.m, 120);
         runners.push(w.running_sized(Size::G4).await);
     }
     w.m.with_host(|host| host.set(|r| r.cpu_busy_percent = Some(busy)));
@@ -1923,14 +1930,15 @@ async fn on_a_host_that_overcommits_and_is_full_by_memory_the_named_deploy_takes
     w.m.withdraw(refill);
 }
 
-// added: on a host that overcommits its CPUs and is full by CPUs alone, its memory free, a named deploy gets its place
-// too: before, a deploy that lacked only CPUs got none there. Once here it waits first in line, past its hold, and
-// starts when the cores come back, before its set's next job.
+// added: on a host that overcommits its CPUs and is full by the vCPUs our machines book, its memory free and its
+// cores idle, a named deploy gets its place too: before, a deploy that lacked only CPUs got none there. Once here it
+// waits first in line, past its hold, and starts when a machine ends and gives its vCPUs back, before its set's next
+// job.
 #[tokio::test]
-async fn on_a_host_that_overcommits_and_is_full_by_cpus_alone_the_named_deploy_gets_its_place_and_the_cores()
-{
-    let (w, runners) = overcommitted_by_cpus(100).await;
-    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("cpus-busy"));
+async fn on_a_host_that_overcommits_and_is_full_by_booked_vcpus_the_named_deploy_gets_its_place_and_the_cores()
+ {
+    let (w, runners) = overcommitted_by_cpus(4, 0).await;
+    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("cpus"));
     assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "not named");
     w.m.make_room_for(Some(Size::Deploy4));
     assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true), "named");
@@ -1939,9 +1947,8 @@ async fn on_a_host_that_overcommits_and_is_full_by_cpus_alone_the_named_deploy_g
     assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "one place");
     let refill = assigned(&w, Size::G4);
     pass(&w.m, 60);
-    assert!(!w.m.ready(refill), "nothing passes it while the cores are busy");
+    assert!(!w.m.ready(refill), "nothing passes it while the vCPUs are booked");
     machine_ends(&w, &runners[0]);
-    w.m.with_host(|host| host.set(|r| r.cpu_busy_percent = Some(10)));
     let mut first = None;
     for second in 0..120 {
         pass(&w.m, 1);
@@ -1959,6 +1966,25 @@ async fn on_a_host_that_overcommits_and_is_full_by_cpus_alone_the_named_deploy_g
     }
     assert_eq!(first.map(|(who, _)| who), Some("deploy"), "{first:?}");
     w.m.withdraw(refill);
+}
+
+// added: the same host short only of cores to spare, its vCPUs not all booked, offers a named deploy no place: cores
+// busy with what else runs need not come back as our machines end. As before this change.
+#[tokio::test]
+async fn on_a_host_that_overcommits_and_is_short_only_of_busy_cores_a_named_deploy_gets_no_place() {
+    let (w, _) = overcommitted_by_cpus(2, 100).await;
+    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("cpus-busy"));
+    w.m.make_room_for(Some(Size::Deploy4));
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
+    for _ in 0..15 * 60 {
+        pass(&w.m, 1);
+    }
+    assert_eq!(
+        deploy_offer(&w, Size::Deploy4),
+        (0, false),
+        "past STARVED_AFTER too"
+    );
+    assert!(w.m.snapshot().line.is_empty());
 }
 
 // added: a Mac the console names a deploy size for, which it never does, does what a headless host does for a scale
@@ -1984,6 +2010,59 @@ async fn a_mac_named_a_deploy_size_does_as_a_headless_host_and_holds_nothing_onc
     assert!(log.lines("smaller ones keep taking").is_empty());
 }
 
+/// A host of one kind, full for a deploy of `size`: with no deploy named, so many cf-4g machines that no more fits,
+/// then machines of the deploy's size until it fits no more. Kind 0 is a headless host of the Google hosts' size, 1
+/// the same at 200% CPU overcommit with its cores idle, both full by memory; 2 the Mac mini, full by its vCPUs; 3 a
+/// headless host at 200% with few cores, idle, and its memory free, full by booked vCPUs. Says the host and its
+/// machines.
+async fn full_for_a_deploy(kind: usize, size: Size) -> (World, Vec<(String, Size)>) {
+    let settings = match kind {
+        0 => gcp_settings(),
+        1 => gcp_settings()
+            .limited(&cf_budget::Limits {
+                cpu_overcommit_percent: Some(200),
+                ..cf_budget::Limits::default()
+            })
+            .expect("settings"),
+        2 => holding(120),
+        _ => cf_budget::Settings::for_headless(
+            cf_budget::HostFacts {
+                total_bytes: 64 * GIB,
+                cores: 4,
+            },
+            4,
+        )
+        .limited(&cf_budget::Limits {
+            cpu_overcommit_percent: Some(200),
+            ..cf_budget::Limits::default()
+        })
+        .expect("settings"),
+    };
+    let few_cores = kind == 3;
+    let mut w = World::on(settings);
+    w.m.with_host(|host| {
+        host.set(|r| {
+            r.cpu_busy_percent = Some(0);
+            if few_cores {
+                r.available_bytes = 60 * GIB;
+            }
+        })
+    });
+    let mut running = Vec::new();
+    for machine in [Size::G4, size] {
+        for _ in 0..8 {
+            pass(&w.m, 120);
+            if w.m.snapshot().room(machine).why.is_some() {
+                break;
+            }
+            running.push((w.running_sized(machine).await, machine));
+        }
+    }
+    pass(&w.m, 1);
+    assert!(w.m.snapshot().room(size).why.is_some(), "full: {running:?}");
+    (w, running)
+}
+
 #[derive(Clone, Debug)]
 enum DeployStep {
     /// Time passes, a look each second.
@@ -1992,7 +2071,7 @@ enum DeployStep {
     Deploy,
     /// GitHub takes the deploy that waits back.
     TakeBack,
-    /// The machine at this place, counted round, ends; GitHub hands its set the next cf-4g job.
+    /// The machine at this place, counted round, ends; GitHub hands the cf-4g set its next job.
     End(usize),
     /// The console names a cf-deploy-4g, a cf-deploy, or nothing.
     Name(Option<Size>),
@@ -2011,30 +2090,27 @@ fn deploy_step() -> impl Strategy<Value = DeployStep> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
-    /// Whatever the looks, ends, names and take-backs, a host that has no deploy assigned and no deploy size named
-    /// offers no place for one and holds nothing back for one; it has one deploy in line at most; and a deploy in line
-    /// takes the first room that frees.
+    /// Whatever the host, headless or a Mac, overcommitting or not, full by memory or by vCPUs, the deploy size, and the looks, ends, names and
+    /// take-backs, a host that has no deploy assigned and no deploy size named offers no place for one and holds
+    /// nothing back for one; it has one deploy in line at most; and a deploy in line takes the first room that frees.
     #[test]
     fn a_host_is_never_held_for_a_deploy_once_none_is_here_and_none_named(
+        host in 0usize..4,
+        size in prop::sample::select(Size::DEPLOY.to_vec()),
         steps in prop::collection::vec(deploy_step(), 1..40),
     ) {
         runtime().block_on(async {
-            let mut w = World::on(gcp_settings());
-            let mut running: Vec<(String, Size)> = Vec::new();
-            for _ in 0..3 {
-                running.push((w.running_sized(Size::G4).await, Size::G4));
-            }
-            pass(&w.m, 1);
-            let mut named = None;
+            let (mut w, mut running) = full_for_a_deploy(host, size).await;
+                        let mut named = None;
             let mut deploy: Option<Ticket> = None;
             for (at, step) in steps.iter().enumerate() {
                 match *step {
                     DeployStep::Pass(seconds) => pass(&w.m, seconds),
                     DeployStep::Deploy => {
-                        if deploy.is_none() && deploy_offer(&w, Size::Deploy4).0 > 0 {
-                            match w.m.claim_in_turn(Size::Deploy4, None, turn_of(Reach::Pool)) {
+                        if deploy.is_none() && deploy_offer(&w, size).0 > 0 {
+                            match w.m.claim_in_turn(size, None, turn_of(Reach::Pool)) {
                                 Claim::Start(ticket) => {
-                                    running.push((support::world::begin(&mut w, ticket, Size::Deploy4).await, Size::Deploy4));
+                                    running.push((support::world::begin(&mut w, ticket, size).await, size));
                                 }
                                 Claim::Waits { ticket, .. } => deploy = Some(ticket),
                                 Claim::Never(why) => prop_assert!(false, "step {}: never: {}", at, why),
@@ -2050,7 +2126,7 @@ proptest! {
                     DeployStep::End(index) if !running.is_empty() => {
                         let (runner, _) = running.remove(index % running.len());
                         machine_ends(&w, &runner);
-                        // Every machine here is of 4 GB: the room one leaves is the deploy's.
+                        // Every machine here is the deploy's size or larger: the room one leaves is the deploy's.
                         if let Some(ticket) = deploy {
                             prop_assert!(w.m.ready(ticket), "step {}: the deploy did not get the room", at);
                         }
@@ -2058,7 +2134,7 @@ proptest! {
                             && w.m.ready(ticket)
                         {
                             deploy = None;
-                            running.push((support::world::begin(&mut w, ticket, Size::Deploy4).await, Size::Deploy4));
+                            running.push((support::world::begin(&mut w, ticket, size).await, size));
                         }
                         // GitHub hands the ended machine's set its next job: it starts if nothing goes before it.
                         match w.m.claim_in_turn(Size::G4, None, turn_of(Reach::Pool)) {
@@ -2069,9 +2145,9 @@ proptest! {
                         }
                     }
                     DeployStep::End(_) => {}
-                    DeployStep::Name(size) => {
-                        named = size;
-                        w.m.make_room_for(size);
+                    DeployStep::Name(name) => {
+                        named = name;
+                        w.m.make_room_for(name);
                     }
                 }
                 pass(&w.m, 1);
@@ -2088,12 +2164,12 @@ proptest! {
                     prop_assert!(snapshot.line.is_empty(), "step {}", at);
                     prop_assert_ne!(snapshot.reason.as_str(), "assigned-first", "step {}", at);
                     if named.is_none() {
-                        for size in Size::DEPLOY {
-                            prop_assert_eq!(deploy_offer(&w, size).1, false, "step {}: {:?}", at, size);
+                        for every in Size::DEPLOY {
+                            prop_assert_eq!(deploy_offer(&w, every).1, false, "step {}: {:?}", at, every);
                         }
                     }
                 } else {
-                    prop_assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "step {}: one place", at);
+                    prop_assert_eq!(deploy_offer(&w, size), (0, false), "step {}: one place", at);
                 }
             }
             if let Some(ticket) = deploy {

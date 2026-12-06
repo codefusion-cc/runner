@@ -23,12 +23,16 @@
 //! hands the room a machine leaves to the next job of that machine's own scale set as the job ends, before a deploy
 //! set's poll can show it, so on a host the queue keeps full a deploy waiting at GitHub never gets in. So a deploy size
 //! gets its place in line whatever sizes the host runs, one at a time, and on a host that overcommits its CPUs also
-//! when it lacks only CPUs; on a headless host, as for any size, only when the console names it.
+//! when only the vCPUs our machines book keep it out; on a headless host, as for any size, only when the console names
+//! it.
 //!
 //! A Mac decides alone only for the scale sets no headless host serves ([`Reach::Alone`]: a host label such as
 //! `cf-macos`, or macOS machines). The others' jobs ([`Reach::Pool`]) a host of the pool may run at once, so for them
 //! a Mac is one of the pool: their polls get a place only for the size the console names, and room made for one of
-//! their jobs that cannot start lasts while GitHub leaves it here, never after GitHub took it back.
+//! their jobs that cannot start lasts while GitHub leaves it here, never after GitHub took it back. Room made for
+//! another size, such as a cf-6g behind a deploy that waits ([`Making::check`] passes over deploys), withholds a named
+//! deploy size's place for as long as it is made, 2 minutes or 30 when made again; the deploy already waiting is
+//! unhurt, and the console names no size to a Mac today.
 
 use cf_budget::{Budget, Millis, Now, Refusal, Settings, Size, Status, Waiting};
 
@@ -324,15 +328,19 @@ impl Making {
         // found none for as long itself.
         let starved = ((settings.headless || reach.pool()) && self.named == Some(size))
             || self.starved[size.index()].is_some_and(|since| now.elapsed.since(since) >= STARVED_AFTER);
-        // A deploy that lacks only CPUs gets its place on a host that overcommits them too: the CPUs our machines
-        // book or keep busy come back as they end, and once here it goes first in line for them.
-        let held = held_back(settings, Some(why)) || (size.is_deploy() && why.lacks_cpus());
+        // A deploy kept out by the vCPUs our machines book gets its place on a host that overcommits its CPUs too:
+        // those come back as our machines end, and once here it goes first in line for them. Not one kept out by how
+        // busy the cores are or how long machines wait for them: our machines ending need not bring those back.
+        let held =
+            held_back(settings, Some(why)) || (size.is_deploy() && matches!(why, Refusal::Cpus { .. }));
         if !starved || self.rests(now) || !held || budget.slots() == 0 {
             return false;
         }
         let status = budget.status(now);
         // A deploy has one place at a time: one that waits here holds the host itself, with no room made for it
-        // ([`Making::check`]), and the next freed room is its own. Another job of the size goes to the next host.
+        // ([`Making::check`]), and the next freed room is its own. Another job of the size goes to the next host. The
+        // place is by size, across scale sets: a deploy of one repository that waits withholds it from another
+        // repository's deploy set of the same size, so deploys of one size get in one at a time on each host.
         if size.is_deploy() && status.waiting.iter().any(|waiter| waiter.size == size) {
             return false;
         }
@@ -442,4 +450,92 @@ pub fn theirs(settings: &Settings, status: &Status, size: Size) -> bool {
     without_machines
         // The machines kept for deploys stay kept when ours end: room made for a size only they keep out never comes.
         .is_some_and(|available| cf_budget::admit_alone(settings, &status.limits, available, size).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use cf_budget::{FakeHost, GIB, Host, HostFacts, Limits};
+
+    use super::*;
+
+    /// A headless host at 200% CPU overcommit with its memory free, four cores and four cf-4g machines: their vCPUs
+    /// book all the host allows, so a deploy is refused for booked vCPUs.
+    fn booked_full() -> (Budget, Now) {
+        let settings = Settings::for_headless(
+            HostFacts {
+                total_bytes: 64 * GIB,
+                cores: 4,
+            },
+            4,
+        )
+        .limited(&Limits {
+            cpu_overcommit_percent: Some(200),
+            ..Limits::default()
+        })
+        .expect("settings");
+        assert!(settings.overcommits());
+        let mut host = FakeHost::new(HostFacts {
+            total_bytes: 64 * GIB,
+            cores: 4,
+        });
+        host.set(|reading| reading.cpu_busy_percent = Some(0));
+        let mut budget = Budget::new(settings).expect("budget");
+        for _ in 0..4 {
+            budget.adopt(Size::G4);
+        }
+        // The host is calm once the machines' starts are a minute behind it.
+        for _ in 0..120 {
+            host.pass(Millis::secs(1));
+            budget.observe(host.now(), Some(host.read().expect("reading")));
+        }
+        let now = host.now();
+        assert!(
+            matches!(budget.fits(now, Size::Deploy4), Err(Refusal::Cpus { .. })),
+            "{:?}",
+            budget.fits(now, Size::Deploy4)
+        );
+        (budget, now)
+    }
+
+    // added: on a host that overcommits, only booked vCPUs earn a named deploy its place: busy cores, or machines that
+    // wait for them, need not come back as our machines end. The budget never refuses a deploy for the wait
+    // ([`cf_budget`] judges no deploy on it), so this asks the place directly.
+    #[test]
+    fn on_an_overcommitting_host_only_booked_vcpus_earn_a_named_deploy_its_place() {
+        let (budget, now) = booked_full();
+        let mut making = Making::default();
+        making.name(Some(Size::Deploy4));
+        for (why, place) in [
+            (Refusal::Cpus { cap: 8, committed: 8 }, true),
+            (
+                Refusal::CpusBusy {
+                    busy_percent: Some(100),
+                },
+                false,
+            ),
+            (Refusal::CpusBusy { busy_percent: None }, false),
+            (
+                Refusal::CpusWaiting {
+                    wait: 9000,
+                    limit_percent: 50,
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(
+                making.place(&budget, now, Size::Deploy4, why, Reach::Pool),
+                place,
+                "{why:?}"
+            );
+        }
+        // Not named, none of them does.
+        let making = Making::default();
+        assert!(!making.place(
+            &budget,
+            now,
+            Size::Deploy4,
+            Refusal::Cpus { cap: 8, committed: 8 },
+            Reach::Pool
+        ));
+    }
 }
