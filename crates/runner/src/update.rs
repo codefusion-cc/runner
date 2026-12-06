@@ -403,7 +403,7 @@ impl Installer {
                 let contract = Contract::read(&printed);
                 (printed, contract)
             }
-            Err(Failed::Said(said)) if said.starts_with(USAGE_SAID) => {
+            Err(Failed::Said(said)) if said.lines().any(|line| line.starts_with(USAGE_SAID)) => {
                 (asked(&["version"]).map_err(refused)?, None)
             }
             Err(failed) => return Err(refused(failed)),
@@ -585,7 +585,8 @@ pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<Stri
     run_within(command, limit).map_err(Failed::said)
 }
 
-/// What a build before `version --contract` writes first when asked it: its usage, after its name.
+/// How a line starts in which a build before `version --contract` answers it: its usage, after its name. A warning
+/// of its own may come before that line.
 const USAGE_SAID: &str = "codefusion-runner: usage: ";
 
 /// How a command run by [`run_within`] failed.
@@ -760,6 +761,15 @@ mod tests {
             (
                 format!(
                     "[ $# -gt 1 ] && {{ echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }}\necho \
+                     codefusion-runner 0.1.0+{SHORT}"
+                ),
+                None,
+            ),
+            // The same build on a host where it warns before anything else it says.
+            (
+                format!(
+                    "echo 'codefusion-runner: core dumps could not be turned off: Operation not permitted' >&2\n[ $# \
+                     -gt 1 ] && {{ echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }}\necho \
                      codefusion-runner 0.1.0+{SHORT}"
                 ),
                 None,
