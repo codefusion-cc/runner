@@ -183,6 +183,7 @@ dependencies = [
  "cf-lifecycle",
  "cf-scaleset",
  "cf-secret",
+ "cf-test-program",
  "cf-trusted",
  "cf-vmhost",
  "cf-vmm",
@@ -384,6 +385,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-test-program"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "cf-trusted"
 version = "0.1.0"
 dependencies = [
@@ -431,6 +439,7 @@ dependencies = [
  "cf-netlink",
  "cf-nft",
  "cf-secret",
+ "cf-test-program",
  "cf-vmhost",
  "cf-vmm",
  "libc",
@@ -502,6 +511,7 @@ dependencies = [
  "cf-image",
  "cf-scaleset",
  "cf-secret",
+ "cf-test-program",
  "cf-trusted",
  "cf-vmhost",
  "cf-vmm",
@@ -2414,6 +2424,7 @@ dependencies = [
  "cf-image",
  "cf-scaleset",
  "cf-secret",
+ "cf-test-program",
  "cf-vmm-ch",
  "ed25519-dalek",
  "flate2",

@@ -37,6 +37,7 @@ cf-host-linux = { path = "../host-linux" }
 
 [dev-dependencies]
 cf-secret = { path = "../secret", features = ["watch"] }
+cf-test-program = { path = "../test-program" }
 cf-fake-console = { path = "../fake-console" }
 cf-fake-github = { path = "../fake-github" }
 cf-harness = { path = "../harness" }

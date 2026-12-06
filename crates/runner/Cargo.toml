@@ -41,6 +41,7 @@ cf-host-linux = { path = "../host-linux" }
 cf-vmm-ch = { path = "../vmm-ch" }
 
 [dev-dependencies]
+cf-test-program = { path = "../test-program" }
 cf-budget = { path = "../budget" }
 cf-fake-github = { path = "../fake-github" }
 ed25519-dalek.workspace = true

@@ -864,10 +864,7 @@ mod tests {
 
     /// A program in place of the Runner's binary, as a vm-host that hangs before it wrote anything.
     fn hanging(folder: &Path) -> PathBuf {
-        let program = folder.join("vm-host");
-        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").expect("a program");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("a mode");
-        program
+        cf_test_program::program(folder.join("vm-host"), "#!/bin/sh\nexec sleep 60\n")
     }
 
     fn within(limit: Duration, mut holds: impl FnMut() -> bool) -> bool {
@@ -887,14 +884,11 @@ mod tests {
     #[test]
     fn a_scope_systemd_refuses_ends_the_job_with_systemds_words_in_its_log() {
         let folder = tempfile::tempdir().expect("folder");
-        let refuses = folder.path().join("systemd-run");
-        std::fs::write(
-            &refuses,
+        let refuses = cf_test_program::program(
+            folder.path().join("systemd-run"),
             "#!/bin/sh\necho 'Failed to start transient scope unit: Unit codefusion-runner-j1.scope already exists.' \
              >&2\nexit 1\n",
-        )
-        .expect("a program");
-        std::fs::set_permissions(&refuses, std::fs::Permissions::from_mode(0o755)).expect("a mode");
+        );
         let vms = VmHosts::new(hanging(folder.path()), folder.path().join("state")).in_scopes(&refuses);
         match vms.start(&request("j1")) {
             // systemd-run ended after the job was handed over: the next look sees a vm-host gone without a word.

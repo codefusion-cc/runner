@@ -452,9 +452,7 @@ mod tests {
     #[test]
     fn a_systemctl_that_never_answers_is_an_error_within_the_limit() {
         let folder = tempfile::tempdir().expect("folder");
-        let hangs = folder.path().join("systemctl");
-        std::fs::write(&hangs, "#!/bin/sh\nexec sleep 60\n").expect("a program");
-        std::fs::set_permissions(&hangs, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("mode");
+        let hangs = cf_test_program::program(folder.path().join("systemctl"), "#!/bin/sh\nexec sleep 60\n");
         let began = std::time::Instant::now();
         let error = run_systemctl(&hangs, &["stop", UNIT], Vec::new(), Duration::from_secs(1))
             .expect_err("it never answers");
@@ -463,9 +461,7 @@ mod tests {
             error.starts_with("systemctl --user stop codefusion-runner.service: took longer than"),
             "{error}"
         );
-        let says = folder.path().join("says");
-        std::fs::write(&says, "#!/bin/sh\necho \"$@\"\n").expect("a program");
-        std::fs::set_permissions(&says, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("mode");
+        let says = cf_test_program::program(folder.path().join("says"), "#!/bin/sh\necho \"$@\"\n");
         assert_eq!(
             run_systemctl(&says, &["is-active", UNIT], Vec::new(), Duration::from_secs(10)).as_deref(),
             Ok("--user is-active codefusion-runner.service")

@@ -34,6 +34,7 @@ cf-host-linux = { path = "../crates/host-linux" }
 cf-vmm-ch = { path = "../crates/vmm-ch" }
 
 [dev-dependencies]
+cf-test-program = { path = "../crates/test-program" }
 proptest.workspace = true
 tempfile.workspace = true
 
