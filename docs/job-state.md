@@ -65,11 +65,17 @@ for GitHub's word, `RESULT_WAIT`, is over for one nobody heard of a job on). Fou
   by these rules, not at once.
 
 - **A restart that waits.** While an update or new settings wait for the machines to end
-  (`Machines::hold_for_restart`), every idle machine asks at once, and one still booting at the first tick it is up.
-  No job comes to a host that takes none, and the restart waits for nothing else. A 204 stops it, and its end, which
-  no word of a job can follow, settles without `RESULT_WAIT`. A 422 means a job came in that moment: it runs, and the
-  restart waits for it. When the wait gives up, a machine already asking keeps asking, and the others wait out their
-  idle limit again.
+  (`Machines::hold_for_restart`), a machine idle `IDLE_GRACE` or more after its Actions runner started asks, at
+  once or at the first tick it gets there, measured as for a surplus (`Runner::idle_past_grace`). The host takes no
+  new job, but a job GitHub handed its scale sets before the hold may still come: a machine that boots for it gets the
+  grace to take it. An adopted machine counts from its first start and is retired too, since nothing else ends it
+  before its idle limit. A 204 stops it. A 422 means a job came in that moment: it runs, and the restart waits for
+  it. When the wait gives up, a machine already asking keeps asking, and the others wait out their idle limit again.
+
+  Its end settles without `RESULT_WAIT`. That wait is for a late word of a job that would make a `no-job` end
+  `stopped` (rule 3). GitHub's 204 to the Runner's own removal says no job took the registration, and a `no-job` end
+  stands only beside that 204 (`Record::agrees`), so no such word can come. Every other end keeps the wait, and so
+  does a `no-job` end off the hold.
 
 A start heard while asking runs the job; a stop or an eviction ends the ask.
 
@@ -144,5 +150,6 @@ generated schedules.
   such as the guest saying whether `Runner.Worker` ever ran.
 - A machine that ran a job, and whose start and end both went with a session, is reported without GitHub's result.
   The App's `actions: read` permission lets the Runner read it from the job's REST view; it does not yet.
+- Every Actions runner retired under a restart's hold reaches the first case too: a lost 204 there is read as a job.
 - GitHub removing an ephemeral registration that never ran a job, within the minutes of the wait, would read as a
   job. GitHub keeps offline registrations for far longer.

@@ -593,10 +593,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             .roster
             .runners(&repo, set)
             .into_iter()
-            .filter(|runner| {
-                let age = now.duration_since(runner.started).unwrap_or(Duration::ZERO);
-                !(runner.busy || runner.adopted || runner.done.is_some() || age < IDLE_GRACE)
-            })
+            .filter(|runner| !runner.adopted && runner.idle_past_grace(now))
             .map(|runner| runner.name)
             .collect();
         self.hosts.retire(&repo, set, n, &idle);

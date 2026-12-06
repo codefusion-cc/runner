@@ -216,13 +216,15 @@ update fetches `main`, checks it out at its commit and builds it while jobs run.
 40 lowercase hex characters) builds that commit instead, only when it is on the `main` just fetched and has the commit
 that runs; a commit of a branch or a pull request, one older than the running one, or a short name of more than one
 object is refused. Both take no new job until no machine stands and no slot promised to GitHub is left, then
-install and start again. A machine whose Actions runner waits for a job is not waited for: its registration's removal
-is asked for at once (one still booting, once it is up), and it stops when GitHub takes it. One that got a job in that
-moment keeps it, and the update waits for that job. New settings wait the same way. A new program that does not stay
-up for a minute three times is replaced by the one before, and the console hears why; a start that ends as asked (a signal, `restart`) does not count. `restart` ends the Runner
-at once and launchd (systemd on Linux) starts it again; machines that run go on and are adopted. A Runner that has not
-ended 55 seconds after a SIGTERM or SIGINT (a call that never returns holds its loop) ends at once, under launchd's 60
-and systemd's 90, and says so in its log.
+install and start again. A machine whose Actions runner still waits for a job 2 minutes after it started is not
+waited for: its registration's removal is asked for, and it stops when GitHub takes it. The 2 minutes let a job GitHub
+handed out before the wait reach it. One that got a job in that moment keeps it, and the update waits for that job. A
+lost answer to the removal is read as a job that ran (`docs/job-state.md`, "What stays open"). New settings wait the
+same way. A new program that does not stay up for a minute three times is replaced by the one before, and the console
+hears why; a start that ends as asked (a signal, `restart`) does not count. `restart` ends the Runner at once and
+launchd (systemd on Linux) starts it again; machines that run go on and are adopted. A Runner that has not ended 55
+seconds after a SIGTERM or SIGINT (a call that never returns holds its loop) ends at once, under launchd's 60 and
+systemd's 90, and says so in its log.
 
 A Linux Runner installed from a release (`host-setup.sh --version`, no `build_folder`) builds nothing: it lists only
 `update-to`, and the console names the commit. It takes that commit's release of this repository, `runner-<version>`

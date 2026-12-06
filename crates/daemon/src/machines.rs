@@ -429,8 +429,8 @@ struct Inner<H> {
     intents: BTreeMap<String, (Record, bool)>,
     paused: bool,
     draining: bool,
-    /// An update or new settings wait for the machines to end: no new job, though the Runner goes on, and every
-    /// Actions runner that waits for a job is retired at once ([`Machines::hold_for_restart`]).
+    /// An update or new settings wait for the machines to end: no new job, though the Runner goes on, and an Actions
+    /// runner that still waits for a job past its grace is retired ([`Machines::retire_for_restart`]).
     holding: bool,
     /// Nobody listens to GitHub any more (an uninstall closed every session): how a job ended is not waited for.
     deaf: bool,
@@ -834,8 +834,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
 
     /// Takes no new job while an update or new settings wait for the machines that stand to end, or takes them
     /// again when the wait gave up. Unlike [`Machines::drain`], a machine that ends meanwhile ends as it would
-    /// otherwise, except that one that waits for a job does not wait out its idle limit: it is retired now, and one
-    /// still booting at the first tick it is up ([`Machines::retire_for_restart`]). The polls in flight are told.
+    /// otherwise, except that one that waits for a job does not wait out its idle limit: it is retired once its
+    /// grace is over, now or at a later tick ([`Machines::retire_for_restart`]). The polls in flight are told.
     pub fn hold_for_restart(&self, on: bool) {
         let mut inner = self.lock();
         let changed = std::mem::replace(&mut inner.holding, on) != on;
@@ -852,15 +852,26 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         }
     }
 
-    /// While the hold for a restart stands, an Actions runner that waits for a job asks for its registration's
-    /// removal, as a surplus one does: no job is coming to a host that takes none, and its machine is all the
-    /// restart waits for. GitHub's answer decides, so a job handed to it meanwhile runs (`docs/job-state.md`).
+    /// While the hold for a restart stands, an Actions runner that still waits for a job [`crate::IDLE_GRACE`] after
+    /// it started asks for its registration's removal, as a surplus one does: the host takes no new job, and a job
+    /// GitHub handed its scale set before the hold has had the time to reach it. Its machine is then all the restart
+    /// waits for. GitHub's answer decides, so a job handed to it meanwhile runs (`docs/job-state.md`). One adopted
+    /// from the Runner before counts from its machine's first start, and is retired too: nothing else ends it before
+    /// its idle limit, and GitHub's answer says whether it holds a job.
     fn retire_for_restart(&self, inner: &mut Inner<H>, name: &str, now: Now) {
-        let idle = inner
-            .jobs
-            .get(name)
-            .is_some_and(|job| !job.record.local() && job.life.phase() == Phase::Idle);
-        if inner.holding && idle {
+        if !inner.holding {
+            return;
+        }
+        let wall = self.clock.now();
+        let idle = inner.jobs.get(name).is_some_and(|job| {
+            let record = &job.record;
+            !record.local()
+                && job.life.phase() == Phase::Idle
+                && self.roster.get(&record.runner).is_some_and(|runner| {
+                    runner.is_of(&record.repo, record.scale_set_id) && runner.idle_past_grace(wall)
+                })
+        });
+        if idle {
             self.retire_one(inner, name, now, "the host waits to restart");
         }
     }
@@ -1441,12 +1452,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         if !job.record.end_reported {
             let waited = job.ended_at.map_or(Millis(u64::MAX), |at| now.elapsed.since(at));
             let result = job.record.github.as_ref().and_then(|g| g.result.clone());
-            // GitHub removed the registration at the Runner's asking with no job heard: no word of a job can come,
-            // so a restart that waits for the machines does not wait for one.
-            let no_job = holding
-                && kind == Some(EndKind::NoJob)
-                && job.record.unregistered
-                && job.record.github.is_none();
+            // An end without a job stands only beside GitHub's 204 to the Runner's own removal and no word of a job
+            // (`Record::agrees`). The wait is for a late word that would make it `stopped` (rule 3 in
+            // `docs/job-state.md`); GitHub's 204 says no job took the registration, so a restart that waits for the
+            // machines does not wait for that word. Elsewhere the wait stays as it was.
+            let no_job = holding && job.life.saved().end == Some(End::NoJob);
             if !local && !no_job && result.is_none() && !deaf && duration(waited) < RESULT_WAIT {
                 return false;
             }
