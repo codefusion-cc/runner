@@ -272,6 +272,76 @@ jobs:
           sudo tail -n 50 /home/codefusion-runner/.local/state/codefusion-runner/logs/systemd.log || true
           cat "$RUNNER_TEMP/fakes.log" || true
 
+  machine:
+    # Real machines under KVM, which a GitHub-hosted Linux runner has: the Runner built here with its embedded guest
+    # (the kernel and the supervisor of this commit), the newest signed image, and `cargo xtask it --only firewall`.
+    # Two machines behind pasta: each reaches github.com and nothing of the host, takes pasta's MTU from its DHCP, and
+    # downloads megabytes whole in frames larger than Ethernet's. No KVM fails the job: nothing here may pass by
+    # skipping.
+    name: Real machines boot and reach the network (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: KVM for this runner's user
+        run: |
+          test -e /dev/kvm || { echo "::error::this runner has no /dev/kvm"; exit 1; }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm-for-all.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          for _ in $(seq 1 10); do [ -r /dev/kvm ] && [ -w /dev/kvm ] && break; sleep 1; done
+          ls -l /dev/kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "::error::/dev/kvm is not open to $USER"; exit 1; }
+      - name: Unprivileged user namespaces
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: pasta and OpenSSL's headers
+        timeout-minutes: 5
+        run: |
+          apt=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt[@]}" update -qq
+          sudo apt-get "${apt[@]}" install -y -qq --no-install-recommends passt pkg-config libssl-dev
+          pasta --version | head -n 1
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: machine
+      # The guest (kernel and supervisor), the pinned cloud-hypervisor and the Runner with both embedded.
+      - name: The Runner, built here
+        run: cargo xtask build
+      - name: The newest image of this architecture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=$(gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName,isDraft \
+            --jq '[.[] | select(.isDraft | not) | .tagName | select(startswith("amd64-image-"))][0]')
+          echo "image $image"
+          gh release download "$image" -R "$GITHUB_REPOSITORY" -D target/it/release
+      # Machines need a cgroup delegated to this user, which its own systemd gives a scope.
+      - name: The firewall scenario on real machines
+        timeout-minutes: 15
+        run: |
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          for _ in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
+          systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only firewall
+      - name: What the machines said
+        if: always()
+        run: |
+          cat target/it/report.txt 2>/dev/null || true
+          for log in target/it/state/logs/*.console.log target/it/work/*.stderr; do
+            [ -e "$log" ] || continue
+            echo "== $log"
+            tail -n 60 "$log"
+          done
+
   deny:
     name: Dependencies (cargo deny)
     runs-on: ubuntu-latest
