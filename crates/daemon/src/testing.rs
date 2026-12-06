@@ -895,7 +895,7 @@ pub struct FakeUpdate(Mutex<UpdateScript>, Condvar);
 
 #[derive(Debug, Default)]
 struct UpdateScript {
-    builds: std::collections::VecDeque<Result<String, String>>,
+    builds: std::collections::VecDeque<Result<crate::update::Built, String>>,
     installs: std::collections::VecDeque<Result<(), String>>,
     build_takes: Duration,
     /// Builds wait while this is set.
@@ -908,10 +908,24 @@ struct UpdateScript {
 }
 
 impl FakeUpdate {
-    /// The next build answers `answer`.
+    /// The next build answers `answer`: a program that says no contract, as a build from before it.
     pub fn build_gives(&self, answer: Result<&str, &str>) {
-        let answer = answer.map(str::to_string).map_err(str::to_string);
+        let answer = answer
+            .map(|version| crate::update::Built {
+                version: version.to_string(),
+                contract: None,
+            })
+            .map_err(str::to_string);
         self.0.lock().expect("update").builds.push_back(answer);
+    }
+
+    /// The next build answers the program `version`, which says `contract`.
+    pub fn build_gives_contract(&self, version: &str, contract: crate::update::Contract) {
+        let built = crate::update::Built {
+            version: version.to_string(),
+            contract: Some(contract),
+        };
+        self.0.lock().expect("update").builds.push_back(Ok(built));
     }
 
     /// The next install answers `answer`.
@@ -962,7 +976,7 @@ impl crate::update::SelfUpdate for FakeUpdate {
         "/src/runner main".into()
     }
 
-    fn build(&self, commit: Option<&str>) -> Result<String, String> {
+    fn build(&self, commit: Option<&str>) -> Result<crate::update::Built, String> {
         let (takes, answer) = {
             let mut script = self.0.lock().expect("update");
             script.asked.push(commit.map(str::to_string));

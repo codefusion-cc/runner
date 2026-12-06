@@ -72,6 +72,10 @@ for GitHub's word, `RESULT_WAIT`, is over for one nobody heard of a job on). Fou
   before its idle limit. A 204 stops it. A 422 means a job came in that moment: it runs, and the restart waits for
   it. When the wait gives up, a machine already asking keeps asking, and the others wait out their idle limit again.
 
+  Every update waits so, even for a build whose `version --contract` says the same `VMHOST_CONTRACT` and `RULES` as
+  the running one: the update only logs that it could have gone on (`shares_contract`). README, "Updates that keep
+  machines running", lists what is missing before it may.
+
   Its end settles without `RESULT_WAIT`. That wait is for a late word of a job that would make a `no-job` end
   `stopped` (rule 3). GitHub's 204 to the Runner's own removal says no job took the registration, and a `no-job` end
   stands only beside that 204 (`Record::agrees`), so no such word can come. Every other end keeps the wait, and so

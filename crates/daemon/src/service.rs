@@ -3663,6 +3663,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 .await
                 .map_err(|error| format!("the build stopped: {error}"))??
         };
+        let shares_contract = built.shares_contract();
+        let built = built.version;
         if built == running {
             return Ok(Some(if asked_for_one {
                 format!("{running} runs already: it is the commit asked for")
@@ -3670,7 +3672,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 format!("{running} runs already: there is nothing newer")
             }));
         }
-        tracing::info!(from = %running, to = %built, "an update is built; no new job until the machines that stand are gone");
+        // Every update waits for the machines to end, whether or not the build shares the contract (logged).
+        tracing::info!(from = %running, to = %built, shares_contract, "an update is built; no new job until the machines that stand are gone");
         self.drained(&format!("updating to {built}"), began)
             .await
             .map_err(|waited| format!("{built} was not installed: {waited}"))?;

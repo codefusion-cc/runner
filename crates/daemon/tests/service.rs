@@ -5389,6 +5389,39 @@ async fn an_update_waits_for_the_machine_that_stands_installs_and_is_said_once_b
     assert_eq!(rig.updates.built(), 1);
 }
 
+/// A build that shares this one's contract with its vm-hosts and records still waits for every machine to end, as
+/// any update does: nothing yet lets one go on through the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_to_a_build_that_shares_the_contract_still_waits_for_its_machines() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let first = rig.job_running().await;
+    let second = rig.job_running().await;
+    rig.updates
+        .build_gives_contract(NEWER, cf_daemon::update::Contract::OURS);
+    rig.console.queue_command("update", None);
+    rig.settles("no new job while the machines stand", || {
+        last_status(&rig.console)["reason"]
+            == json!(format!("updating to {NEWER}: waiting for 2 machines to end"))
+    })
+    .await;
+    // Rounds of the service go by: with both machines standing, nothing is installed.
+    let calls = rig.console.calls();
+    until("two more reports", || rig.console.calls() >= calls + 2).await;
+    assert_eq!(rig.updates.installed(), [], "installed over running machines");
+    assert!(!rig.service.restart_requested());
+
+    rig.finish(&first, "succeeded");
+    let calls = rig.console.calls();
+    until("two more reports", || rig.console.calls() >= calls + 2).await;
+    assert_eq!(rig.updates.installed(), [], "installed over a running machine");
+    rig.finish(&second, "succeeded");
+    rig.settles("installed once both ended", || rig.updates.installed().len() == 1)
+        .await;
+    rig.settles("the Runner is to end", || rig.service.restart_requested())
+        .await;
+}
+
 /// A slot promised to GitHub before the update held new jobs back may still get its job: the update waits for it,
 /// and installs once it is given back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

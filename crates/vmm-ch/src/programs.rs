@@ -37,11 +37,15 @@ pub fn unpack(dir: &Path) -> Result<PathBuf, String> {
     unpack_these(dir, embedded)
 }
 
+/// The name cloud-hypervisor is unpacked as, in the folder [`unpack`] is given. A vm-host of the build before an
+/// update runs what is there for a machine's next boot: the name is part of `cf_vmhost::VMHOST_CONTRACT`.
+pub const PROGRAM: &str = "cloud-hypervisor";
+
 fn unpack_these(dir: &Path, program: &[u8]) -> Result<PathBuf, String> {
     let say = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     cf_secret::private_dir(dir).map_err(|e| say(dir, e))?;
     owned_by(dir, false)?;
-    let path = dir.join("cloud-hypervisor");
+    let path = dir.join(PROGRAM);
     if check(&path, program).is_ok() {
         return Ok(path);
     }

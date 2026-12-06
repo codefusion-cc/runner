@@ -30,10 +30,10 @@ pub trait SelfUpdate: Send + Sync {
     fn source(&self) -> String;
 
     /// Fetches the source and builds the head of its branch, or `commit` when one is named: a commit of the branch
-    /// ([`is_commit`] says which names are taken), never one older than the running program. Answers the version of
-    /// the program built and ready to install, or the running version when that is what it would build, in which
-    /// case nothing was built.
-    fn build(&self, commit: Option<&str>) -> Result<String, String>;
+    /// ([`is_commit`] says which names are taken), never one older than the running program. Answers the program
+    /// built and ready to install, or the running version when that is what it would build, in which case nothing
+    /// was built.
+    fn build(&self, commit: Option<&str>) -> Result<Built, String>;
 
     /// Puts the program built last in place of the running one, keeping the running one to go back to, with
     /// `pending` written down first. Refused while a machine has a record.
@@ -47,6 +47,97 @@ pub trait SelfUpdate: Send + Sync {
     /// Ends what a build or a download under way started, as the Runner ends: the console sends its command again
     /// to the Runner that starts next. Nothing by default.
     fn end(&self) {}
+}
+
+/// A program ready to install, as [`SelfUpdate::build`] answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built {
+    /// The version it says it is.
+    pub version: String,
+    /// What it shares with the vm-hosts and records of another build, as it said; `None` when it did not say (a
+    /// build from before [`Contract`]) or said it so that it could not be read.
+    pub contract: Option<Contract>,
+}
+
+impl Built {
+    /// The running program, which shares everything with itself.
+    pub fn running(version: &str) -> Built {
+        Built {
+            version: version.to_string(),
+            contract: Some(Contract::OURS),
+        }
+    }
+
+    /// Whether the program could take over this build's vm-hosts and records, and this build its: both numbers
+    /// said, and each equal to this build's. What is not known is never taken for the same.
+    pub fn shares_contract(&self) -> bool {
+        self.contract == Some(Contract::OURS)
+    }
+}
+
+/// What a build shares with the vm-hosts and records of another build, by number: the vm-host's contract
+/// ([`cf_vmhost::VMHOST_CONTRACT`]) and the record's rules ([`crate::RULES`]). `codefusion-runner version
+/// --contract` says it after the version's line ([`Contract::said`]); a build from before answers that with its
+/// usage and a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contract {
+    /// [`cf_vmhost::VMHOST_CONTRACT`].
+    pub vm_host: u32,
+    /// [`crate::RULES`].
+    pub records: u32,
+}
+
+impl Contract {
+    /// This build's.
+    pub const OURS: Contract = Contract {
+        vm_host: cf_vmhost::VMHOST_CONTRACT,
+        records: crate::records::RULES,
+    };
+
+    /// The option of `version` that adds the contract to what it prints.
+    pub const OPTION: &'static str = "--contract";
+
+    const VM_HOST: &'static str = "vm-host contract ";
+    const RECORDS: &'static str = "record rules ";
+
+    /// The lines `version --contract` prints after the version's.
+    pub fn said(self) -> String {
+        format!(
+            "{}{}\n{}{}",
+            Contract::VM_HOST,
+            self.vm_host,
+            Contract::RECORDS,
+            self.records
+        )
+    }
+
+    /// The contract in what `version --contract` printed, or `None` unless each number is there exactly once, as
+    /// [`Contract::said`] writes it, and no other line is there but empty ones. The first line is the version's and
+    /// is not read here. A line not known is refused rather than passed over: a number a later build adds to the
+    /// contract then reads as "not the same" here, and nobody has to remember to raise one of these two with it.
+    pub fn read(printed: &str) -> Option<Contract> {
+        let (mut vm_host, mut records) = (None, None);
+        for line in printed.lines().skip(1) {
+            let line = line.trim_end_matches('\r');
+            let (slot, number) = if let Some(number) = line.strip_prefix(Contract::VM_HOST) {
+                (&mut vm_host, number)
+            } else if let Some(number) = line.strip_prefix(Contract::RECORDS) {
+                (&mut records, number)
+            } else if line.is_empty() {
+                continue;
+            } else {
+                return None;
+            };
+            if slot.is_some() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            *slot = Some(number.parse().ok()?);
+        }
+        Some(Contract {
+            vm_host: vm_host?,
+            records: records?,
+        })
+    }
 }
 
 /// Where a Runner's updates come from, which decides the commands it takes and what the console sees meanwhile.
@@ -679,6 +770,102 @@ mod tests {
             args.insert("commit".into(), serde_json::json!("5c0ffee"));
             args.insert(key, serde_json::json!(name));
             prop_assert!(commit_from_args(Some(&serde_json::Value::Object(args))).is_err());
+        }
+    }
+
+    /// What `version --contract` prints is read back as this build's contract, and a build that shares it is the
+    /// only one taken for compatible.
+    #[test]
+    fn the_contract_said_is_read_back_and_only_the_same_numbers_share_it() {
+        let printed = format!(
+            "codefusion-runner 0.1.0+0123456789ab\n{}\n",
+            Contract::OURS.said()
+        );
+        assert_eq!(Contract::read(&printed), Some(Contract::OURS));
+        let built = |contract| Built {
+            version: "0.1.0+0123456789ab".into(),
+            contract,
+        };
+        assert!(built(Contract::read(&printed)).shares_contract());
+        assert!(Built::running("0.1.0+0123456789ab").shares_contract());
+        let other_vm_host = Contract {
+            vm_host: Contract::OURS.vm_host + 1,
+            ..Contract::OURS
+        };
+        let other_records = Contract {
+            records: Contract::OURS.records + 1,
+            ..Contract::OURS
+        };
+        for contract in [None, Some(other_vm_host), Some(other_records)] {
+            assert!(!built(contract).shares_contract(), "{contract:?}");
+        }
+    }
+
+    /// What a build before the contract prints, and texts that are close to the contract but not it, are read as
+    /// no contract.
+    #[test]
+    fn an_older_build_or_a_contract_said_otherwise_is_no_contract() {
+        let ours = Contract::OURS;
+        let (v, r) = (ours.vm_host, ours.records);
+        for printed in [
+            "codefusion-runner 0.1.0+0123456789ab".to_string(),
+            String::new(),
+            format!("codefusion-runner 0.1.0+0123456789ab\nvm-host contract {v}"),
+            format!("codefusion-runner 0.1.0+0123456789ab\nrecord rules {r}"),
+            format!("vm-host contract {v}\nrecord rules {r}"),
+            format!("x\nvm-host contract {v}\nrecord rules {r}\nvm-host contract {v}"),
+            format!("x\nvm-host contract +{v}\nrecord rules {r}"),
+            format!("x\nvm-host contract {v} \nrecord rules {r}"),
+            format!("x\nvm-host contract\nrecord rules {r}"),
+            format!("x\nvm-host contract 4294967296\nrecord rules {r}"),
+            format!("x\nvm-host  contract {v}\nrecord rules {r}"),
+            // A line this build does not know, as a third number a later build adds, is not the same contract.
+            format!("x\nvm-host contract {v}\nrecord rules {r}\nguest contract 1"),
+            format!("x\nvm-host contract {v}\nnotice: something\nrecord rules {r}"),
+        ] {
+            assert_eq!(Contract::read(&printed), None, "{printed:?}");
+        }
+        // The usage an older build answers `version --contract` with reaches no parse: it fails.
+    }
+
+    proptest! {
+        /// Whatever a program prints, reading it never panics, and it shares the contract only when both numbers
+        /// are there once each and equal to this build's.
+        #[test]
+        fn any_output_is_read_without_a_panic_and_shares_only_on_both_numbers(
+            bytes in proptest::collection::vec(any::<u8>(), 0..400),
+            vm_host in proptest::option::of(0u32..4),
+            records in proptest::option::of(0u32..4),
+            junk in "\\PC{0,30}",
+        ) {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let read = Contract::read(&text);
+            if let Some(contract) = read {
+                let vm_host_said = format!("vm-host contract {}", contract.vm_host);
+                let records_said = format!("record rules {}", contract.records);
+                prop_assert!(text.contains(&vm_host_said), "{}", text);
+                prop_assert!(text.contains(&records_said), "{}", text);
+            }
+            let mut printed = format!("codefusion-runner 0.1.0+0123456789ab\n{junk}\n");
+            if let Some(n) = vm_host {
+                printed.push_str(&format!("vm-host contract {n}\n"));
+            }
+            if let Some(n) = records {
+                printed.push_str(&format!("record rules {n}\n"));
+            }
+            let built = Built { version: String::new(), contract: Contract::read(&printed) };
+            let junk_says = junk.starts_with("vm-host contract ") || junk.starts_with("record rules ");
+            if !junk.is_empty() && !junk_says {
+                // A line it does not know: never the same contract.
+                prop_assert_eq!(built.contract, None);
+            } else if junk.is_empty() {
+                prop_assert_eq!(
+                    built.shares_contract(),
+                    vm_host == Some(Contract::OURS.vm_host) && records == Some(Contract::OURS.records)
+                );
+            } else if built.shares_contract() {
+                prop_assert_eq!(built.contract, Some(Contract::OURS));
+            }
         }
     }
 

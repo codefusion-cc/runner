@@ -174,6 +174,27 @@ pub struct TestRunFacts {
 /// stand for a belief.
 pub const RULES: u32 = 2;
 
+/// The SHA-256 of `contract/records-<RULES>.txt`, which the contract's guard writes. Changing it while [`RULES`]
+/// stays is the claim that the change only adds, which the guard checked when it wrote the file.
+#[cfg(test)]
+pub(crate) const RECORDS_FIXTURE_SHA256: &str =
+    "5c2ebed5a48dcad14d4a029e3e4d8d7ca42ee6d7d82eddb34eb1ec9ace978875";
+
+/// What [`RULES`] numbers, for the guard: the record, written down under it.
+#[cfg(test)]
+pub(crate) const RECORDS_NUMBERED: cf_vmhost::contract::Numbered<'static> = cf_vmhost::contract::Numbered {
+    number: "RULES",
+    file: "crates/daemon/src/records.rs",
+    value: RULES,
+    parts: &[cf_vmhost::contract::Part {
+        name: "records",
+        dir: "crates/daemon/contract",
+        hash: "RECORDS_FIXTURE_SHA256",
+        sha256: RECORDS_FIXTURE_SHA256,
+        test: "cargo test -p cf-daemon --lib contract_guard",
+    }],
+};
+
 /// What restore makes of a record ([`Record::upgrade`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upgrade {
@@ -387,7 +408,7 @@ pub struct SavedSlot {
     pub completed: bool,
 }
 
-const PHASES: [Phase; 10] = [
+pub(crate) const PHASES: [Phase; 10] = [
     Phase::Reserved,
     Phase::Starting,
     Phase::Retrying,
@@ -400,7 +421,7 @@ const PHASES: [Phase; 10] = [
     Phase::Asking,
 ];
 
-const ENDS: [End; 11] = [
+pub(crate) const ENDS: [End; 11] = [
     End::Ok,
     End::Oom,
     End::EvictedMemory,

@@ -42,6 +42,7 @@ cf-fake-console = { path = "../fake-console" }
 cf-fake-github = { path = "../fake-github" }
 cf-harness = { path = "../harness" }
 cf-vmm = { path = "../vmm" }
+cf-vmhost = { path = "../vmhost", features = ["guard"] }
 proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

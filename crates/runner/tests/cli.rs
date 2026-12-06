@@ -101,6 +101,25 @@ fn the_version_command_names_the_package_version_and_the_commit_it_was_built_at(
     );
 }
 
+/// `version --contract` keeps the version's line first and as `version` prints it, so that a Runner from before the
+/// contract still reads it, and says this build's contract after it; another option is refused, as a build from
+/// before refuses `--contract`.
+#[test]
+fn the_version_with_its_contract_keeps_the_version_line_and_says_this_builds_numbers() {
+    let (ok, plain) = runner(&["version"]);
+    assert!(ok);
+    let (ok, text) = runner(&["version", "--contract"]);
+    assert!(ok, "{text}");
+    assert_eq!(text.lines().next(), Some(plain.trim()));
+    assert_eq!(
+        cf_daemon::update::Contract::read(&text),
+        Some(cf_daemon::update::Contract::OURS)
+    );
+    let (ok, text) = runner(&["version", "--contracts"]);
+    assert!(!ok);
+    assert!(text.contains("usage:"), "{text}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_boot_proof_takes_no_time_that_no_clock_can_add() {
