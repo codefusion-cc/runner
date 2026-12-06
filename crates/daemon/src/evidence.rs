@@ -51,7 +51,8 @@ impl Asked {
 pub enum Left {
     /// GitHub's `JobCompleted` with no Actions runner: a take-back or a cancel, by how long it was here.
     Completed,
-    /// The scale set's counts dropped a job with no message that named it; the oldest held is named, as a guess.
+    /// The scale set's counts dropped a job with no message that named it: which job went is not known, so the
+    /// report names none.
     Counted,
 }
 

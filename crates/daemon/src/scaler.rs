@@ -647,12 +647,21 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         let Some(events) = &self.events else {
             return;
         };
-        let given = self
-            .assigned_since
-            .iter()
-            .find(|since| same_job(&since.job, assigned))
+        // The counts name no job: the one this scaler lets go of is its oldest, which need not be the one that went.
+        let named = how != Left::Counted;
+        let given = named
+            .then(|| {
+                self.assigned_since
+                    .iter()
+                    .find(|since| same_job(&since.job, assigned))
+            })
+            .flatten()
             .map(|since| since.given);
-        let job = self.job_ref(assigned, heard);
+        let job = if named {
+            self.job_ref(assigned, heard)
+        } else {
+            JobRef::of_message(self.config.repo.clone(), 0, "", 0)
+        };
         let why = left_why(how, given, now);
         tracing::info!(
             repo = %job.repo, run = job.run_id, job = job.name.as_deref().unwrap_or_default(), %why,

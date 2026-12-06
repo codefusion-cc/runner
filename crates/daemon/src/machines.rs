@@ -1959,13 +1959,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             line: budget
                 .waiting
                 .iter()
-                .map(|waiting| InLine {
+                .map(|waiting| (waiting, inner.waiting.get(&waiting.slot)))
+                .map(|(waiting, placed)| InLine {
                     size: waiting.size,
-                    since: inner
-                        .waiting
-                        .get(&waiting.slot)
-                        .map_or_else(|| self.clock.now(), |(since, _)| *since),
-                    job: inner.waiting.get(&waiting.slot).and_then(|(_, job)| job.clone()),
+                    since: placed.map_or_else(|| self.clock.now(), |(since, _)| *since),
+                    job: placed.and_then(|(_, job)| job.clone()),
                     // `never` as the sizes say it, for a size the settings no longer run.
                     lacks: if waiting.never {
                         Some("never")

@@ -1964,8 +1964,15 @@ async fn a_cancel_sooner_reads_as_a_cancel_and_a_job_the_counts_drop_as_unknown(
         .iter()
         .map(|left| (left.job.run_id, left.why.as_str(), left.job.request_id))
         .collect();
-    assert_eq!(seen, [(Some(2), "cancelled", None), (Some(3), "unknown", None)]);
-    assert!(left.iter().all(|left| left.assigned_at.is_some()));
+    // The counts name no job, so the report names none: the scaler lets go of its oldest, which may not be the one.
+    assert_eq!(seen, [(Some(2), "cancelled", None), (None, "unknown", None)]);
+    assert_eq!(
+        left[1].job,
+        cf_console_client::JobRef::of_message(REPO.to_string(), 0, "", 0)
+    );
+    assert_eq!(left[1].job.name, None);
+    assert!(left[0].assigned_at.is_some());
+    assert_eq!(left[1].assigned_at, None);
 }
 
 #[tokio::test]
