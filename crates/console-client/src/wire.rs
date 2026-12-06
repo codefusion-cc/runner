@@ -4,6 +4,7 @@
 
 use cf_secret::Secret;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// The protocol version in every request. The console refuses any other.
 pub const PROTOCOL: u32 = 1;
@@ -1033,6 +1034,106 @@ pub struct Answer {
     /// serve them, to make room for; left out for none. A label the Runner does not know names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub make_room_for: Option<String>,
+    /// The one group of held jobs ([`HeldJobs`]) this host, one of a pool, starts Actions runners of their own for.
+    /// Left out (`None`): every host starts them for any group it sees held, as before the console chose. `null`
+    /// ([`Chase::Nothing`]): the console chooses and names this host for none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chase: Option<Chase>,
+}
+
+/// What the console's answer says in `chase` ([`Answer::chase`]), once the key is there.
+#[derive(Debug, Clone)]
+pub enum Chase {
+    /// `null`: no group of held jobs is this host's.
+    Nothing,
+    /// The group of held jobs that is this host's.
+    Group(ChaseGroup),
+    /// A value that is not `null` and not a group (a string, a number, an array, an object without `repo` or
+    /// `labels`, labels that are not all strings, a string serde cannot hold, nesting deeper than serde reads), kept
+    /// as it came: the Runner reads it as no word at all. Written back as it came, so `null` or a group written here
+    /// reads back as those.
+    Unreadable(Box<RawValue>),
+}
+
+impl PartialEq for Chase {
+    fn eq(&self, other: &Chase) -> bool {
+        match (self, other) {
+            (Chase::Nothing, Chase::Nothing) => true,
+            (Chase::Group(one), Chase::Group(other)) => one == other,
+            (Chase::Unreadable(one), Chase::Unreadable(other)) => one.get() == other.get(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Chase {}
+
+/// A group of held jobs as the console names it: `repo` and `labels` exactly as the report's [`HeldJobs`] said them.
+/// `size` and `job` are said in the log only; one that cannot be read is left out, not the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChaseGroup {
+    /// `owner/name`.
+    pub repo: String,
+    /// The labels the jobs ask for.
+    pub labels: Vec<String>,
+    /// The size the console counts the group's jobs as (`cf-4g`).
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub size: Option<String>,
+    /// The job the console has in mind.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub job: Option<JobRef>,
+}
+
+impl Serialize for Chase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Chase::Nothing => serializer.serialize_none(),
+            Chase::Group(group) => group.serialize(serializer),
+            Chase::Unreadable(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Chase {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Chase, D::Error> {
+        // Taken as text, so a value serde could not hold as a `Value` costs only itself, not the whole answer.
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        if raw.get() == "null" {
+            return Ok(Chase::Nothing);
+        }
+        // Only an object: serde reads a struct from an array of its fields too.
+        let group = raw
+            .get()
+            .starts_with('{')
+            .then(|| serde_json::from_str(raw.get()).ok());
+        Ok(group.flatten().map_or(Chase::Unreadable(raw), Chase::Group))
+    }
+}
+
+/// A key that is there is `Some`, `null` included: serde reads a `null` `Option` as `None`, which is the key left out.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Chase>, D::Error> {
+    Chase::deserialize(deserializer).map(Some)
+}
+
+/// A value that cannot be read as `T` is none.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str(raw.get()).ok())
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
