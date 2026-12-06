@@ -2,51 +2,62 @@
 //! [`REMOVED`]. The text is filtered as a whole, before it is split into lines, so a secret that spans lines is
 //! found whole.
 //!
+//! Held values ([`Held`]) are looked for piece by piece: every run of [`HELD_MIN`] bytes or more of a held value goes,
+//! wherever it is, so a value cut by a line's end, the window, a truncated message or a log prefix between its halves
+//! leaves nothing of 8 characters or more. They are looked for in each form a log writes them in: as they are, JSON-
+//! and debug-escaped, with `+` for a space, and base64-encoded at each of the three alignments (values up to
+//! [`BASE64_UP_TO`] bytes; a longer one's base64 is a run of 40 or more and goes by its shape).
+//!
 //! Three readings of the text are searched, each mapped back to the bytes it came from:
 //! - the text as written;
 //! - the text without whitespace and without the escapes `\n`, `\r` and `\t`, for a secret wrapped or broken over
 //!   lines (held values only: shapes would join words);
-//! - the text with every `%XX` decoded, for a secret in a URL.
+//! - the text with every `%XX` decoded, up to three times over, for a secret in a URL or in a URL inside a URL.
 //!
-//! Held values ([`Held`]) are looked for in the first two as they are, JSON- and debug-escaped, with `+` for a space,
-//! and base64-encoded at each of the three alignments (values up to [`BASE64_UP_TO`] bytes; a longer one's base64 is a
-//! run of 40 or more and goes by its shape). Shapes ([`shapes`]) are looked for in the first and the third. At the
-//! start and end of each line, a piece of a held value of at least 4 characters (6 for one of 12 or more) is removed
-//! too, so a secret cut at a line's edge does not leave in halves.
-
-use std::collections::{HashMap, HashSet};
+//! Shapes ([`super::shapes`]) are looked for in the first and the third. At the start and end of each line, a piece
+//! of a held value of 4 to 7 bytes (6 or 7 for a value of 12 or more) is removed too.
+//!
+//! Every copy of a held value made here is zeroed when it is dropped ([`cf_secret::Wiped`]), and so is every copy of
+//! the text: it holds what the filter removes.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use cf_secret::Wiped;
 
 /// What every secret found becomes.
 pub const REMOVED: &str = "[removed]";
-/// The fewest characters a held value has to be looked for: a shorter one would shred the log.
+/// The fewest characters a held value has to be looked for, and the shortest piece of one that is: a shorter one
+/// would shred the log.
 pub const HELD_MIN: usize = 8;
 /// The longest value whose base64 forms are looked for; a longer value's base64 is a run that goes by its shape.
 pub const BASE64_UP_TO: usize = 64;
 /// The fewest characters of a run of base64, base64url or hex that is removed by its shape.
 pub const RUN_MIN: usize = 40;
-/// The longest piece of a held value looked for at a line's edge.
-const EDGE_MAX: usize = 128;
+/// How many times over `%XX` is decoded.
+const DECODE_ROUNDS: usize = 3;
 /// The fewest bytes of a piece of a held value looked for at a line's edge.
 const EDGE_MIN: usize = 4;
+/// A piece of a held value, as the 8 bytes it is.
+const PIECE: usize = 8;
 
-/// The values the filter removes wherever they are: the secrets the Runner holds and those of its environment.
+/// The values the filter removes wherever they are: the secrets the Runner holds and those of its environment. Each
+/// is zeroed when this is dropped; nothing here prints one.
 #[derive(Default)]
 pub struct Held {
-    values: Vec<String>,
+    values: Vec<Wiped<String>>,
 }
 
 impl Held {
-    /// The values of at least [`HELD_MIN`] characters among `values`; the rest are not looked for.
+    /// The values of at least [`HELD_MIN`] characters among `values`; the rest are not looked for. Each is zeroed
+    /// when it is dropped, here or with this.
     pub fn new<I: IntoIterator<Item = String>>(values: I) -> Held {
-        let mut values: Vec<String> = values
+        let mut values: Vec<Wiped<String>> = values
             .into_iter()
+            .map(Wiped::new)
             .filter(|value| value.chars().count() >= HELD_MIN)
             .collect();
-        values.sort();
-        values.dedup();
+        values.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        values.dedup_by(|a, b| a.as_str() == b.as_str());
         Held { values }
     }
 
@@ -60,21 +71,34 @@ impl Held {
         self.values.is_empty()
     }
 
-    /// Each value in each of the forms it is looked for in the text as written and decoded.
-    fn forms(&self) -> Vec<Vec<u8>> {
+    /// Each value in each of the forms it is looked for in, each made with the room it needs so that no copy is left
+    /// behind by a buffer that grew.
+    fn forms(&self) -> Vec<Wiped<Vec<u8>>> {
         let mut forms = Vec::new();
         for value in &self.values {
-            forms.push(value.as_bytes().to_vec());
-            if let Ok(json) = serde_json::to_string(value) {
-                forms.push(json.as_bytes()[1..json.len() - 1].to_vec());
+            let value = value.as_str();
+            let mut these = vec![Wiped::new(value.as_bytes().to_vec())];
+            // JSON escapes a character in at most 6 bytes, debug in at most 10 (`\u{10ffff}`).
+            let mut json = Wiped::new(Vec::with_capacity(value.len() * 6 + 2));
+            if serde_json::to_writer(&mut *json, value).is_ok() {
+                these.push(Wiped::new(json[1..json.len() - 1].to_vec()));
             }
-            let debug = format!("{value:?}");
-            forms.push(debug.as_bytes()[1..debug.len() - 1].to_vec());
+            let mut debug = Wiped::new(String::with_capacity(value.len() * 10 + 2));
+            if std::fmt::Write::write_fmt(&mut *debug, format_args!("{value:?}")).is_ok() {
+                these.push(Wiped::new(debug.as_bytes()[1..debug.len() - 1].to_vec()));
+            }
             if value.contains(' ') {
-                forms.push(value.replace(' ', "+").into_bytes());
+                let mut plus = Vec::with_capacity(value.len());
+                plus.extend(value.bytes().map(|b| if b == b' ' { b'+' } else { b }));
+                these.push(Wiped::new(plus));
             }
             if value.len() <= BASE64_UP_TO {
-                forms.extend(base64_forms(value.as_bytes()));
+                base64_forms(value.as_bytes(), &mut these);
+            }
+            for form in these {
+                if !forms.iter().any(|known: &Wiped<Vec<u8>>| **known == *form) {
+                    forms.push(form);
+                }
             }
         }
         forms
@@ -83,70 +107,79 @@ impl Held {
 
 /// The parts of `value`'s base64 (both alphabets) that are the same wherever in a longer text it is encoded: at each
 /// of the three alignments, the characters made of `value`'s bits alone.
-fn base64_forms(value: &[u8]) -> Vec<Vec<u8>> {
-    let mut forms = Vec::new();
+fn base64_forms(value: &[u8], forms: &mut Vec<Wiped<Vec<u8>>>) {
     for skip in 0..3usize {
-        let mut padded = vec![0u8; skip];
+        let mut padded = Wiped::new(Vec::with_capacity(skip + value.len()));
+        padded.resize(skip, 0);
         padded.extend_from_slice(value);
         let first = (8 * skip).div_ceil(6);
         let last = 8 * padded.len() / 6;
+        if last <= first {
+            continue;
+        }
         for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
-            let encoded = engine.encode(&padded);
-            if last > first {
-                forms.push(encoded.as_bytes()[first..last].to_vec());
+            let mut encoded = Wiped::new(vec![0u8; (padded.len() * 4).div_ceil(3)]);
+            if let Ok(written) = engine.encode_slice(&*padded, &mut encoded) {
+                forms.push(Wiped::new(encoded[first..last.min(written)].to_vec()));
             }
         }
     }
-    forms
 }
 
-/// Many patterns of at least 8 bytes, found anywhere they are, overlapping ones too.
-struct Patterns {
-    list: Vec<Vec<u8>>,
-    by_head: HashMap<u64, Vec<usize>>,
-}
-
-const HEAD: usize = 8;
-
-fn head(bytes: &[u8]) -> u64 {
-    let mut word = [0u8; HEAD];
-    word.copy_from_slice(&bytes[..HEAD]);
+fn word(bytes: &[u8]) -> u64 {
+    let mut word = [0u8; PIECE];
+    word.copy_from_slice(&bytes[..PIECE]);
     u64::from_le_bytes(word)
 }
 
-impl Patterns {
-    fn new(forms: impl IntoIterator<Item = Vec<u8>>) -> Patterns {
-        let mut list: Vec<Vec<u8>> = forms.into_iter().filter(|form| form.len() >= HEAD).collect();
-        list.sort();
-        list.dedup();
-        let mut by_head: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (index, pattern) in list.iter().enumerate() {
-            by_head.entry(head(pattern)).or_default().push(index);
+/// Every piece of [`PIECE`] bytes of some forms, sorted: a run of text whose every 8 bytes are among them is a piece
+/// of a held value.
+struct Pieces(Wiped<Vec<u64>>);
+
+impl Pieces {
+    fn of<'a>(forms: impl Iterator<Item = &'a [u8]> + Clone) -> Pieces {
+        let count = forms
+            .clone()
+            .map(|form| form.len().saturating_sub(PIECE - 1))
+            .sum();
+        let mut pieces = Wiped::new(Vec::with_capacity(count));
+        for form in forms {
+            pieces.extend(form.windows(PIECE).map(word));
         }
-        Patterns { list, by_head }
+        pieces.sort_unstable();
+        pieces.dedup();
+        Pieces(pieces)
     }
 
+    fn has(&self, at: &[u8]) -> bool {
+        self.0.binary_search(&word(at)).is_ok()
+    }
+
+    /// The ranges of `text` made of pieces, each as long as the run of pieces it is.
     fn find(&self, text: &[u8], found: &mut Vec<(usize, usize)>) {
-        if self.list.is_empty() || text.len() < HEAD {
+        if self.0.is_empty() || text.len() < PIECE {
             return;
         }
-        for at in 0..=text.len() - HEAD {
-            let Some(candidates) = self.by_head.get(&head(&text[at..])) else {
-                continue;
-            };
-            for &index in candidates {
-                let pattern = &self.list[index];
-                if text[at..].starts_with(pattern) {
-                    found.push((at, at + pattern.len()));
-                }
+        let mut run: Option<(usize, usize)> = None;
+        for at in 0..=text.len() - PIECE {
+            if self.has(&text[at..]) {
+                run = match run {
+                    Some((start, end)) if at <= end => Some((start, at + PIECE)),
+                    other => {
+                        found.extend(other);
+                        Some((at, at + PIECE))
+                    }
+                };
             }
         }
+        found.extend(run);
     }
 }
 
-/// A reading of the text, each byte with the range of the text it came from.
+/// A reading of the text, each byte with the range of the text it came from. Its bytes are zeroed when it is
+/// dropped: they are the text's, secrets and all.
 struct View {
-    bytes: Vec<u8>,
+    bytes: Wiped<Vec<u8>>,
     starts: Vec<usize>,
     ends: Vec<usize>,
 }
@@ -154,7 +187,7 @@ struct View {
 impl View {
     fn with_capacity(capacity: usize) -> View {
         View {
-            bytes: Vec::with_capacity(capacity),
+            bytes: Wiped::new(Vec::with_capacity(capacity)),
             starts: Vec::with_capacity(capacity),
             ends: Vec::with_capacity(capacity),
         }
@@ -184,8 +217,14 @@ impl View {
         view
     }
 
-    /// `text` with each `%XX` decoded.
-    fn decoded(text: &[u8]) -> View {
+    /// `text` with each `%XX` decoded, mapped back through `from`, the view `text` is, if it is one; none when
+    /// nothing is decoded.
+    fn decoded(text: &[u8], from: Option<&View>) -> Option<View> {
+        if !text.contains(&b'%') {
+            return None;
+        }
+        let start = |at: usize| from.map_or(at, |view| view.starts[at]);
+        let end = |at: usize| from.map_or(at + 1, |view| view.ends[at]);
         let mut view = View::with_capacity(text.len());
         let mut at = 0;
         while at < text.len() {
@@ -195,14 +234,14 @@ impl View {
                     text.get(at + 2).and_then(|b| (*b as char).to_digit(16)),
                 )
             {
-                view.push((high * 16 + low) as u8, at, at + 3);
+                view.push((high * 16 + low) as u8, start(at), end(at + 2));
                 at += 3;
             } else {
-                view.push(text[at], at, at + 1);
+                view.push(text[at], start(at), end(at));
                 at += 1;
             }
         }
-        view
+        (view.bytes.len() < text.len()).then_some(view)
     }
 
     /// The ranges of the text that `found`, ranges of this view, came from.
@@ -216,81 +255,81 @@ impl View {
     }
 }
 
-/// Pieces of held values at the edges of lines: the start of each value at a line's end, its end at a line's start.
-struct Edges<'a> {
-    starts: HashSet<&'a [u8]>,
-    ends: HashSet<&'a [u8]>,
-    first4: HashSet<[u8; 4]>,
-    last4: HashSet<[u8; 4]>,
+/// Pieces of 4 to 7 bytes of held values at the edges of lines: the start of a value at a line's end, its end at a
+/// line's start. Longer ones are [`Pieces`] wherever they are. Each piece is kept as its length and its bytes in one
+/// word.
+struct Edges {
+    starts: Wiped<Vec<u64>>,
+    ends: Wiped<Vec<u64>>,
 }
 
-impl<'a> Edges<'a> {
-    fn new(held: &'a Held) -> Edges<'a> {
-        let mut edges = Edges {
-            starts: HashSet::new(),
-            ends: HashSet::new(),
-            first4: HashSet::new(),
-            last4: HashSet::new(),
-        };
+fn packed(piece: &[u8]) -> u64 {
+    let mut word = [0u8; PIECE];
+    word[..piece.len()].copy_from_slice(piece);
+    word[PIECE - 1] = piece.len() as u8;
+    u64::from_le_bytes(word)
+}
+
+impl Edges {
+    fn new(held: &Held) -> Edges {
+        let mut starts = Wiped::new(Vec::with_capacity(held.values.len() * (PIECE - EDGE_MIN)));
+        let mut ends = Wiped::new(Vec::with_capacity(held.values.len() * (PIECE - EDGE_MIN)));
         for value in &held.values {
             let bytes = value.as_bytes();
             let n = bytes.len();
             // The longer half of any cut is at least half the value: never shorter than that, never shorter than 4, and
             // at most 6 for a value of 12 or more, so a piece of a common word is not taken for one.
             let least = n.div_ceil(2).clamp(EDGE_MIN, 6);
-            for k in least..n.min(EDGE_MAX + 1) {
+            for k in least..n.min(PIECE) {
                 if value.is_char_boundary(k) {
-                    edges.starts.insert(&bytes[..k]);
-                    edges.first4.insert(bytes[..4].try_into().expect("4 bytes"));
+                    starts.push(packed(&bytes[..k]));
                 }
                 if value.is_char_boundary(n - k) {
-                    edges.ends.insert(&bytes[n - k..]);
-                    edges.last4.insert(bytes[n - 4..].try_into().expect("4 bytes"));
+                    ends.push(packed(&bytes[n - k..]));
                 }
             }
         }
-        edges
+        starts.sort_unstable();
+        ends.sort_unstable();
+        Edges { starts, ends }
     }
 
     fn find(&self, text: &[u8], found: &mut Vec<(usize, usize)>) {
         if self.starts.is_empty() && self.ends.is_empty() {
             return;
         }
-        let mut line_start = 0;
-        while line_start <= text.len() {
-            let line_end = text[line_start..]
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(text.len(), |at| line_start + at);
-            let mut a = line_start;
-            let mut b = line_end;
-            while a < b && text[a].is_ascii_whitespace() {
-                a += 1;
-            }
-            while b > a && text[b - 1].is_ascii_whitespace() {
-                b -= 1;
-            }
-            let line = &text[a..b];
-            let longest = line.len().min(EDGE_MAX);
+        for (line_start, line) in lines(text) {
+            let a = line_start + line.len() - line.trim_ascii_start().len();
+            let line = line.trim_ascii();
+            let b = a + line.len();
+            let longest = line.len().min(PIECE - 1);
             // The start of a value at the end of the line, the longest first.
-            for k in (EDGE_MIN..=longest).rev() {
-                let piece = &line[line.len() - k..];
-                if self.first4.contains(&piece[..4]) && self.starts.contains(piece) {
-                    found.push((b - k, b));
-                    break;
-                }
+            if let Some(k) = (EDGE_MIN..=longest).rev().find(|&k| {
+                self.starts
+                    .binary_search(&packed(&line[line.len() - k..]))
+                    .is_ok()
+            }) {
+                found.push((b - k, b));
             }
             // The end of a value at the start of the line.
-            for k in (EDGE_MIN..=longest).rev() {
-                let piece = &line[..k];
-                if self.last4.contains(&piece[k - 4..]) && self.ends.contains(piece) {
-                    found.push((a, a + k));
-                    break;
-                }
+            if let Some(k) = (EDGE_MIN..=longest)
+                .rev()
+                .find(|&k| self.ends.binary_search(&packed(&line[..k])).is_ok())
+            {
+                found.push((a, a + k));
             }
-            line_start = line_end + 1;
         }
     }
+}
+
+/// Each line of `text` with where it starts, without its `\n`.
+fn lines(text: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut start = 0;
+    text.split(|b| *b == b'\n').map(move |line| {
+        let at = start;
+        start += line.len() + 1;
+        (at, line)
+    })
 }
 
 /// `text` with every held value and every secret shape in it replaced by [`REMOVED`]. Lines are kept: a removed span
@@ -298,23 +337,32 @@ impl<'a> Edges<'a> {
 pub fn filter(text: &str, held: &Held) -> String {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
+    let forms = held.forms();
 
-    let forms = Patterns::new(held.forms());
-    forms.find(bytes, &mut found);
+    let pieces = Pieces::of(forms.iter().map(|form| form.as_slice()));
+    pieces.find(bytes, &mut found);
     found.extend(super::shapes::find(bytes));
 
     let joined = View::joined(bytes);
-    let joined_forms = Patterns::new(held.forms().into_iter().map(|form| View::joined(&form).bytes));
+    let joined_forms: Vec<View> = forms.iter().map(|form| View::joined(form)).collect();
+    let joined_pieces = Pieces::of(joined_forms.iter().map(|form| form.bytes.as_slice()));
+    drop(joined_forms);
     let mut in_joined = Vec::new();
-    joined_forms.find(&joined.bytes, &mut in_joined);
+    joined_pieces.find(&joined.bytes, &mut in_joined);
     joined.back(in_joined, &mut found);
+    drop((joined, joined_pieces));
 
-    let decoded = View::decoded(bytes);
-    if decoded.bytes.len() != bytes.len() {
+    let mut decoded = View::decoded(bytes, None);
+    for _ in 0..DECODE_ROUNDS {
+        let Some(view) = decoded else {
+            break;
+        };
         let mut in_decoded = Vec::new();
-        forms.find(&decoded.bytes, &mut in_decoded);
-        in_decoded.extend(super::shapes::find(&decoded.bytes));
-        decoded.back(in_decoded, &mut found);
+        pieces.find(&view.bytes, &mut in_decoded);
+        in_decoded.extend(super::shapes::find(&view.bytes));
+        let next = View::decoded(&view.bytes, Some(&view));
+        view.back(in_decoded, &mut found);
+        decoded = next;
     }
 
     Edges::new(held).find(bytes, &mut found);
@@ -341,7 +389,8 @@ fn replace(text: &str, mut found: Vec<(usize, usize)>) -> String {
             _ => merged.push((start, end)),
         }
     }
-    let mut out = String::with_capacity(text.len());
+    // As long as the text at most, but where a few removed bytes become `[removed]`: room enough not to grow.
+    let mut out = String::with_capacity(text.len() + merged.len() * REMOVED.len());
     let mut at = 0;
     for (start, end) in merged {
         out.push_str(&text[at..start]);

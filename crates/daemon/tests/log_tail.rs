@@ -910,3 +910,369 @@ proptest! {
         prop_assert!(!out.log.chars().any(|c| c.is_control() && c != '\t' && c != '\n'));
     }
 }
+
+// ---- found in review: pieces of held values, encodings, shapes, time and copies ----
+
+/// Every run of 8 bytes of `secret` that is in `text`.
+fn pieces_in(text: &str, secret: &str) -> Vec<String> {
+    secret
+        .as_bytes()
+        .windows(HELD_MIN)
+        .filter(|piece| text.as_bytes().windows(HELD_MIN).any(|w| w == *piece))
+        .map(|piece| String::from_utf8_lossy(piece).into_owned())
+        .collect()
+}
+
+#[test]
+fn a_held_value_split_over_two_log_lines_leaves_no_piece_of_eight_after_the_second_ones_prefix() {
+    let secret = "Qx7Rt2Lp9Zk4Wm8Nv3Bc6Hy1Js5Df0Ga";
+    let line = |n: u8, rest: &str| format!("2026-12-05T10:00:0{n}Z WARN  cf_daemon::service {rest}");
+    for cut in [5, 20, 26] {
+        let text = format!(
+            "{}\n{}",
+            line(1, &format!("the body said {}", &secret[..cut])),
+            line(2, &format!("{} and more", &secret[cut..]))
+        );
+        let out = filtered(&text, &[secret]);
+        assert_eq!(
+            pieces_in(&out, secret),
+            Vec::<String>::new(),
+            "cut at {cut}: {out}"
+        );
+        assert!(
+            out.contains("2026-12-05T10:00:02Z WARN  cf_daemon::service "),
+            "{out}"
+        );
+        assert!(out.ends_with(" and more"), "{out}");
+    }
+    // Cut at 20: both halves are 8 or more, each goes where it is.
+    let text = format!(
+        "{}\n{}",
+        line(1, &format!("a {}", &secret[..20])),
+        line(2, &format!("{} b", &secret[20..]))
+    );
+    assert_eq!(
+        filtered(&text, &[secret]),
+        format!("{}\n{}", line(1, "a [removed]"), line(2, "[removed] b"))
+    );
+}
+
+#[test]
+fn a_held_value_cut_short_inside_a_line_leaves_no_piece_of_eight() {
+    let secret = "Qx7Rt2Lp9Zk4Wm8Nv3Bc6Hy1Js5Df0Ga";
+    assert_eq!(
+        filtered(&format!("error=\"{}…\" more", &secret[..20]), &[secret]),
+        "error=\"[removed]…\" more"
+    );
+    assert_eq!(
+        filtered(&format!("x {} y", &secret[7..15]), &[secret]),
+        "x [removed] y"
+    );
+    // Seven characters of it are not looked for: a piece of a common word would be taken for one.
+    assert_eq!(
+        filtered(&format!("x {} y", &secret[7..14]), &[secret]),
+        format!("x {} y", &secret[7..14])
+    );
+}
+
+#[test]
+fn a_secret_percent_encoded_twice_or_three_times_goes_and_the_url_stays() {
+    let value = "p@ss/w0rd+=!";
+    for encoded in [
+        "p%2540ss%252Fw0rd%252B%253D%2521",
+        "p%252540ss%25252Fw0rd%25252B%25253D%252521",
+    ] {
+        assert_eq!(
+            filtered(
+                &format!("GET https://h.example/cb?next={encoded}&x=1 200"),
+                &[value]
+            ),
+            "GET https://h.example/cb?next=[removed]&x=1 200",
+            "{encoded}"
+        );
+    }
+    // A token nobody holds, its shape known only once decoded twice.
+    assert_eq!(
+        filtered(
+            "GET https://h.example/login?next=%252Fcb%253Faccess_token%253Dabc123secret%2526x%253D1 302",
+            &[]
+        ),
+        "GET https://h.example/login?next=%252Fcb%253Faccess_token%253D[removed]%2526x%253D1 302"
+    );
+}
+
+#[test]
+fn a_quoted_bearer_value_goes_and_its_scheme_stays() {
+    assert_eq!(
+        filtered(r#"Authorization: Bearer "abcdefgh123zzz" sent"#, &[]),
+        r#"Authorization: Bearer "[removed]" sent"#
+    );
+    assert_eq!(filtered("bearer 'qwertyuiop1' x", &[]), "bearer '[removed]' x");
+    assert_eq!(
+        filtered(r#"header=\"Bearer \"abcdefgh123\"\" x"#, &[]),
+        r#"header=\"Bearer \"[removed]\"\" x"#
+    );
+}
+
+#[test]
+fn a_token_with_dashes_is_not_taken_for_words() {
+    for token in [
+        "zzqb-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+        "a8f3k2j9x7q1w2e3r4t5-y6u7i8o9p0a8f3k2j9x7",
+        "Kq3vZ_w8YtPm-2LxR9nB4cDf_7GhJ1sQ0eUaWiOk3",
+    ] {
+        assert!(token.len() >= 40, "{token}");
+        assert_eq!(filtered(&format!("t {token} u"), &[]), "t [removed] u", "{token}");
+    }
+    // Still words.
+    for text in [
+        "/Users/someone/Library/Application_Support/CodeFusionRunner/images",
+        "refs/heads/feat/log-tail-command-and-its-review",
+        "mac-b--codefusion-cc--runner-pro--cf-2g--docker",
+        "x86_64-apple-darwin/release/build/codefusion-runner",
+    ] {
+        assert!(text.len() >= 40, "{text}");
+        assert_eq!(filtered(text, &[]), text);
+    }
+}
+
+#[test]
+fn a_registration_token_nobody_holds_goes_by_its_shape_and_ids_stay() {
+    assert_eq!(
+        filtered("registration token AABF3JGZDX3P5PMEXLND6TS6FCWO6 expired", &[]),
+        "registration token [removed] expired"
+    );
+    assert_eq!(
+        filtered(
+            r#"{"token":"AABF3JGZDX3P5PMEXLND6TS6FCWO6","expires_at":"2026-12-05T11:00:00Z"}"#,
+            &[]
+        ),
+        r#"{"token":"[removed]","expires_at":"2026-12-05T11:00:00Z"}"#
+    );
+    for text in [
+        "id=cmd_01HX3K9Q2M8ZP4T6V0B7N5C3D1 kind=log-tail",
+        "REGISTRATIONTOKENSAREUPPERCASE stays: no digit",
+        "run 13042778123 of job 33042778123456789012345678",
+    ] {
+        assert_eq!(filtered(text, &[]), text);
+    }
+}
+
+#[test]
+fn a_header_named_like_a_secret_loses_its_value() {
+    assert_eq!(
+        filtered("sent X-Api-Key: sk1abc23def and more", &[]),
+        "sent X-Api-Key: [removed] and more"
+    );
+    assert_eq!(
+        filtered("PRIVATE-TOKEN: glpat12345", &[]),
+        "PRIVATE-TOKEN: [removed]"
+    );
+    for text in ["the key: missing", "the token: expired, asked again"] {
+        assert_eq!(filtered(text, &[]), text);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// However a held value is cut over two of the logger's lines, cut short, or both, no 8 bytes of it in a row come
+    /// back.
+    #[test]
+    fn no_piece_of_eight_of_a_held_value_comes_back_however_it_is_cut(
+        secret in "[a-zA-Z0-9_+/=-]{12,64}",
+        cut in 0usize..64,
+        keep in 0usize..64,
+        before in "[a-z ]{0,20}",
+        after in "[a-z ]{0,20}",
+        prefixed in any::<bool>(),
+    ) {
+        let cut = cut % (secret.len() + 1);
+        let keep = cut + keep % (secret.len() - cut + 1);
+        let prefix = if prefixed { "2026-12-05T10:00:01Z INFO  cf_daemon::machines " } else { "" };
+        let text = format!(
+            "2026-12-05T10:00:00Z WARN  cf_daemon::service {before}{}\n{prefix}{}{after}",
+            &secret[..cut],
+            &secret[cut..keep]
+        );
+        let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
+        prop_assert_eq!(pieces_in(&out.log, &secret), Vec::<String>::new(), "{}", out.log);
+    }
+}
+
+// ---- time ----
+
+/// A megabyte of the window, of `unit` over and over.
+fn megabyte_of(unit: &str) -> String {
+    unit.repeat((WINDOW as usize) / unit.len())
+}
+
+/// The longest one filter of a megabyte may take here, in a debug build on a busy machine: a filter that reads the
+/// text once per marker in it takes minutes.
+const FILTER_TIME_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[test]
+fn a_megabyte_of_any_marker_over_and_over_is_filtered_in_time() {
+    let held = Held::default();
+    for unit in [
+        "ghs_",
+        "eyJa",
+        "x-----END",
+        "-----BEGIN",
+        "a://",
+        "bearer ",
+        "authorization: ",
+        "key=\"",
+        "%41",
+        "%2525",
+        "A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2A1b2 ",
+        "\n",
+    ] {
+        let text = megabyte_of(unit);
+        let started = std::time::Instant::now();
+        let out = filter(&text, &held);
+        let took = started.elapsed();
+        assert!(took < FILTER_TIME_MAX, "{unit:?}: {took:?}");
+        assert!(out.len() <= 3 * text.len(), "{unit:?}");
+    }
+    // Ends before begins, each on a long line: every marker reads its line once at most.
+    let text = format!("{}{}", "-----END".repeat(1 << 16), "-----BEGIN".repeat(1 << 16));
+    let started = std::time::Instant::now();
+    filter(&text, &held);
+    assert!(started.elapsed() < FILTER_TIME_MAX, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_megabyte_against_a_full_history_and_many_held_values_is_filtered_in_time() {
+    // The history at its fullest: 256 values of 4 KiB, a megabyte; and 64 values held now, JIT configurations' size.
+    // Random enough characters, the same each run.
+    let value = |seed: u64, len: usize| -> String {
+        let mut state = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                char::from(
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+                        [(state >> 33) as usize % 62],
+                )
+            })
+            .collect()
+    };
+    let held = Held::new(
+        (0..256)
+            .map(|n| value(n, 4096))
+            .chain((0..64).map(|n| value(1000 + n, 3000)))
+            .chain((0..300).map(|n| value(5000 + n, 40))),
+    );
+    let ordinary: String = (0..12_000)
+        .map(|i| {
+            format!(
+                "2026-12-05T10:00:{:02}Z INFO  cf_daemon::service a scale set is served scale_set=mac-b--codefusion-cc--runner--cf-2g id={i}\n",
+                i % 60
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let out = filter(&ordinary, &held);
+    let took = started.elapsed();
+    assert_eq!(held.len(), 620);
+    assert_eq!(out, ordinary, "nothing of it is held");
+    assert!(took < FILTER_TIME_MAX, "{took:?}");
+    eprintln!(
+        "a megabyte of ordinary lines against {} held values: {took:?}",
+        held.len()
+    );
+}
+
+// ---- copies of held values ----
+
+#[global_allocator]
+static WATCH: cf_secret::watch::Watch = cf_secret::watch::Watch;
+
+#[test]
+fn the_filter_lets_go_of_no_copy_of_a_held_value_unzeroed() {
+    let secret = "Zq9xLm2wPq7Rt4Ys8Uv3Wx";
+    // Made before the look: the test's own text, with the value in every form the filter reads.
+    let text = format!(
+        "a {secret} b {} c {} d {:?} e\nf {}\n{} g",
+        URL_SAFE_NO_PAD.encode(format!("x{secret}")),
+        secret.replace('x', "%78"),
+        secret,
+        &secret[..10],
+        &secret[10..]
+    );
+    let values = vec![secret.to_string(), "a second held value".to_string()];
+    let watch = cf_secret::watch::look_for(secret.as_bytes());
+    let held = Held::new(values);
+    let out = filter(&text, &held);
+    let answer = tail(text.as_bytes(), true, &held, &lines(500));
+    drop(held);
+    let found = watch.found();
+    drop(watch);
+    assert_eq!(found, 0, "a copy was let go unzeroed");
+    assert_eq!(pieces_in(&out, secret), Vec::<String>::new(), "{out}");
+    assert_eq!(pieces_in(&answer.log, secret), Vec::<String>::new());
+}
+
+#[test]
+fn the_values_read_for_the_filter_are_let_go_of_zeroed() {
+    let wrapped = cf_secret::Secret::new("Wr4pp3dV4lu3Xq9z".to_string());
+    let env = vec![
+        (
+            "GITHUB_TOKEN".into(),
+            std::ffi::OsString::from("3nvV4lu3Xq9zAb7c"),
+        ),
+        ("PATH".into(), std::ffi::OsString::from("/usr/bin")),
+    ];
+    for value in ["Wr4pp3dV4lu3Xq9z", "3nvV4lu3Xq9zAb7c"] {
+        let text = format!("[{value}]");
+        let watch = cf_secret::watch::look_for(value.as_bytes());
+        let held = Held::new(cf_daemon::log_tail::held_values().chain(secret_env(env.clone())));
+        assert_eq!(filter(&text, &held), "[[removed]]");
+        drop(held);
+        assert_eq!(watch.found(), 0, "{value}");
+    }
+    drop(wrapped);
+}
+
+/// Whether a type shows itself through `$shown`, found at compile time for a concrete type.
+macro_rules! shows {
+    ($t:ty, $shown:path) => {{
+        struct Probe<T>(std::marker::PhantomData<T>);
+        #[allow(dead_code)]
+        trait Yes {
+            fn shows(&self) -> bool {
+                true
+            }
+        }
+        impl<T: $shown> Yes for Probe<T> {}
+        #[allow(dead_code)]
+        trait No {
+            fn shows(&self) -> bool {
+                false
+            }
+        }
+        impl<T> No for &Probe<T> {}
+        (&Probe::<$t>(std::marker::PhantomData)).shows()
+    }};
+}
+
+#[test]
+fn nothing_that_holds_held_values_can_be_printed_or_serialized() {
+    // The probe sees what does.
+    assert!(shows!(String, std::fmt::Debug));
+    assert!(shows!(String, serde::Serialize));
+    assert!(!shows!(Held, std::fmt::Debug));
+    assert!(!shows!(Held, std::fmt::Display));
+    assert!(!shows!(Held, serde::Serialize));
+    assert!(!shows!(cf_secret::Wiped<String>, std::fmt::Debug));
+    assert!(!shows!(cf_secret::Wiped<String>, std::fmt::Display));
+    assert!(!shows!(cf_secret::Wiped<Vec<u8>>, serde::Serialize));
+    // What the record hands out.
+    assert!(!shows!(Vec<cf_secret::Wiped<Vec<u8>>>, std::fmt::Debug));
+    assert!(!shows!(Vec<cf_secret::Wiped<Vec<u8>>>, serde::Serialize));
+}
