@@ -4,6 +4,7 @@
 
 mod support;
 
+use cf_daemon::Reach;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -66,7 +67,7 @@ impl Listeners {
     }
 
     fn ask(&mut self, w: &World, i: usize) {
-        self.offers[i] = w.m.offer_room(&set(i), SIZE, None) > 0;
+        self.offers[i] = w.m.offer_room(&set(i), SIZE, None, Reach::Alone) > 0;
     }
 
     fn all_ask(&mut self, w: &World) {
@@ -183,15 +184,15 @@ fn one_free() -> World {
 #[test]
 fn scale_sets_share_the_room_their_polls_offer() {
     let w = one_free();
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, None),
+        w.m.offer_room(&set(1), SIZE, None, Reach::Alone),
         0,
         "the one free machine is offered by the first poll already"
     );
-    assert_eq!(w.m.offer_room(&set(2), SIZE, None), 0);
+    assert_eq!(w.m.offer_room(&set(2), SIZE, None, Reach::Alone), 0);
     assert_eq!(
-        w.m.offer_room(&set(0), SIZE, None),
+        w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
         1,
         "a poll that asks again offers what its last one did"
     );
@@ -200,17 +201,17 @@ fn scale_sets_share_the_room_their_polls_offer() {
 #[test]
 fn room_a_poll_offered_is_offered_again_once_its_job_starts_or_the_room_goes() {
     let w = one_free();
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     // GitHub assigns the job: the machine is full, and no poll offers anything.
     let Claim::Start(job) = w.m.claim(SIZE, None) else {
         panic!("the offered room was there");
     };
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 0);
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 0);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 0);
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Alone), 0);
     // It ends: the next poll to ask gets the room.
     w.m.release(job);
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 1);
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 0);
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Alone), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 0);
 }
 
 #[test]
@@ -218,9 +219,9 @@ fn a_size_offered_counts_against_every_other_size() {
     // Room for two machines of the size, or one twice as large.
     let w = World::new(2);
     assert_eq!(Size::G4.vm_bytes(), 2 * SIZE.vm_bytes());
-    assert_eq!(w.m.offer_room(&set(0), Size::G4, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), Size::G4, None, Reach::Alone), 1);
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, None),
+        w.m.offer_room(&set(1), SIZE, None, Reach::Alone),
         0,
         "the large machine offered takes the room of two"
     );
@@ -231,22 +232,22 @@ fn a_scale_set_with_jobs_queued_goes_before_those_without() {
     let w = one_free();
     w.m.set_demand(BTreeMap::from([(set(0), false), (set(1), true), (set(2), false)]));
     assert_eq!(
-        w.m.offer_room(&set(0), SIZE, None),
+        w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
         1,
         "with no other poll offering, one without jobs offers too"
     );
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, None),
+        w.m.offer_room(&set(1), SIZE, None, Reach::Alone),
         1,
         "one with jobs queued is not kept out by it"
     );
     assert_eq!(
-        w.m.offer_room(&set(2), SIZE, None),
+        w.m.offer_room(&set(2), SIZE, None, Reach::Alone),
         0,
         "one without jobs is kept out by both"
     );
     assert_eq!(
-        w.m.offer_room(&set(3), SIZE, None),
+        w.m.offer_room(&set(3), SIZE, None, Reach::Alone),
         0,
         "nor does one whose queue was not read get past them"
     );
@@ -260,20 +261,20 @@ fn scale_sets_of_two_repositories_with_the_same_number_are_two() {
     let busy = ("codefusion-cc/busy".to_string(), 15);
     let idle = ("codefusion-cc/idle".to_string(), 15);
     w.m.set_demand(BTreeMap::from([(busy.clone(), true), (idle.clone(), false)]));
-    assert_eq!(w.m.offer_room(&busy, SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&busy, SIZE, None, Reach::Alone), 1);
     assert_eq!(
-        w.m.offer_room(&idle, SIZE, None),
+        w.m.offer_room(&idle, SIZE, None, Reach::Alone),
         0,
         "the other repository's poll neither ends the offer nor gets the room"
     );
     assert_eq!(
-        w.m.offer_room(&busy, SIZE, None),
+        w.m.offer_room(&busy, SIZE, None, Reach::Alone),
         1,
         "the busy set's second poll offers the room again, so GitHub sees it twice"
     );
     w.m.withdraw_offer(&idle);
     assert_eq!(
-        w.m.offer_room(&busy, SIZE, None),
+        w.m.offer_room(&busy, SIZE, None, Reach::Alone),
         1,
         "nor does the other one's withdrawal take the room from it"
     );
@@ -282,18 +283,18 @@ fn scale_sets_of_two_repositories_with_the_same_number_are_two() {
 #[test]
 fn an_offer_github_never_fills_stands_no_longer_than_a_poll() {
     let w = one_free();
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     // Its listener asks no more: it stopped, or lost its session. The Mac's own clock may race meanwhile.
     pass(&w.m, 600);
     w.clock.advance(OFFER_STANDS - Duration::from_secs(1));
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, None),
+        w.m.offer_room(&set(1), SIZE, None, Reach::Alone),
         0,
         "the first poll may still be in flight"
     );
     w.clock.advance(Duration::from_secs(1));
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, None),
+        w.m.offer_room(&set(1), SIZE, None, Reach::Alone),
         1,
         "it has ended by now, and its room is offered again"
     );
@@ -317,7 +318,7 @@ fn a_machine_with_room_still_fills_every_slot_and_a_full_one_takes_nothing() {
     assert_eq!(room, 3, "the pool's hosts run three cf-4g at once");
     // Every scale set asks: as many offer as there are slots, however many sets there are.
     let offered = (0..8)
-        .filter(|&i| w.m.offer_room(&set(i), Size::G4, None) > 0)
+        .filter(|&i| w.m.offer_room(&set(i), Size::G4, None, Reach::Alone) > 0)
         .count();
     assert_eq!(offered, 3);
     // Two of the jobs come: the third slot is still offered, by one poll.
@@ -325,7 +326,7 @@ fn a_machine_with_room_still_fills_every_slot_and_a_full_one_takes_nothing() {
         assert!(matches!(w.m.claim(Size::G4, None), Claim::Start(_)));
     }
     let offered = (0..8)
-        .filter(|&i| w.m.offer_room(&set(i), Size::G4, None) > 0)
+        .filter(|&i| w.m.offer_room(&set(i), Size::G4, None, Reach::Alone) > 0)
         .count();
     assert_eq!(offered, 1);
     // What else runs takes the memory: no poll offers anything, and no job is acquired.
@@ -333,7 +334,7 @@ fn a_machine_with_room_still_fills_every_slot_and_a_full_one_takes_nothing() {
     w.m.with_host(|host| host.set(|r| r.available_bytes = floor + GIB));
     pass(&w.m, 1);
     let offered = (0..8)
-        .filter(|&i| w.m.offer_room(&set(i), Size::G4, None) > 0)
+        .filter(|&i| w.m.offer_room(&set(i), Size::G4, None, Reach::Alone) > 0)
         .count();
     assert_eq!(offered, 0);
     assert!(w.m.reserve(Size::G4).is_err(), "a full machine acquires no job");
@@ -346,48 +347,48 @@ fn a_machine_with_room_still_fills_every_slot_and_a_full_one_takes_nothing() {
 fn a_deploy_sets_poll_takes_the_room_from_the_polls_of_other_sizes_in_flight() {
     let w = one_free();
     assert_eq!(
-        w.m.offer_room(&set(0), SIZE, None),
+        w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
         1,
         "alone, a cf-2g poll offers the room"
     );
     w.m.set_demand(BTreeMap::from([(set(1), true)]));
     let rung = w.nudges();
     assert_eq!(
-        w.m.offer_room(&set(1), Size::Deploy2, None),
+        w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone),
         1,
         "the deploy set's poll is offered the room all the same"
     );
     assert_eq!(w.nudges(), rung + 1, "and the cf-2g poll in flight ends");
     assert_eq!(
-        w.m.offer_room(&set(0), SIZE, None),
+        w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
         0,
         "asked again, it offers none"
     );
     assert_eq!(
-        w.m.offer_room(&set(2), SIZE, None),
+        w.m.offer_room(&set(2), SIZE, None, Reach::Alone),
         0,
         "nor does another cf-2g set"
     );
     for poll in 0..4 {
         assert_eq!(
-            w.m.offer_room(&set(1), Size::Deploy2, None),
+            w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone),
             1,
             "the deploy's poll {poll}"
         );
         assert_eq!(
-            w.m.offer_room(&set(0), SIZE, None),
+            w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
             0,
             "beside the deploy's poll {poll}"
         );
         assert_eq!(
-            w.m.offer_room(&set(2), SIZE, None),
+            w.m.offer_room(&set(2), SIZE, None, Reach::Alone),
             0,
             "beside the deploy's poll {poll}"
         );
     }
     // The deploy set stops offering: a cf-2g set gets the room at once.
     w.m.withdraw_offer(&set(1));
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
 }
 
 /// An idle deploy set, or one whose queue nobody could read, takes its turn as any set does: on a full host it would
@@ -395,26 +396,30 @@ fn a_deploy_sets_poll_takes_the_room_from_the_polls_of_other_sizes_in_flight() {
 #[test]
 fn a_deploy_set_with_no_deploy_known_queued_takes_no_room_from_the_others() {
     let w = one_free();
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     let rung = w.nudges();
     assert_eq!(
-        w.m.offer_room(&set(1), Size::Deploy2, None),
+        w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone),
         0,
         "its queue is unread"
     );
     w.m.set_demand(BTreeMap::from([(set(1), false)]));
-    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 0, "nothing queued");
+    assert_eq!(
+        w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone),
+        0,
+        "nothing queued"
+    );
     assert_eq!(w.nudges(), rung, "no poll of another size ends");
     assert_eq!(
-        w.m.offer_room(&set(0), SIZE, None),
+        w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
         1,
         "the cf-2g set keeps its room"
     );
 
     w.m.set_demand(BTreeMap::from([(set(1), true)]));
     assert_eq!(w.nudges(), rung + 1, "the deploy set's poll asks again");
-    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 0);
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 0);
 }
 
 /// An idle deploy set that polled first costs no other set its room: on a host with room for one machine and no
@@ -424,21 +429,21 @@ fn an_idle_deploy_sets_offer_costs_another_set_no_room() {
     let w = one_free();
     w.m.set_demand(BTreeMap::from([(set(0), false), (set(1), false)]));
     assert_eq!(
-        w.m.offer_room(&set(1), Size::Deploy2, None),
+        w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone),
         1,
         "alone, it offers the room"
     );
     assert_eq!(
-        w.m.offer_room(&set(0), SIZE, None),
+        w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
         1,
         "the cf-2g set offers it as well"
     );
     // Unread, an idle deploy set is no cost either.
     let w = one_free();
-    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     assert_eq!(
-        w.m.offer_room(&set(2), SIZE, None),
+        w.m.offer_room(&set(2), SIZE, None, Reach::Alone),
         0,
         "a second cf-2g set still waits behind the first"
     );
@@ -449,20 +454,20 @@ fn an_idle_deploy_sets_offer_costs_another_set_no_room() {
 #[test]
 fn a_deploy_sets_poll_with_room_beside_the_others_rings_no_bell() {
     let w = World::new(2);
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     let rung = w.nudges();
-    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone), 1);
     assert_eq!(w.nudges(), rung, "room for both: no poll ends");
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     assert_eq!(
-        w.m.offer_room(&set(2), SIZE, None),
+        w.m.offer_room(&set(2), SIZE, None, Reach::Alone),
         1,
         "the idle deploy set's offer costs it nothing"
     );
     w.m.set_demand(BTreeMap::from([(set(1), true)]));
-    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None, Reach::Alone), 1);
     assert_eq!(
-        w.m.offer_room(&set(2), SIZE, None),
+        w.m.offer_room(&set(2), SIZE, None, Reach::Alone),
         0,
         "with a deploy queued, the two machines are offered"
     );
@@ -476,44 +481,48 @@ fn free_of(w: &World, size: Size) -> usize {
 fn jobs_queued_for_a_scale_set_end_the_polls_of_those_without() {
     let w = one_free();
     w.m.set_demand(BTreeMap::from([(set(0), false), (set(1), false)]));
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     let rung = w.nudges();
     w.m.set_demand(BTreeMap::from([(set(0), false), (set(1), false)]));
     assert_eq!(w.nudges(), rung, "nothing new is queued");
     w.m.set_demand(BTreeMap::from([(set(0), false), (set(1), true)]));
     assert_eq!(w.nudges(), rung + 1, "the polls ask again");
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Alone), 1);
 }
 
 #[test]
 fn a_scale_set_that_stops_offering_gives_its_room_back_at_once() {
     let w = one_free();
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 0);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Alone), 0);
     // Its job waited too long, or its listener went away: it offers nothing from now on.
     w.m.withdraw_offer(&set(0));
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 1, "not a minute later");
+    assert_eq!(
+        w.m.offer_room(&set(1), SIZE, None, Reach::Alone),
+        1,
+        "not a minute later"
+    );
 }
 
 #[test]
 fn room_offered_by_no_poll_that_reached_github_does_not_use_up_the_turn() {
     let w = one_free();
     // The first set's turn: two polls that offer the room; the second set, passed over, waits for it.
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 0);
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Alone), 0);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 1);
     assert_eq!(
-        w.m.offer_room(&set(0), SIZE, None),
+        w.m.offer_room(&set(0), SIZE, None, Reach::Alone),
         0,
         "the first set's turn is over"
     );
     // The second set's turn starts with a number a nudge replaced before any poll carried it.
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 1);
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Alone), 1);
     w.m.offer_not_sent(&set(1));
-    assert_eq!(w.m.offer_room(&set(1), SIZE, None), 1);
-    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 0);
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Alone), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None, Reach::Alone), 0);
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, None),
+        w.m.offer_room(&set(1), SIZE, None, Reach::Alone),
         1,
         "GitHub saw one poll offer the room: the second is the set's too, or GitHub never assigns it"
     );

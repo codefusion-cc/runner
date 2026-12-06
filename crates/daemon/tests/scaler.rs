@@ -3,6 +3,7 @@
 
 mod support;
 
+use cf_daemon::Reach;
 use std::time::Duration;
 
 use cf_daemon::testing::{pass, settings_for};
@@ -1820,7 +1821,7 @@ async fn offers_past_the_place_limit(places: i64) -> Vec<usize> {
         );
         if making {
             assert_eq!(
-                h.machines.open_slots(cf_budget::Size::G6),
+                h.machines.open_slots(cf_budget::Size::G6, Reach::Alone),
                 0,
                 "no cf-6g fits at {second} s"
             );
@@ -1988,4 +1989,81 @@ async fn a_job_assigned_and_started_here_never_reads_as_left() {
         .await
         .unwrap();
     assert_eq!(left_jobs(&h), []);
+}
+
+/// The mini with a cf-4g machine of 2 vCPUs of another scale set running, holding 4109 MiB, and a cf-6g scale set of
+/// `reach` that polls every 5 s for 15 minutes. Its first poll finds room, GitHub assigns it its job, and the Mac's
+/// other programs take the memory before the job starts; GitHub takes the job back a minute later. Says what each
+/// poll offered after that, and whether the host held the other sizes back for the job while it was here and after.
+async fn a_cf6g_job_taken_back(reach: Reach) -> (Vec<usize>, bool, bool) {
+    let mut settings = support::world::mini();
+    settings.vcpus[cf_budget::Size::G4.index()] = 2;
+    let h = harness_on(settings, Options::default()).await;
+    let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
+    let runner = w.running_sized(cf_budget::Size::G4).await;
+    w.parts
+        .vms
+        .usage(cf_daemon::names::job_name(&runner), support::world::MINI_PEAK, 0);
+    w.parts.vms.resident(
+        cf_daemon::names::job_name(&runner),
+        Some(support::world::MINI_HELD),
+    );
+    h.machines
+        .with_host(|host| host.set(|r| r.available_bytes = 14 * cf_budget::GIB));
+    cf_daemon::testing::pass(&h.machines, 1);
+    let mut cf6g = h.scaler_reaching(cf_budget::Size::G6, reach);
+    assert_eq!(cf6g.scale(None).await.unwrap(), 1, "a cf-6g fits");
+    h.machines
+        .with_host(|host| host.set(|r| r.available_bytes = 5 * cf_budget::GIB));
+    cf_daemon::testing::pass(&h.machines, 1);
+    let job = pull_job(REPO, 2);
+    assert_eq!(
+        cf6g.scale(Some(&assigned(vec![job.clone()], 1))).await.unwrap(),
+        1,
+        "its place"
+    );
+    assert_eq!(h.machines.snapshot().waiting, 1, "it waits for memory");
+    let making = |h: &Harness| h.machines.snapshot().room(cf_budget::Size::G2).why == Some("making-room");
+    let (mut offers, mut held_here, mut held_after) = (Vec::new(), true, false);
+    for second in 1..=15 * 60 {
+        h.clock.advance(Duration::from_secs(1));
+        cf_daemon::testing::pass(&h.machines, 1);
+        if second < 60 {
+            held_here &= making(&h);
+        } else if second == 60 {
+            let taken_back = Message {
+                completed: vec![completed("", "canceled", job.clone())],
+                statistics: counts(0),
+                ..Message::default()
+            };
+            cf6g.scale(Some(&taken_back)).await.unwrap();
+        } else {
+            held_after |= making(&h);
+        }
+        if second > 60 && second % 5 == 0 {
+            offers.push(cf6g.scale(None).await.unwrap());
+        }
+    }
+    (offers, held_here, held_after)
+}
+
+// A Mac offers a place in line, and keeps room for a job GitHub took back, only to a scale set no headless host
+// serves (`ScalerConfig::reach`): the scaler carries the set's reach to its polls and to its jobs' places.
+#[tokio::test]
+async fn on_a_mac_room_for_a_job_taken_back_and_its_place_are_kept_only_for_a_set_no_headless_host_serves() {
+    let (offers, held_here, held_after) = a_cf6g_job_taken_back(Reach::Pool).await;
+    assert!(held_here, "room is made while the job is here");
+    assert!(!held_after, "room kept for a pool job GitHub took back");
+    assert!(
+        offers.iter().all(|offered| *offered == 0),
+        "a pool set's place: {offers:?}"
+    );
+
+    let (offers, held_here, held_after) = a_cf6g_job_taken_back(Reach::Alone).await;
+    assert!(held_here && held_after);
+    assert_eq!(
+        offers.first(),
+        Some(&1),
+        "its place while GitHub has the job back"
+    );
 }

@@ -277,6 +277,8 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
         refusable: true,
         first: false,
         macos: false,
+        // Not GitHub's job, which GitHub cannot take back and hand to another host.
+        pool: false,
     };
     let admission = match slots.claim_in_turn(run.size, None, turn) {
         Claim::Start(ticket) => Admission::Start(ticket),

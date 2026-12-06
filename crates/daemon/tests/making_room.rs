@@ -10,10 +10,12 @@
 mod support;
 
 use cf_budget::{GIB, HOLD_WAIT, Millis, Size, Turn};
+use cf_daemon::Reach;
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
 use cf_daemon::{Claim, EventKind, PASSED_LIMIT, Slots, Ticket};
 use cf_vmhost::End;
+use proptest::prelude::*;
 use support::Log;
 use support::world::{Load, MINI_HELD, MINI_PEAK, Steady, World, mini, mini_with_one, passed_bound as bound};
 
@@ -56,7 +58,7 @@ fn polls(w: &World, size: Size, seconds: u64) -> Vec<usize> {
     (0..seconds)
         .map(|_| {
             pass(&w.m, 1);
-            w.m.open_slots(size)
+            w.m.open_slots(size, Reach::Alone)
         })
         .collect()
 }
@@ -66,7 +68,7 @@ async fn a_cf6g_that_waits_holds_back_the_cf2g_jobs_that_keep_coming_for_two_min
     let log = Log::start();
     let (w, cf4g) = mini_with_a_cf4g().await;
     assert_eq!(
-        w.m.open_slots(Size::G2),
+        w.m.open_slots(Size::G2, Reach::Alone),
         1,
         "a cf-2g machine fits beside the cf-4g one"
     );
@@ -121,7 +123,7 @@ async fn a_size_whose_polls_found_no_room_for_ten_minutes_is_offered_a_place_in_
     assert!(offered[..600].iter().all(|offered| *offered == 0), "{offered:?}");
     assert_eq!(offered[600], 1, "ten minutes without room");
     assert!(
-        w.m.offers_place(Size::G6),
+        w.m.offers_place(Size::G6, Reach::Alone),
         "what it offers is a place in line, no room"
     );
     assert_eq!(
@@ -133,8 +135,11 @@ async fn a_size_whose_polls_found_no_room_for_ten_minutes_is_offered_a_place_in_
     // It is offered on, and the log said it once; the cf-2g jobs still start while no cf-6g one is assigned.
     assert!(polls(&w, Size::G6, 120).iter().all(|offered| *offered == 1));
     assert_eq!(log.lines("a place in line").len(), 1);
-    assert_eq!(w.m.open_slots(Size::G2), 1);
-    assert!(!w.m.offers_place(Size::G2), "a cf-2g machine fits: that is room");
+    assert_eq!(w.m.open_slots(Size::G2, Reach::Alone), 1);
+    assert!(
+        !w.m.offers_place(Size::G2, Reach::Alone),
+        "a cf-2g machine fits: that is room"
+    );
 
     // A cf-8g machine needs 10432 MiB without the Mac's own machines; it has 9229.
     assert!(polls(&w, Size::G8, 900).iter().all(|offered| *offered == 0));
@@ -152,7 +157,7 @@ async fn a_place_in_line_rings_the_bells_once_and_not_at_every_look() {
     let before = w.nudges();
     pass(&w.m, 10);
     assert_eq!(w.nudges(), before + 1, "the polls that offer none are told once");
-    assert_eq!(w.m.open_slots(Size::G6), 1);
+    assert_eq!(w.m.open_slots(Size::G6, Reach::Alone), 1);
     polls(&w, Size::G6, 120);
     assert_eq!(w.nudges(), before + 1);
 }
@@ -166,7 +171,7 @@ async fn a_job_github_takes_back_keeps_its_place_and_the_room_is_given_up_when_i
     let (first, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
     assert_eq!(
-        w.m.open_slots(Size::G6),
+        w.m.open_slots(Size::G6, Reach::Alone),
         0,
         "its job waits in line: no second is asked for"
     );
@@ -175,14 +180,14 @@ async fn a_job_github_takes_back_keeps_its_place_and_the_room_is_given_up_when_i
     pass(&w.m, 60);
     w.m.withdraw(first);
     pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(Size::G6), 1);
+    assert_eq!(w.m.open_slots(Size::G6, Reach::Alone), 1);
     let (cf2g, why) = waits(w.m.claim(Size::G2, None));
     assert_eq!(why, "making-room");
     // GitHub hands it here again within the minute.
     pass(&w.m, 50);
     let (again, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(Size::G6), 0);
+    assert_eq!(w.m.open_slots(Size::G6, Reach::Alone), 0);
 
     // Gone once more, and this time it does not come again: after two minutes the others start.
     pass(&w.m, 10);
@@ -302,7 +307,7 @@ async fn an_empty_mac_whose_other_programs_hold_the_room_stops_making_it() {
     // Once GitHub takes the job back, its scale set offers no place, and the cf-2g jobs start.
     w.m.withdraw(cf6g);
     pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(Size::G6), 0);
+    assert_eq!(w.m.open_slots(Size::G6, Reach::Alone), 0);
     assert!(matches!(w.m.claim(Size::G2, None), Claim::Start(_)));
 }
 
@@ -380,7 +385,7 @@ async fn room_made_for_a_size_the_settings_then_rule_out_is_given_up_at_once() {
     pass(&w.m, 1);
     assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
     assert_eq!(
-        w.m.open_slots(Size::G6),
+        w.m.open_slots(Size::G6, Reach::Alone),
         0,
         "no place for a size the Mac never runs"
     );
@@ -403,7 +408,7 @@ async fn the_size_room_is_made_for_is_promised_the_room_before_the_jobs_held_bac
     w.m.withdraw(cf6g);
     ends(&w, &cf4g);
     // GitHub offers the cf-6g job again: its scale set takes it, ahead of the cf-2g job that waits for it.
-    assert_eq!(w.m.open_slots(Size::G6), 1);
+    assert_eq!(w.m.open_slots(Size::G6, Reach::Alone), 1);
     assert!(w.m.reserve(Size::G6).is_ok());
     assert!(!w.m.ready(cf2g));
     assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
@@ -411,13 +416,7 @@ async fn the_size_room_is_made_for_is_promised_the_room_before_the_jobs_held_bac
 
 /// A Google Compute Engine host of the CI pool: 15.6 GB and 8 CPUs, given to CI, one of many.
 fn gcp() -> World {
-    World::on(cf_budget::Settings::for_headless(
-        cf_budget::HostFacts {
-            total_bytes: 15_600 * cf_budget::MIB,
-            cores: 8,
-        },
-        8,
-    ))
+    World::on(gcp_settings())
 }
 
 /// How long each cf-4g job of the steady load runs.
@@ -504,7 +503,7 @@ async fn a_pool_host_the_console_does_not_name_offers_no_place_and_holds_nothing
         polls(&w, Size::G6, 15 * 60).iter().all(|offered| *offered == 0),
         "a full pool host offered a cf-6g place"
     );
-    assert!(!w.m.offers_place(Size::G6));
+    assert!(!w.m.offers_place(Size::G6, Reach::Alone));
     assert!(log.lines("a place in line").is_empty());
     assert_ne!(
         w.m.snapshot().room(Size::G2).why,
@@ -524,12 +523,20 @@ async fn the_pool_host_the_console_names_starts_the_cf6g_job_within_ten_minutes_
     for _ in 0..3 {
         w.running_sized(Size::G4).await;
     }
-    assert_eq!(w.m.open_slots(Size::G6), 0);
+    assert_eq!(w.m.open_slots(Size::G6, Reach::Alone), 0);
     w.m.make_room_for(Some(Size::G6));
-    assert_eq!(w.m.open_slots(Size::G6), 1, "named, it offers a place at once");
-    assert!(w.m.offers_place(Size::G6));
+    assert_eq!(
+        w.m.open_slots(Size::G6, Reach::Alone),
+        1,
+        "named, it offers a place at once"
+    );
+    assert!(w.m.offers_place(Size::G6, Reach::Alone));
     w.m.make_room_for(None);
-    assert_eq!(w.m.open_slots(Size::G6), 0, "no longer named, no place");
+    assert_eq!(
+        w.m.open_slots(Size::G6, Reach::Alone),
+        0,
+        "no longer named, no place"
+    );
 
     let mut w = gcp();
     w.m.make_room_for(Some(Size::G6));
@@ -795,7 +802,7 @@ async fn a_mac_the_console_names_still_waits_ten_minutes_before_offering_a_place
     let (w, _cf4g) = mini_with_a_cf4g().await;
     w.m.make_room_for(Some(Size::G6));
     assert_eq!(
-        w.m.open_slots(Size::G6),
+        w.m.open_slots(Size::G6, Reach::Alone),
         0,
         "a Mac offered a cf-6g place at once because the console named it"
     );
@@ -951,7 +958,7 @@ async fn a_cf_deploy_4g_that_waits_has_room_made_for_it() {
     let available = settings.away.floor_bytes + 2 * held + GIB / 2;
     w.m.with_host(|host| host.set(|r| r.available_bytes = available));
     pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(Size::G2), 1);
+    assert_eq!(w.m.open_slots(Size::G2, Reach::Alone), 1);
 
     let (deploy, why) = waits(w.m.claim(Size::Deploy4, None));
     assert_eq!(why, "memory");
@@ -964,4 +971,582 @@ async fn a_cf_deploy_4g_that_waits_has_room_made_for_it() {
     w.m.with_host(|host| host.set(|r| r.available_bytes = available + held));
     pass(&w.m, 2);
     assert!(w.m.ready(deploy), "the deploy got the room");
+}
+
+// A Mac decides alone only for the scale sets no headless host serves: a host label (`cf-macos` and the like) or
+// macOS machines, `Reach::Alone`. A set any host of the pool serves, `Reach::Pool`, is offered a place in line on a
+// Mac only for the size the console names, as on a headless host: in production the Mac mini kept offering a place
+// for the cf-6g jobs of ordinary repositories, won them from Linux hosts with room, could not start them, and held
+// every other size back for them, 45% of the time.
+
+/// A scale set of the pool's: a headless host serves its jobs too.
+fn pool_set() -> cf_daemon::SetKey {
+    (support::world::REPO.to_string(), 70)
+}
+
+/// A scale set only hosts like this Mac serve.
+fn alone_set() -> cf_daemon::SetKey {
+    (support::world::REPO.to_string(), 71)
+}
+
+/// The turn of a job of a set of this reach.
+fn turn_of(reach: Reach) -> Turn {
+    Turn {
+        pool: reach.pool(),
+        ..Turn::default()
+    }
+}
+
+/// What a poll of `set`, of `size` and `reach`, offers GitHub.
+fn offer(w: &World, set: &cf_daemon::SetKey, size: Size, reach: Reach) -> usize {
+    w.m.offer_room(set, size, None, reach)
+}
+
+/// Whether the host says it holds every size back for a job in line, or for room made: what the console shows as
+/// "waits for room for a job GitHub already gave it" and "making room for one".
+fn holds_back(w: &World) -> bool {
+    let snapshot = w.m.snapshot();
+    snapshot.reason == "assigned-first"
+        || snapshot.room(Size::G2).why == Some("making-room")
+        || snapshot.room(Size::G4).why == Some("making-room")
+}
+
+#[tokio::test]
+async fn on_a_mac_a_pool_sets_cf6g_polls_offer_nothing_however_long_they_find_no_room() {
+    let log = Log::start();
+    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let (cf2g_set, cf4g_set) = (
+        (support::world::REPO.to_string(), 72),
+        (support::world::REPO.to_string(), 73),
+    );
+    let cf4g_offer = offer(&w, &cf4g_set, Size::G4, Reach::Pool);
+    let mut cf6g = Vec::new();
+    for second in 0..30 * 60 {
+        pass(&w.m, 1);
+        cf6g.push(offer(&w, &pool_set(), Size::G6, Reach::Pool));
+        assert_eq!(
+            offer(&w, &cf2g_set, Size::G2, Reach::Pool),
+            1,
+            "second {second}: a cf-2g fits"
+        );
+        assert_eq!(
+            offer(&w, &cf4g_set, Size::G4, Reach::Pool),
+            cf4g_offer,
+            "second {second}"
+        );
+        assert!(!w.m.offers_place(Size::G6, Reach::Pool), "second {second}");
+        assert!(!holds_back(&w), "second {second}: {:?}", w.m.snapshot().reason);
+    }
+    assert_eq!(cf6g[599], 0, "ten minutes less a second");
+    assert_eq!(cf6g[600], 0, "ten minutes");
+    assert_eq!(cf6g[1799], 0, "thirty minutes");
+    assert!(cf6g.iter().all(|offered| *offered == 0), "{cf6g:?}");
+    assert!(log.lines("a place in line").is_empty());
+    assert!(log.lines("smaller ones keep taking").is_empty());
+    assert!(w.m.snapshot().line.is_empty());
+}
+
+#[tokio::test]
+async fn on_a_mac_a_set_only_hosts_like_it_serve_gets_its_place_at_ten_minutes_as_before() {
+    for kind in [None, Some(cf_daemon::Capped::MacOs)] {
+        let (w, _cf4g) = mini_with_a_cf4g().await;
+        let offered: Vec<usize> = (0..601)
+            .map(|_| {
+                pass(&w.m, 1);
+                w.m.offer_room(&alone_set(), Size::G6, kind, Reach::Alone)
+            })
+            .collect();
+        assert!(
+            offered[..600].iter().all(|offered| *offered == 0),
+            "{kind:?}: {offered:?}"
+        );
+        assert_eq!(offered[600], 1, "{kind:?}: ten minutes without room");
+        assert!(w.m.offers_place(Size::G6, Reach::Alone), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn on_a_mac_a_pool_set_gets_a_place_at_once_while_the_console_names_its_size() {
+    let (w, _cf4g) = mini_with_a_cf4g().await;
+    assert_eq!(offer(&w, &pool_set(), Size::G6, Reach::Pool), 0);
+    w.m.make_room_for(Some(Size::G6));
+    assert_eq!(
+        offer(&w, &pool_set(), Size::G6, Reach::Pool),
+        1,
+        "named: a place at once"
+    );
+    assert!(w.m.offers_place(Size::G6, Reach::Pool));
+    assert_eq!(
+        offer(&w, &pool_set(), Size::G4, Reach::Pool),
+        0,
+        "only the size named"
+    );
+    // A set only hosts like it serve keeps its own ten minutes, as on main.
+    assert_eq!(offer(&w, &alone_set(), Size::G6, Reach::Alone), 0);
+
+    // GitHub hands the job here: room is made for it, and kept while GitHub has it back, since the console names
+    // the size.
+    w.m.set_settings(holding(300)).expect("settings");
+    let (job, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(Reach::Pool)));
+    pass(&w.m, 1);
+    assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+    pass(&w.m, 30);
+    w.m.withdraw(job);
+    pass(&w.m, 1);
+    assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+    assert_eq!(offer(&w, &pool_set(), Size::G6, Reach::Pool), 1);
+
+    w.m.make_room_for(None);
+    assert_eq!(
+        offer(&w, &pool_set(), Size::G6, Reach::Pool),
+        0,
+        "no longer named: none"
+    );
+    assert!(!w.m.offers_place(Size::G6, Reach::Pool));
+    assert_ne!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+}
+
+#[tokio::test]
+async fn a_mac_with_a_pool_set_and_a_set_only_it_serves_of_one_size_gives_the_place_to_the_second_only() {
+    let log = Log::start();
+    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let mut alone = Vec::new();
+    for second in 0..601 {
+        pass(&w.m, 1);
+        assert_eq!(
+            offer(&w, &pool_set(), Size::G6, Reach::Pool),
+            0,
+            "second {second}"
+        );
+        alone.push(offer(&w, &alone_set(), Size::G6, Reach::Alone));
+        assert_eq!(
+            offer(&w, &pool_set(), Size::G6, Reach::Pool),
+            0,
+            "second {second}"
+        );
+    }
+    assert!(alone[..600].iter().all(|offered| *offered == 0), "{alone:?}");
+    assert_eq!(alone[600], 1);
+    assert!(w.m.offers_place(Size::G6, Reach::Alone));
+    assert!(!w.m.offers_place(Size::G6, Reach::Pool));
+
+    // The job of the set only it serves is handed here: room is made for it, and kept while GitHub has it back.
+    w.m.set_settings(holding(300)).expect("settings");
+    let (job, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(Reach::Alone)));
+    pass(&w.m, 1);
+    assert_eq!(log.lines("smaller ones keep taking").len(), 1);
+    assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+    assert_eq!(offer(&w, &pool_set(), Size::G6, Reach::Pool), 0);
+    pass(&w.m, 60);
+    w.m.withdraw(job);
+    pass(&w.m, 1);
+    assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+    assert_eq!(
+        offer(&w, &pool_set(), Size::G6, Reach::Pool),
+        0,
+        "the pool set's poll"
+    );
+    assert_eq!(offer(&w, &alone_set(), Size::G6, Reach::Alone), 1, "the place");
+    assert_eq!(
+        offer(&w, &pool_set(), Size::G6, Reach::Pool),
+        0,
+        "the pool set's poll"
+    );
+}
+
+/// Two cf-6g jobs wait on the mini beside its cf-4g, of sets of reach `first` and `second` in that order, and GitHub
+/// takes them back in that order. Says whether, once both are gone, the host still makes room for the size and a
+/// set only it serves is offered a place.
+async fn two_jobs_of_one_size_taken_back(first: Reach, second: Reach) -> (bool, bool) {
+    let (w, _cf4g) = mini_with_a_cf4g().await;
+    w.m.set_settings(holding(300)).expect("settings");
+    let (one, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(first)));
+    let (two, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(second)));
+    pass(&w.m, 30);
+    assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
+    w.m.withdraw(one);
+    pass(&w.m, 1);
+    assert_eq!(
+        w.m.snapshot().room(Size::G2).why,
+        Some("making-room"),
+        "the other job of the size is still here"
+    );
+    w.m.withdraw(two);
+    pass(&w.m, 1);
+    let making = w.m.snapshot().room(Size::G2).why == Some("making-room");
+    (making, offer(&w, &alone_set(), Size::G6, Reach::Alone) == 1)
+}
+
+#[tokio::test]
+async fn room_made_for_a_size_follows_the_last_of_its_jobs_github_took_back() {
+    assert_eq!(
+        two_jobs_of_one_size_taken_back(Reach::Pool, Reach::Alone).await,
+        (true, true),
+        "the last job gone was of a set only hosts like this serve: room and its place are kept"
+    );
+    assert_eq!(
+        two_jobs_of_one_size_taken_back(Reach::Alone, Reach::Pool).await,
+        (false, false),
+        "the last job gone was a pool job: a host of the pool may run it"
+    );
+}
+
+/// The mini with a cf-4g machine of 2 vCPUs running, its job holding 4109 MiB: a cf-6g one of 4 fits beside it by
+/// the CPUs, and by the memory while the Mac's other programs leave 14 GiB.
+async fn mini_with_a_small_cf4g() -> World {
+    let mut settings = holding(120);
+    settings.vcpus[Size::G4.index()] = 2;
+    let mut w = World::on(settings);
+    let runner = w.running_sized(Size::G4).await;
+    w.parts.vms.usage(job_name(&runner), MINI_PEAK, 0);
+    w.parts.vms.resident(job_name(&runner), Some(HELD));
+    w.m.with_host(|host| host.set(|r| r.available_bytes = 14 * GIB));
+    pass(&w.m, 1);
+    w
+}
+
+/// A cf-6g job of a set of `reach` is offered room that is there, GitHub assigns it, and the person's apps take the
+/// memory before it starts. A minute later GitHub takes it back. Says whether room was made for it while it was
+/// here, and whether after it left the host still held the others back and the set's poll got a place.
+async fn taken_back_after_the_memory_went(reach: Reach) -> (bool, bool, bool) {
+    let w = mini_with_a_small_cf4g().await;
+    let set = if reach.pool() { pool_set() } else { alone_set() };
+    assert_eq!(
+        offer(&w, &set, Size::G6, reach),
+        1,
+        "a cf-6g fits now: {:?}",
+        w.m.snapshot().room(Size::G6)
+    );
+    assert!(!w.m.offers_place(Size::G6, reach), "room, not a place");
+    w.m.with_host(|host| host.set(|r| r.available_bytes = AVAILABLE));
+    pass(&w.m, 1);
+    let (job, why) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(reach)));
+    assert_eq!(why, "memory");
+    pass(&w.m, 1);
+    let mut made = true;
+    for _ in 0..60 {
+        made &= w.m.snapshot().room(Size::G2).why == Some("making-room");
+        made &= w.m.snapshot().line.first().is_some_and(|job| job.holds);
+        pass(&w.m, 1);
+    }
+    w.m.withdraw(job);
+    pass(&w.m, 1);
+    let held = holds_back(&w);
+    let place = offer(&w, &set, Size::G6, reach) == 1;
+    (made, held, place)
+}
+
+#[tokio::test]
+async fn a_pool_job_assigned_on_room_that_went_holds_while_here_and_nothing_once_github_took_it_back() {
+    let log = Log::start();
+    assert_eq!(
+        taken_back_after_the_memory_went(Reach::Pool).await,
+        (true, false, false),
+        "(room made while here, others held back after, a place after)"
+    );
+    assert_eq!(
+        log.lines("a host of the pool may run it"),
+        [
+            "no more room is made for this size: the others start again size=\"cf-6g\" why=\"GitHub took the job back and a host of the pool may run it: none is held back to win it again\""
+        ]
+    );
+    // A set only hosts like it serve keeps its room, and its place, for the job GitHub hands out again.
+    assert_eq!(
+        taken_back_after_the_memory_went(Reach::Alone).await,
+        (true, true, true)
+    );
+}
+
+#[tokio::test]
+async fn a_pool_job_taken_back_leaves_no_room_made_and_no_place_for_the_next_ten_minutes() {
+    let w = mini_with_a_small_cf4g().await;
+    assert_eq!(offer(&w, &pool_set(), Size::G6, Reach::Pool), 1);
+    w.m.with_host(|host| host.set(|r| r.available_bytes = AVAILABLE));
+    pass(&w.m, 1);
+    let (job, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(Reach::Pool)));
+    pass(&w.m, 30);
+    w.m.withdraw(job);
+    for second in 0..15 * 60 {
+        pass(&w.m, 1);
+        assert_eq!(
+            offer(&w, &pool_set(), Size::G6, Reach::Pool),
+            0,
+            "second {second}"
+        );
+        assert!(!holds_back(&w), "second {second}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_mac_offers_a_pool_sets_cf6g_poll_what_fits() {
+    let w = World::on(mini());
+    pass(&w.m, 1);
+    let alone = w.m.open_slots(Size::G6, Reach::Alone);
+    assert!(alone > 0);
+    assert_eq!(w.m.open_slots(Size::G6, Reach::Pool), alone);
+    assert_eq!(offer(&w, &pool_set(), Size::G6, Reach::Pool), 1);
+    assert!(!w.m.offers_place(Size::G6, Reach::Pool));
+}
+
+/// The Mac mini as it is now: 4 CPUs for jobs, a cf-2g or cf-4g machine of 2 vCPUs, a cf-6g one of 4.
+fn mini_of_four() -> cf_budget::Settings {
+    let mut settings = mini();
+    settings.away.cpus = 4;
+    settings.in_use.cpus = 4;
+    settings.vcpus = [2, 2, 4, 4];
+    settings
+}
+
+/// Forty minutes of the Mac mini under cf-2g jobs that leave it empty never: two of [`JOB_S`] half a job apart,
+/// each followed by the next. A cf-6g job of a set of `reach` is queued at GitHub throughout: GitHub hands it here
+/// whenever the set's poll offers room, and takes it back after five minutes. Says for how many seconds the host
+/// held the others back for it, and whether it was ever handed here.
+async fn mini_under_cf2g_jobs_with_a_cf6g_queued(reach: Reach) -> (u64, bool) {
+    let mut w = World::on(mini_of_four());
+    let load = Load {
+        size: Size::G2,
+        job_s: JOB_S,
+        phases: vec![0, JOB_S / 2],
+    };
+    let mut steady = Steady::start(&mut w, &load, false).await;
+    let set = if reach.pool() { pool_set() } else { alone_set() };
+    let mut here: Option<(Ticket, u64)> = None;
+    let (mut held, mut handed, mut started) = (0, false, false);
+    for second in 0..40 * 60 {
+        steady.pass(&w, 1);
+        match here {
+            Some((job, since)) if second - since >= 300 => {
+                w.m.withdraw(job);
+                here = None;
+            }
+            Some((job, _)) if w.m.ready(job) => {
+                // The others were held back until it had room.
+                steady.begin(&mut w, job, Size::G6).await;
+                here = None;
+                started = true;
+            }
+            Some(_) => {}
+            None if started => {}
+            None => {
+                if offer(&w, &set, Size::G6, reach) == 1 {
+                    handed = true;
+                    let (job, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(reach)));
+                    here = Some((job, second));
+                }
+            }
+        }
+        if holds_back(&w) {
+            held += 1;
+        }
+        steady.settle(&mut w).await;
+        // The small jobs alone never leave it empty.
+        assert!(
+            !reach.pool() || !w.m.snapshot().machines.is_empty(),
+            "second {second}: the host was empty"
+        );
+    }
+    (held, handed)
+}
+
+#[tokio::test]
+async fn the_mac_mini_under_small_jobs_never_holds_them_back_for_a_pool_cf6g_job() {
+    assert_eq!(
+        mini_under_cf2g_jobs_with_a_cf6g_queued(Reach::Pool).await,
+        (0, false),
+        "(seconds held back, handed here)"
+    );
+    // The rule of before, which a set only hosts like it serve still has: the same run holds them back.
+    let (held, handed) = mini_under_cf2g_jobs_with_a_cf6g_queued(Reach::Alone).await;
+    assert!(handed && held >= 60, "held back {held} s");
+}
+
+/// What happens on a host, one step of a property.
+#[derive(Clone, Debug)]
+enum Step {
+    /// Time passes, a look each second.
+    Pass(u64),
+    /// GitHub assigns a job of this size.
+    Assign(Size),
+    /// GitHub takes back the job that waits at this place in line, counted round.
+    TakeBack(usize),
+    /// The job of the machine at this place, counted round, ends.
+    End(usize),
+    /// The console names this size, or none.
+    Name(Option<Size>),
+    /// The Mac's other programs take memory, or give it back.
+    Memory(bool),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let size = prop::sample::select(vec![Size::G2, Size::G4, Size::G6]);
+    prop_oneof![
+        4 => (1u64..240).prop_map(Step::Pass),
+        3 => size.clone().prop_map(Step::Assign),
+        1 => (0usize..8).prop_map(Step::TakeBack),
+        2 => (0usize..8).prop_map(Step::End),
+        1 => prop::option::of(size).prop_map(Step::Name),
+        1 => any::<bool>().prop_map(Step::Memory),
+    ]
+}
+
+/// One host and the jobs on it, driven by [`Step`]s, its jobs and polls all of one `reach`.
+struct Driven {
+    w: World,
+    reach: Reach,
+    waiting: Vec<(Ticket, Size)>,
+    running: Vec<String>,
+}
+
+/// What a host showed after a step, all that a poll, a job or the console sees.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    offers: Vec<(usize, bool)>,
+    assigned: Option<String>,
+    started: usize,
+    reason: String,
+    rooms: Vec<Option<&'static str>>,
+}
+
+impl Driven {
+    fn new(settings: cf_budget::Settings, reach: Reach) -> Driven {
+        let w = World::on(settings);
+        pass(&w.m, 1);
+        Driven {
+            w,
+            reach,
+            waiting: Vec::new(),
+            running: Vec::new(),
+        }
+    }
+
+    async fn apply(&mut self, step: &Step) -> Seen {
+        let mut assigned = None;
+        match *step {
+            Step::Pass(seconds) => pass(&self.w.m, seconds),
+            Step::Assign(size) => match self.w.m.claim_in_turn(size, None, turn_of(self.reach)) {
+                Claim::Start(ticket) => {
+                    let runner = support::world::begin(&mut self.w, ticket, size).await;
+                    self.running.push(runner);
+                    assigned = Some("start".to_string());
+                }
+                Claim::Waits { ticket, why } => {
+                    self.waiting.push((ticket, size));
+                    assigned = Some(why);
+                }
+                Claim::Never(why) => assigned = Some(why),
+            },
+            Step::TakeBack(at) if !self.waiting.is_empty() => {
+                let (ticket, _) = self.waiting.remove(at % self.waiting.len());
+                self.w.m.withdraw(ticket);
+            }
+            Step::End(at) if !self.running.is_empty() => {
+                let runner = self.running.remove(at % self.running.len());
+                self.w.parts.vms.end(job_name(&runner), End::Ok);
+                self.w.github(EventKind::Completed, &runner, "succeeded");
+                pass(&self.w.m, 2);
+            }
+            Step::Name(size) => self.w.m.make_room_for(size),
+            Step::Memory(taken) => {
+                let available = if taken { AVAILABLE } else { 14 * GIB };
+                self.w
+                    .m
+                    .with_host(|host| host.set(|r| r.available_bytes = available));
+                pass(&self.w.m, 1);
+            }
+            Step::TakeBack(_) | Step::End(_) => {}
+        }
+        let mut started = 0;
+        for (ticket, size) in std::mem::take(&mut self.waiting) {
+            if self.w.m.ready(ticket) {
+                let runner = support::world::begin(&mut self.w, ticket, size).await;
+                self.running.push(runner);
+                started += 1;
+            } else {
+                self.waiting.push((ticket, size));
+            }
+        }
+        let offers = Size::ALL
+            .into_iter()
+            .map(|size| {
+                let set = (support::world::REPO.to_string(), 100 + size.index() as i64);
+                let offered = self.w.m.offer_room(&set, size, None, self.reach);
+                self.w.m.withdraw_offer(&set);
+                (offered, self.w.m.offers_place(size, self.reach))
+            })
+            .collect();
+        let snapshot = self.w.m.snapshot();
+        Seen {
+            offers,
+            assigned,
+            started,
+            reason: snapshot.reason.clone(),
+            rooms: Size::ALL
+                .into_iter()
+                .map(|size| snapshot.room(size).why)
+                .collect(),
+        }
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// A headless host is one of the pool for every scale set: whether a set and its jobs are of the pool's or only
+    /// such hosts serve them changes nothing it offers, starts or says, named or not. Its set of `Reach::Alone`
+    /// takes main's path: there `may_make` and the place are what they were.
+    #[test]
+    fn a_headless_host_does_the_same_for_a_pool_set_as_for_any(steps in prop::collection::vec(step(), 1..40)) {
+        runtime().block_on(async {
+            let mut pool = Driven::new(gcp_settings(), Reach::Pool);
+            let mut alone = Driven::new(gcp_settings(), Reach::Alone);
+            for (at, step) in steps.iter().enumerate() {
+                let (seen_pool, seen_alone) = (pool.apply(step).await, alone.apply(step).await);
+                prop_assert_eq!(seen_pool, seen_alone, "step {}: {:?}", at, step);
+            }
+            Ok(())
+        })?;
+    }
+
+    /// On a Mac, whatever happens, a pool set's poll is offered a place in line only for the size the console names.
+    #[test]
+    fn on_a_mac_a_pool_set_gets_a_place_only_for_the_size_the_console_names(
+        steps in prop::collection::vec(step(), 1..40),
+    ) {
+        runtime().block_on(async {
+            let mut mac = Driven::new(holding(120), Reach::Pool);
+            mac.w.running_sized(Size::G4).await;
+            let mut named = None;
+            for (at, step) in steps.iter().enumerate() {
+                if let Step::Name(size) = step {
+                    named = *size;
+                }
+                let seen = mac.apply(step).await;
+                for (size, (offered, place)) in Size::ALL.into_iter().zip(seen.offers) {
+                    if place {
+                        prop_assert_eq!(named, Some(size), "step {}: {:?}", at, step);
+                        prop_assert_eq!(offered, 1);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+}
+
+/// A Google Compute Engine host of the CI pool's settings ([`gcp`]).
+fn gcp_settings() -> cf_budget::Settings {
+    cf_budget::Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 15_600 * cf_budget::MIB,
+            cores: 8,
+        },
+        8,
+    )
 }

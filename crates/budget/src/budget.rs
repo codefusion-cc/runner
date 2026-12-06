@@ -29,6 +29,10 @@ pub struct Turn {
     /// A macOS machine (`cf-macos-gpu`): it gets the macOS vCPUs ([`Settings::macos_vcpus`]), not its size's, and
     /// admission counts those.
     pub macos: bool,
+    /// A job of a scale set a headless host could serve too: neither a macOS machine nor one asking for a host label
+    /// (`cf-macos` and the like). The budget only carries it, to [`Waiting::pool`]: a host that decides alone keeps
+    /// no room made for such a job once GitHub took it back, since a host of the pool may run it at once.
+    pub pool: bool,
 }
 
 /// One assigned job that waits for room.
@@ -350,6 +354,8 @@ pub struct Waiting {
     /// Whether it holds the host now: whether no slot of any size is granted past it ([`Budget::holds_up`]). Never
     /// while the host is closed for all alike: `why` then says what closes it.
     pub holds: bool,
+    /// Whether it is a job a headless host could run too ([`Turn::pool`]).
+    pub pool: bool,
 }
 
 /// One VM's share of the host, as admission counts it.
@@ -1817,6 +1823,7 @@ impl Budget {
                     never: ruled_out.is_some(),
                     waited: now.elapsed.since(waiter.since),
                     holds: holds && closed.is_none(),
+                    pool: turn.pool,
                 }
             })
             .collect()

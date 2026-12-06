@@ -3,6 +3,7 @@
 
 mod support;
 
+use cf_daemon::Reach;
 use std::sync::Arc;
 
 use cf_budget::{Size, Turn};
@@ -56,16 +57,19 @@ async fn both_slots_full_with_a_line_a_job_put_first_is_offered_room_and_gets_a_
     let ops = First::new(w.m.clone());
     let set = (REPO.to_string(), SET);
     assert_eq!(
-        w.m.offer_room(&set, Size::G2, None),
+        w.m.offer_room(&set, Size::G2, None, Reach::Alone),
         0,
         "the others' polls offer nothing"
     );
     assert_eq!(
-        ops.offer_room(&ops_set(), Size::G2, None),
+        ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone),
         1,
         "its poll offers room"
     );
-    assert!(!ops.offers_place(Size::G2), "room, not a place in line");
+    assert!(
+        !ops.offers_place(Size::G2, Reach::Alone),
+        "room, not a place in line"
+    );
 
     // GitHub assigns it: it starts beside the two.
     let Claim::Start(ticket) = ops.claim_in_turn(Size::G2, None, put_first()) else {
@@ -84,7 +88,7 @@ async fn both_slots_full_with_a_line_a_job_put_first_is_offered_room_and_gets_a_
         "the line still waits"
     );
     // Its room is taken: the next poll offers none.
-    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None), 0);
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone), 0);
 }
 
 #[tokio::test]
@@ -114,7 +118,7 @@ async fn two_jobs_put_first_at_once_the_second_takes_the_next_slot_before_the_li
         panic!("the second waits");
     };
     assert_eq!(
-        ops.offer_room(&ops_set(), Size::G2, None),
+        ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone),
         0,
         "no third offer while one waits"
     );
@@ -156,7 +160,7 @@ async fn a_paused_host_offers_a_scale_set_whose_jobs_go_first_nothing() {
     w.m.pause(true);
     pass(&w.m, 1);
     assert!(ops.held());
-    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None), 0);
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone), 0);
     assert!(ops.reserve(Size::G2).is_err());
 }
 
@@ -186,21 +190,21 @@ async fn with_nothing_of_its_own_queued_it_offers_what_any_scale_set_does_and_as
     let (w, _, _) = full_with_a_line().await;
     let ops = First::new(w.m.clone());
     assert_eq!(
-        ops.offer_room(&ops_set(), Size::G2, None),
+        ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone),
         1,
         "nobody read the queue yet: room of its own"
     );
     let nudges = w.nudges();
     w.m.set_demand([(ops_set(), false)].into());
     assert_eq!(
-        ops.offer_room(&ops_set(), Size::G2, None),
+        ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone),
         0,
         "nothing queued: the host is full for it"
     );
     assert_eq!(w.nudges(), nudges);
     w.m.set_demand([(ops_set(), true)].into());
     assert!(w.nudges() > nudges, "its poll asks again at once");
-    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None), 1);
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone), 1);
 }
 
 #[tokio::test]
@@ -212,13 +216,13 @@ async fn a_job_without_the_label_put_first_that_waits_draws_no_more_jobs_to_a_fu
         ..Turn::default()
     };
     // Nobody could read the queue: the poll offers the room beyond the counts, and GitHub hands it a `[cf-2g]` job.
-    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None), 1);
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone), 1);
     let promised = ops.reserve(Size::G2).expect("the offer's promise");
     let Claim::Waits { ticket, .. } = ops.claim_in_turn(Size::G2, Some(promised), plain.clone()) else {
         panic!("it waits behind the line");
     };
     assert_eq!(
-        ops.offer_room(&ops_set(), Size::G2, None),
+        ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone),
         0,
         "while it waits, the room beyond the counts draws no more of them to a full host"
     );
@@ -233,9 +237,9 @@ async fn a_job_without_the_label_put_first_that_waits_draws_no_more_jobs_to_a_fu
     let Claim::Waits { ticket, .. } = ops.claim_in_turn(Size::G2, None, plain) else {
         panic!("it waits behind the line");
     };
-    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None), 0);
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone), 0);
     ops.withdraw(ticket);
-    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None), 1);
+    assert_eq!(ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone), 1);
 }
 
 /// A scale set that does not go first may still be handed a job whose labels name `cf-ops`: GitHub matches labels
@@ -281,7 +285,7 @@ async fn a_place_put_first_that_comes_to_stand_for_a_job_not_put_first_draws_no_
     ended(&w, &first);
     assert!(!w.m.ready(ticket), "it waits behind the line");
     assert_eq!(
-        ops.offer_room(&ops_set(), Size::G2, None),
+        ops.offer_room(&ops_set(), Size::G2, None, Reach::Alone),
         0,
         "the room beyond the counts draws no more of them while it waits"
     );

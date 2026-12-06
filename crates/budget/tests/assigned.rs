@@ -115,6 +115,7 @@ fn a_job_the_mac_may_turn_away_waits_for_the_person_and_its_status_says_so() {
         refusable: true,
         first: false,
         macos: false,
+        pool: false,
     };
     let (slot, why) = waits(budget.assign_in_turn(secs(61), Size::G4, turn));
     assert_eq!(why, Refusal::PersonThere);
@@ -129,6 +130,7 @@ fn a_job_the_mac_may_turn_away_waits_for_the_person_and_its_status_says_so() {
             waited: Millis::ZERO,
             // The person's own limits have no room for it: it holds nobody up.
             holds: false,
+            pool: false,
         }]
     );
     assert_eq!(watch(&mut budget, 62, 70, |r| r.idle = Millis::ZERO), []);
@@ -341,6 +343,7 @@ fn while_a_job_waits_nothing_else_is_granted_or_offered() {
         never: false,
         waited: Millis::ZERO,
         holds: true,
+        pool: false,
     };
     let short = Refusal::Memory {
         short_bytes: 4 * GIB + OVERHEAD + 8 * GIB + OVERHEAD + 2 * GIB - 12 * GIB,
@@ -562,6 +565,7 @@ fn a_waiting_job_the_settings_made_impossible_keeps_its_place_and_holds_nobody_u
             never: true,
             waited: Millis::secs(1),
             holds: false,
+            pool: false,
         }]
     );
     assert!(

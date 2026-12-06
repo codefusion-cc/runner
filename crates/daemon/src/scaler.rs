@@ -12,7 +12,7 @@ use crate::machines::Answer;
 use crate::names::runner_name;
 use crate::roster::{JobInfo, Roster, Runner};
 use crate::traits::{
-    Capped, Claim, EventKind, Events, Hosts, JobEvent, Jobs, Registry, RunnerSpec, Slots, Ticket,
+    Capped, Claim, EventKind, Events, Hosts, JobEvent, Jobs, Reach, Registry, RunnerSpec, Slots, Ticket,
 };
 use crate::turns::turn_of;
 use cf_budget::{DEFER_LIMIT, Size, Turn};
@@ -63,6 +63,9 @@ pub struct ScalerConfig {
     pub size: Size,
     /// The kind its jobs are of when the host runs only so many of them at once ([`Capped`]); none for any other.
     pub capped: Option<Capped>,
+    /// Which hosts can run its jobs ([`Reach::of`] its labels): on a host that decides alone, only a set no headless
+    /// host serves is offered a place in line without the console naming its size.
+    pub reach: Reach,
     /// The labels whose jobs go first ([`crate::first`]): a job that asks for one of them is put first in line.
     pub first_labels: Vec<String>,
 }
@@ -606,6 +609,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             repo: self.config.repo.clone(),
             first: job.is_some_and(|job| goes_first(&self.config.first_labels, &job.request_labels)),
             macos: self.config.capped == Some(Capped::MacOs),
+            pool: self.config.reach.pool(),
             ..job.map(turn_of).unwrap_or_default()
         }
     }
@@ -726,12 +730,13 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             self.slots.withdraw_offer(&set);
             (0, Room::None)
         } else {
-            let open = self.slots.offer_room(&set, size, self.config.capped);
-            let room = if self.slots.offers_place(size) {
+            let reach = self.config.reach;
+            let open = self.slots.offer_room(&set, size, self.config.capped, reach);
+            let room = if self.slots.offers_place(size, reach) {
                 Room::None
             } else if open > 0 {
                 Room::Offered
-            } else if self.slots.open_slots(size) > 0 {
+            } else if self.slots.open_slots(size, reach) > 0 {
                 Room::Elsewhere
             } else {
                 Room::None
