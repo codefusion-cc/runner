@@ -3031,12 +3031,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     fn heard_chase(&self, chase: Option<&cf_console_client::Chase>) {
         let now = self.shared.clock.now();
         let heard = self.shared.held.lock().expect("held").chase.answered(now, chase);
-        if heard.unreadable {
-            let said = chase
-                .map(|chase| serde_json::to_string(chase).unwrap_or_default())
-                .unwrap_or_default();
+        if heard.unreadable
+            && let Some(cf_console_client::Chase::Unreadable(raw)) = chase
+        {
             tracing::warn!(
-                chase = %cut(said, 200),
+                chase = %cut(raw.get().replace(['\r', '\n'], " "), 200),
                 "the console's word on which held jobs this host chases cannot be read: this host chases every \
                  group it sees held"
             );

@@ -232,8 +232,8 @@ pub struct ChaseWord {
     chasing: Chasing,
     /// When the console last answered, by the clock the word is asked with.
     answered: Option<SystemTime>,
-    /// The last `chase` that could not be read, said in the log once.
-    unreadable: Option<serde_json::Value>,
+    /// The last `chase` that could not be read, as it came, said in the log once.
+    unreadable: Option<String>,
 }
 
 /// What an answer changed in a [`ChaseWord`].
@@ -250,7 +250,9 @@ impl ChaseWord {
     pub fn answered(&mut self, now: SystemTime, chase: Option<&Chase>) -> Heard {
         self.answered = Some(now);
         let unreadable = match chase {
-            Some(Chase::Unreadable(value)) => self.unreadable.replace(value.clone()).as_ref() != Some(value),
+            Some(Chase::Unreadable(raw)) => {
+                self.unreadable.replace(raw.get().to_owned()).as_deref() != Some(raw.get())
+            }
             _ => {
                 self.unreadable = None;
                 false
@@ -272,7 +274,6 @@ impl ChaseWord {
             });
         if lapsed {
             self.chasing = Chasing::Every;
-            self.unreadable = None;
         }
         (self.chasing.clone(), lapsed)
     }
@@ -702,6 +703,10 @@ mod tests {
         })
     }
 
+    fn unreadable(json: &str) -> Chase {
+        Chase::Unreadable(serde_json::value::RawValue::from_string(json.into()).expect("JSON"))
+    }
+
     fn named(repo: &str, names: &[&str]) -> Chasing {
         Chasing::of(Some(&chase_group(repo, names)))
     }
@@ -710,10 +715,7 @@ mod tests {
     fn no_key_and_a_word_that_cannot_be_read_chase_every_group_and_null_none() {
         assert_eq!(Chasing::default(), Chasing::Every);
         assert_eq!(Chasing::of(None), Chasing::Every);
-        assert_eq!(
-            Chasing::of(Some(&Chase::Unreadable(serde_json::json!("org/app")))),
-            Chasing::Every
-        );
+        assert_eq!(Chasing::of(Some(&unreadable("\"org/app\""))), Chasing::Every);
         assert_eq!(Chasing::of(Some(&Chase::Nothing)), Chasing::Nothing);
         let set = labels(&["self-hosted", "cf-2g"]);
         assert!(Chasing::Every.allows("org/app", &set));
@@ -784,10 +786,10 @@ mod tests {
             heard(false, false),
             "the same group"
         );
-        let bad = Chase::Unreadable(serde_json::json!(7));
+        let bad = unreadable("7");
         assert_eq!(word.answered(now(), Some(&bad)), heard(true, true));
         assert_eq!(word.answered(now(), Some(&bad)), heard(false, false), "said once");
-        let other = Chase::Unreadable(serde_json::json!("x"));
+        let other = unreadable("\"x\"");
         assert_eq!(
             word.answered(now(), Some(&other)),
             heard(false, true),

@@ -128,7 +128,7 @@ fn a_value_that_is_no_group_is_kept_as_it_came_and_loses_nothing_else() {
     ] {
         let wire = answer_with(Some(chase.clone()));
         let answer = read(&wire);
-        assert_eq!(answer.chase, Some(Chase::Unreadable(chase.clone())), "{chase}");
+        assert_eq!(unreadable(&answer), Some(chase.to_string()), "{chase}");
         assert_the_rest(&answer);
         assert_eq!(serde_json::to_value(&answer).expect("written"), wire, "{chase}");
     }
@@ -153,9 +153,85 @@ async fn the_client_reads_each_word_the_fake_console_answers_a_mac_with() {
     w.fake.chase("mac-a", Some(json!(3)));
     w.fake.pause(true);
     let answer = w.client.report(&report("mac-a")).await.expect("answer");
-    assert_eq!(answer.chase, Some(Chase::Unreadable(json!(3))));
+    assert_eq!(unreadable(&answer).as_deref(), Some("3"));
     assert!(answer.paused, "the rest of the answer is read");
     w.fake.chase("mac-a", None);
     let answer = w.client.report(&report("mac-a")).await.expect("answer");
     assert_eq!(answer.chase, None);
+}
+
+/// An answer as the console's bytes say it, `chase` written as it is.
+fn read_text(chase: &str) -> Answer {
+    let text = format!(
+        r#"{{"paused":true,"reportEvery":5,"commands":[{{"id":"c-1","kind":"restart"}}],"makeRoomFor":"cf-6g","chase":{chase}}}"#
+    );
+    serde_json::from_str(&text).expect("an answer")
+}
+
+/// The answer's `chase` as it came, when it is one the Runner cannot read.
+fn unreadable(answer: &Answer) -> Option<String> {
+    match &answer.chase {
+        Some(Chase::Unreadable(raw)) => Some(raw.to_string()),
+        _ => None,
+    }
+}
+
+#[test]
+fn whitespace_around_and_in_the_value_changes_nothing() {
+    let answer = read_text(" \n\t{\"repo\": \"org/app\",\n  \"labels\": [\"cf-2g\"]\n} \n");
+    assert_eq!(answer.chase, Some(Chase::Group(group("org/app", &["cf-2g"]))));
+    assert_eq!(read_text("\n null \n").chase, Some(Chase::Nothing));
+    assert_eq!(
+        unreadable(&read_text(" [ 1,\n 2 ] ")).as_deref(),
+        Some("[ 1,\n 2 ]")
+    );
+}
+
+#[test]
+fn an_array_is_no_group_even_with_a_groups_fields_in_order() {
+    let answer = read_text(r#"["org/app",["cf-2g"]]"#);
+    assert_the_rest(&answer);
+    assert_eq!(unreadable(&answer).as_deref(), Some(r#"["org/app",["cf-2g"]]"#));
+}
+
+#[test]
+fn a_value_serde_cannot_hold_loses_nothing_else_of_the_answer() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    for chase in [
+        deep.clone(),
+        format!(r#"{{"repo":"org/app","labels":["cf-2g"],"why":{deep}}}"#),
+        r#"{"repo":"org/\ud800","labels":["cf-2g"]}"#.to_string(),
+        r#"{"repo":"org/app","labels":["cf-\udfff"]}"#.to_string(),
+    ] {
+        let answer = read_text(&chase);
+        assert_the_rest(&answer);
+        if chase.contains("why") {
+            assert_eq!(
+                answer.chase,
+                Some(Chase::Group(group("org/app", &["cf-2g"]))),
+                "{chase}"
+            );
+        } else {
+            assert_eq!(unreadable(&answer).as_deref(), Some(chase.as_str()));
+        }
+    }
+}
+
+#[test]
+fn a_size_or_job_serde_cannot_hold_is_left_out_and_the_group_stands() {
+    let deep = format!("{}1{}", "{\"a\":".repeat(200), "}".repeat(200));
+    for (size, job) in [
+        (r#""cf-\ud800""#.to_string(), "null".to_string()),
+        ("null".into(), deep),
+    ] {
+        let answer = read_text(&format!(
+            r#"{{"repo":"org/app","labels":["cf-2g"],"size":{size},"job":{job}}}"#
+        ));
+        assert_the_rest(&answer);
+        assert_eq!(
+            answer.chase,
+            Some(Chase::Group(group("org/app", &["cf-2g"]))),
+            "{size} {job}"
+        );
+    }
 }
