@@ -1,5 +1,5 @@
 //! A small HTTP/1.1 server for tests. It speaks just enough of the protocol for `reqwest`, and it can misbehave on
-//! purpose: stay silent, cut a response short, close the connection, answer late.
+//! purpose: stay silent, cut a response short, close or reset the connection, answer late.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -64,6 +64,14 @@ pub enum Reply {
     Drop,
     /// Promise the whole body, send `sent` bytes of it, close.
     Truncated { status: u16, body: Vec<u8>, sent: usize },
+    /// Promise the whole body with `headers`, send `sent` bytes of it, then, once the peer has had a moment to read
+    /// them, reset the connection, as a download cut by the network: curl's `Recv failure: Connection reset by peer`.
+    Reset {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        sent: usize,
+    },
     /// Promise the whole body, send `sent` bytes of it, then keep the connection open and send nothing more.
     Stalled { body: Vec<u8>, sent: usize },
     /// Wait, then do the inner reply.
@@ -204,6 +212,23 @@ async fn serve_connection(stream: TcpStream, handler: Handler) -> std::io::Resul
                 write.flush().await?;
                 return Ok(());
             }
+            Reply::Reset {
+                status,
+                headers,
+                body,
+                sent,
+            } => {
+                write
+                    .write_all(response_head(status, &headers, body.len()).as_bytes())
+                    .await?;
+                write.write_all(&body[..sent.min(body.len())]).await?;
+                write.flush().await?;
+                // An RST throws away what the peer has not read yet: it has a moment to read the bytes sent.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                // A close with no linger sends an RST in place of a FIN.
+                AsRef::<TcpStream>::as_ref(&write).set_zero_linger()?;
+                return Ok(());
+            }
             Reply::Stalled { body, sent } => {
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
@@ -220,12 +245,9 @@ async fn serve_connection(stream: TcpStream, handler: Handler) -> std::io::Resul
                 headers,
                 body,
             } => {
-                let mut head = format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\n", body.len());
-                for (k, v) in &headers {
-                    head.push_str(&format!("{k}: {v}\r\n"));
-                }
-                head.push_str("\r\n");
-                write.write_all(head.as_bytes()).await?;
+                write
+                    .write_all(response_head(status, &headers, body.len()).as_bytes())
+                    .await?;
                 write.write_all(&body).await?;
                 write.flush().await?;
                 if !keep_alive {
@@ -235,6 +257,15 @@ async fn serve_connection(stream: TcpStream, handler: Handler) -> std::io::Resul
             Reply::After(..) => unreachable!(),
         }
     }
+}
+
+fn response_head(status: u16, headers: &[(String, String)], length: usize) -> String {
+    let mut head = format!("HTTP/1.1 {status} X\r\ncontent-length: {length}\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
 }
 
 async fn read_request(
