@@ -96,7 +96,54 @@ mod linux {
             macos: None,
         };
         let spec = |initramfs: &Path, name: &str| spec_of(&kernel, initramfs, name);
-        let checks: [(&str, &Check); 6] = [
+        let checks: [(&str, &Check); 7] = [
+            (
+                "a_running_machines_disk_counts_and_the_hosts_disk_wait_can_be_read",
+                &|| {
+                    let vm = vmm
+                        .start(&spec(&initramfs, "disk-io"))
+                        .map_err(|e| e.to_string())?;
+                    // Every process of the machine's cgroup, the monitor in its own user namespace among them, is read
+                    // as the vm-host reads it: one this user cannot read is named with its error, never counted as 0.
+                    let pids = fs::read_to_string(machine_group()?.join("cgroup.procs"))
+                        .map_err(|e| e.to_string())?;
+                    let mut monitor_read = false;
+                    for pid in pids.lines() {
+                        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                        let io = fs::read_to_string(format!("/proc/{pid}/io")).map_err(|error| {
+                            format!(
+                                "/proc/{pid}/io of {:?}: {error} (errno {:?})",
+                                comm.trim(),
+                                error.raw_os_error()
+                            )
+                        })?;
+                        expect(
+                            io.contains("\nread_bytes: ") && io.contains("\nwrite_bytes: "),
+                            &format!(
+                                "/proc/{pid}/io of {:?} has no storage counts: {io:?}",
+                                comm.trim()
+                            ),
+                        )?;
+                        monitor_read |= comm.trim() == "cloud-hyperviso";
+                    }
+                    expect(
+                        monitor_read,
+                        &format!("no monitor among the machine's processes {pids:?}"),
+                    )?;
+                    expect(
+                        vm.disk_io().is_some(),
+                        "Vm::disk_io read nothing of a running machine",
+                    )?;
+                    if let Ok(psi) = fs::read_to_string("/proc/pressure/io") {
+                        expect(
+                            vmm.host_io_pressure().is_some(),
+                            &format!("the kernel has /proc/pressure/io and it was not read: {psi:?}"),
+                        )?;
+                    }
+                    vm.stop().map_err(|e| e.to_string())?;
+                    ended(vm.as_ref()).map(|_| ())
+                },
+            ),
             ("a_kernel_panic_ends_the_machine_as_an_error", &|| {
                 // The kernel panics at once, maybe before the machine counts as started.
                 let told = match vmm.start(&spec(&empty, "panic")) {
