@@ -8,6 +8,8 @@
 //! per scale set, removes registrations that have to go and reports to the console.
 
 mod adapters;
+#[cfg(test)]
+mod contract_guard;
 pub mod docker_check;
 mod ends;
 pub mod evidence;

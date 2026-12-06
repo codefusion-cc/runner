@@ -387,7 +387,7 @@ pub struct SavedSlot {
     pub completed: bool,
 }
 
-const PHASES: [Phase; 10] = [
+pub(crate) const PHASES: [Phase; 10] = [
     Phase::Reserved,
     Phase::Starting,
     Phase::Retrying,
@@ -400,7 +400,7 @@ const PHASES: [Phase; 10] = [
     Phase::Asking,
 ];
 
-const ENDS: [End; 11] = [
+pub(crate) const ENDS: [End; 11] = [
     End::Ok,
     End::Oom,
     End::EvictedMemory,

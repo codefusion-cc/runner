@@ -23,12 +23,15 @@
 //! The state folder, `images/` and each image in it must be this user's and writable by nobody else, or no job
 //! starts: an image is verified when it is installed, and that is worth what the folder's permissions are.
 //!
+//! What a service and a vm-host of another build share has a number, [`VMHOST_CONTRACT`] ([`contract`]).
+//!
 //! A vm-host is its own session: it does not end with the daemon. It enforces the job's deadline and every wait
 //! on the guest by itself ([`Machine`]), so a job never depends on a daemon being there.
 //!
 //! [`run`] is the whole of it against any [`cf_vmm::Vmm`]; [`task::run_task`] runs one of the guest's small
 //! tasks (a probe, formatting a disk) the same way.
 
+pub mod contract;
 pub mod control;
 mod driver;
 mod host_net;
@@ -43,6 +46,7 @@ pub mod task;
 mod volume;
 
 pub use cf_vmm::GuestKind;
+pub use contract::VMHOST_CONTRACT;
 pub use driver::{GUEST_GRACE, Guest, RunError, run};
 pub use host_net::{Network as HostNetwork, host_networks, network_of};
 pub use job_disks::{JobDisks, sweep as sweep_job_disks};

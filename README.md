@@ -549,6 +549,30 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   changes nothing, so going back to 100 needs no other edit; a trusted host refuses it. An older Runner refuses a
   file that names it, so take it out before going back to one.
 
+### Updates that keep machines running (unfinished)
+
+Today every `update` and `update-to` waits for all machines to end, up to the rest of the longest job. A `restart`
+does not: the next service adopts the machines that run. The update waits only because a vm-host of the build before
+and a service of the build after (or the other way round, when a new build is taken back) must read what the other
+wrote. What is in so far changes nothing a host does:
+
+- `VMHOST_CONTRACT` (`crates/vmhost/src/contract.rs`) numbers what a service and a vm-host of another build share:
+  the state file, the control socket, the `.pid` note, the folders, the command lines and the programs a vm-host
+  starts. The record's `RULES` numbers the record.
+- `codefusion-runner version --contract` prints both numbers after the version's line. An update reads them from the
+  new program and logs whether they are this build's (`shares_contract`). A build from before answers with its usage,
+  which counts as "not the same".
+- Guards: tests write each shared shape, path and command line out and compare it byte for byte with
+  `crates/vmhost/contract/<part>-<number>.txt` and `crates/daemon/contract/records-<rules>.txt`. A change fails them
+  until its number is raised; `CF_CONTRACT_WRITE=1` then writes the new file. Never edit a kept file.
+
+Still missing before an update may restart at once: the switch itself (an argument of `update-to` the console sends
+per machine, and the command's name in what the Runner says it takes); the short wait for promised jobs and booting
+machines only; an install over running machines; telling an old vm-host after its program was renamed over (on Linux
+`/proc/<pid>/exe` then ends in "(deleted)", so a silent one would be taken for gone and never killed); and programs
+kept per build, so that a machine booting a second time in an old vm-host does not start the new build's sandbox and
+cloud-hypervisor. This list goes when the feature is done.
+
 ## Build and try it
 
 You need an Apple silicon Mac and Rust (`rustup`).

@@ -1,0 +1,8 @@
+# What a vm-host starts of another build under VMHOST_CONTRACT 1. Written by cf-vmm-ch's tests/contract.rs; never edited: a change takes a new number.
+cloud-hypervisor: /state/programs/cloud-hypervisor
+cloud-hypervisor version: v53.0
+cloud-hypervisor aarch64: cloud-hypervisor-static-aarch64 5468264 f192b510eea1c710cbc439d716bb0573c223fc463dbe3e6523788a2b7ef62850
+cloud-hypervisor x86_64: cloud-hypervisor-static 7062256 448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc
+sandbox command Nat: /opt/codefusion-runner vm-sandbox nat 192.168.1.0/24,10.0.0.0/8 /state/machines/j0000001/root run /state/programs/cloud-hypervisor read /state/images/1.2.3/kernel write /state/run/j0000001/disk.img -- cloud-hypervisor --kernel
+sandbox command None: /opt/codefusion-runner vm-sandbox none 192.168.1.0/24,10.0.0.0/8 /state/machines/j0000001/root run /state/programs/cloud-hypervisor read /state/images/1.2.3/kernel write /state/run/j0000001/disk.img -- cloud-hypervisor --kernel
+sandbox command bare: /opt/codefusion-runner vm-sandbox none - /root --

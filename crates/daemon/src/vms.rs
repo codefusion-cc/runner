@@ -95,7 +95,7 @@ const GONE_WAIT: Duration = Duration::from_secs(2);
 /// What the Runner writes down of a vm-host it started, in `run/<job>.pid`: until the vm-host writes its own
 /// state, this is all a Runner that starts next knows of the process.
 #[derive(Debug, Serialize, Deserialize)]
-struct Spawned {
+pub(crate) struct Spawned {
     /// The vm-host's process.
     pid: u32,
     /// Seconds since 1970 when it was started.
@@ -189,7 +189,7 @@ impl VmHosts {
 
     /// The command that starts the job's vm-host: the Runner's binary, or `systemd_run` with it in a scope named
     /// after the job whose cgroup is delegated to it. The job's name is one [`JobRequest::check`] took.
-    fn command(&self, job: &str) -> Result<Command, VmError> {
+    pub(crate) fn command(&self, job: &str) -> Result<Command, VmError> {
         let mut command = match &self.systemd_run {
             None => Command::new(&self.program),
             Some(systemd_run) => {
@@ -286,7 +286,7 @@ fn started_by(process: &Process, born_by: u64, mark: Option<u64>) -> bool {
 
 /// The name of the systemd scope a job's vm-host runs in. A job's name ([`JobRequest::check`]) is one a unit can
 /// carry as it is.
-fn scope_unit(job: &str) -> String {
+pub(crate) fn scope_unit(job: &str) -> String {
     format!("codefusion-runner-{job}.scope")
 }
 

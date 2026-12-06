@@ -11,7 +11,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use cf_daemon::update::{AtStart, Pending, SelfUpdate, UpdateFile, at_start, is_commit, spoken};
+use cf_daemon::update::{
+    AtStart, Built, Contract, Pending, SelfUpdate, UpdateFile, at_start, is_commit, spoken,
+};
 
 use crate::commands::VERSION;
 
@@ -298,7 +300,7 @@ impl SelfUpdate for CheckoutUpdate {
         self.source.clone()
     }
 
-    fn build(&self, commit: Option<&str>) -> Result<String, String> {
+    fn build(&self, commit: Option<&str>) -> Result<Built, String> {
         let running = running_commit(&self.running)?;
         if let Some(name) = commit.filter(|name| !is_commit(name)) {
             return Err(format!(
@@ -316,7 +318,7 @@ impl SelfUpdate for CheckoutUpdate {
         };
         let short = &target[..12.min(target.len())];
         if short == running {
-            return Ok(self.running.clone());
+            return Ok(Built::running(&self.running));
         }
         // Main moves on; a Runner that is not on it is not taken back to what main says, nor to a commit before it.
         // The running commit is looked up as the one asked for is: a branch or tag named like it does not stand for it.
@@ -379,12 +381,22 @@ impl Installer {
     }
 
     /// Offers `program` (`what` names it) for the install once it says it is of the commit `short` and `fit` passes
-    /// a copy of it: the copy is the one installed. Answers the version it says.
-    pub fn offer(&self, program: &Path, short: &str, what: &str) -> Result<String, String> {
-        let printed = run_at_most(Command::new(program).arg("version"), GIT_LIMIT)
-            .map_err(|error| format!("{what} does not run on this host: {error}"))?;
-        let version = printed
-            .trim()
+    /// a copy of it: the copy is the one installed. Answers the version it says, with its contract
+    /// (`version --contract`); a program from before the contract fails that, and is asked its version alone.
+    pub fn offer(&self, program: &Path, short: &str, what: &str) -> Result<Built, String> {
+        let asked = |args: &[&str]| run_at_most(Command::new(program).args(args), GIT_LIMIT);
+        let (printed, contract) = match asked(&["version", Contract::OPTION]) {
+            Ok(printed) => {
+                let contract = Contract::read(&printed);
+                (printed, contract)
+            }
+            Err(_) => (
+                asked(&["version"]).map_err(|error| format!("{what} does not run on this host: {error}"))?,
+                None,
+            ),
+        };
+        let first = printed.lines().next().unwrap_or_default().trim();
+        let version = first
             .strip_prefix("codefusion-runner ")
             .unwrap_or_default()
             .to_string();
@@ -396,7 +408,7 @@ impl Installer {
         }
         copy_whole(program, &self.next())?;
         (self.fit)(&self.next())?;
-        Ok(version)
+        Ok(Built { version, contract })
     }
 
     /// Puts the program offered last in place of the running one, keeping the running one to go back to, with
@@ -674,6 +686,79 @@ mod tests {
         Err(format!("{} is not signed", program.display()))
     }
 
+    /// An installer in `dir`, and a program there that runs `script` (a shell script's body).
+    fn offering(dir: &Path, script: &str) -> (Installer, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let program = dir.join("new");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let installer = Installer {
+            installed: dir.join("codefusion-runner"),
+            records: dir.join("run"),
+            state_dir: dir.to_path_buf(),
+            fit: signed,
+        };
+        (installer, program)
+    }
+
+    const SHORT: &str = "0123456789ab";
+
+    /// A program of this build says its contract; one of a build before answers `version --contract` with its
+    /// usage and a failure, and is still offered, with no contract; one that says other numbers shares nothing.
+    #[test]
+    fn a_program_is_offered_with_the_contract_it_says_and_none_when_it_says_none() {
+        let ours = Contract::OURS;
+        let cases = [
+            (
+                format!(
+                    "[ \"$2\" = --contract ] && printf 'codefusion-runner 0.1.0+{SHORT}\\n{}\\n' && exit 0\necho \
+                     codefusion-runner 0.1.0+{SHORT}",
+                    ours.said().replace('\n', "\\n")
+                ),
+                Some(ours),
+            ),
+            (
+                format!(
+                    "[ $# -gt 1 ] && {{ echo 'usage: codefusion-runner' >&2; exit 1; }}\necho codefusion-runner \
+                     0.1.0+{SHORT}"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "printf 'codefusion-runner 0.1.0+{SHORT}\\nvm-host contract {}\\nrecord rules {}\\n'",
+                    ours.vm_host + 1,
+                    ours.records
+                ),
+                Some(Contract {
+                    vm_host: ours.vm_host + 1,
+                    ..ours
+                }),
+            ),
+        ];
+        for (script, contract) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            let (installer, program) = offering(dir.path(), &script);
+            let built = installer.offer(&program, SHORT, "the program").expect(&script);
+            assert_eq!(built.version, format!("0.1.0+{SHORT}"), "{script}");
+            assert_eq!(built.contract, contract, "{script}");
+            assert_eq!(built.shares_contract(), contract == Some(ours), "{script}");
+            assert!(installer.next().exists(), "{script}");
+        }
+    }
+
+    /// A program that fails both ways is not offered, and says why as before.
+    #[test]
+    fn a_program_that_fails_its_version_either_way_is_not_offered() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (installer, program) = offering(dir.path(), "echo broken >&2; exit 3");
+        let said = installer
+            .offer(&program, SHORT, "the program")
+            .expect_err("refused");
+        assert_eq!(said, "the program does not run on this host: broken");
+        assert!(!installer.next().exists());
+    }
+
     fn run(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("/usr/bin/git")
             .arg("-C")
@@ -856,7 +941,10 @@ chmod +x target/release/codefusion-runner"#;
             bench.update.source(),
             format!("{} main", bench.root.join("origin").display())
         );
-        assert_eq!(bench.update.build(None), Ok(Bench::version_of(&bench.second)));
+        assert_eq!(
+            bench.update.build(None).map(|built| built.version),
+            Ok(Bench::version_of(&bench.second))
+        );
         assert_eq!(bench.head(), bench.second);
         assert_eq!(bench.builds(), 1);
     }
@@ -865,7 +953,10 @@ chmod +x target/release/codefusion-runner"#;
     fn main_at_the_running_commit_builds_nothing() {
         let mut bench = bench(BUILDS);
         bench.update.running = format!("0.1.0+{}", &bench.second[..12]);
-        assert_eq!(bench.update.build(None), Ok(bench.update.running.clone()));
+        assert_eq!(
+            bench.update.build(None).map(|built| built.version),
+            Ok(bench.update.running.clone())
+        );
         assert_eq!(bench.builds(), 0);
         assert_eq!(bench.head(), bench.first, "nothing is checked out");
     }
@@ -1021,7 +1112,7 @@ chmod +x target/release/codefusion-runner"#;
         let bench = bench(BUILDS);
         bench.main_moves_on();
         assert_eq!(
-            bench.update.build(Some(&bench.second)),
+            bench.update.build(Some(&bench.second)).map(|built| built.version),
             Ok(Bench::version_of(&bench.second))
         );
         assert_eq!(bench.head(), bench.second);
@@ -1041,7 +1132,10 @@ chmod +x target/release/codefusion-runner"#;
             let bench = bench(BUILDS);
             bench.main_moves_on();
             assert_eq!(
-                bench.update.build(Some(&bench.second[..asked])),
+                bench
+                    .update
+                    .build(Some(&bench.second[..asked]))
+                    .map(|built| built.version),
                 Ok(Bench::version_of(&bench.second)),
                 "{asked} characters"
             );
@@ -1086,7 +1180,10 @@ chmod +x target/release/codefusion-runner"#;
         let bench = bench(BUILDS);
         bench.main_moves_on();
         assert_eq!(
-            bench.update.build(Some(&bench.first[..7])),
+            bench
+                .update
+                .build(Some(&bench.first[..7]))
+                .map(|built| built.version),
             Ok(bench.update.running.clone())
         );
         assert_eq!((bench.builds(), bench.head()), (0, bench.first.clone()));
@@ -1165,7 +1262,10 @@ chmod +x target/release/codefusion-runner"#;
         );
         for asked in [7, 8] {
             assert_eq!(
-                bench.update.build(Some(&bench.second[..asked])),
+                bench
+                    .update
+                    .build(Some(&bench.second[..asked]))
+                    .map(|built| built.version),
                 Ok(Bench::version_of(&bench.second)),
                 "{asked} characters"
             );
@@ -1188,7 +1288,10 @@ chmod +x target/release/codefusion-runner"#;
             )
         );
         assert_eq!((bench.builds(), bench.head()), (0, bench.first.clone()));
-        assert_eq!(bench.update.build(None), Ok(Bench::version_of(&bench.second)));
+        assert_eq!(
+            bench.update.build(None).map(|built| built.version),
+            Ok(Bench::version_of(&bench.second))
+        );
         assert_eq!(bench.head(), bench.second);
     }
 
@@ -1234,7 +1337,7 @@ chmod +x target/release/codefusion-runner"#;
         // `git checkout` takes a branch of that name before the commit, though git warns no such branch should be.
         run(&bench.update.checkout, &["branch", &bench.second, &bench.first]);
         assert_eq!(
-            bench.update.build(Some(&bench.second)),
+            bench.update.build(Some(&bench.second)).map(|built| built.version),
             Ok(Bench::version_of(&bench.second))
         );
         assert_eq!((bench.builds(), bench.head()), (1, bench.second.clone()));
