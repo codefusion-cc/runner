@@ -7536,8 +7536,12 @@ async fn a_held_job_gets_one_of_its_own_while_a_job_with_fewer_labels_of_its_siz
     }
     assert_eq!(own.len(), 1, "one of its own: {own:?}");
     assert_eq!(log.lines("only some of its labels"), Vec::<String>::new());
-    // It comes online, GitHub looks, and the held job is handed out.
-    rig.github.runner_online(&own.into_iter().next().expect("one"));
+    // It comes online, GitHub looks, and the held job is handed out: to the scale set if its last two polls still
+    // offer the Mac's one free slot, else to the Actions runner of its own, which takes it as it asks for a job.
+    // Which of the two sets the slot is offered to by then is the polls' to say.
+    let own = own.into_iter().next().expect("one");
+    rig.github.runner_online(&own);
+    rig.github.start_job(&own);
     let state = rig.github.job_state(jobs[0]);
     assert!(
         matches!(state, Some(JobState::Acquired(_) | JobState::Running(_))),
