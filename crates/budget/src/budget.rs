@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 use crate::level::{Watch, disk_low, person_there, profile_for, under_stop};
+use crate::settings::KeptRoom;
 use crate::{
     CPU_WINDOW, DEFER_LIMIT, HOLD_WAIT, Hold, HostReading, Level, Millis, Now, Profile, Settings,
     SettingsError, Size, Trouble,
@@ -38,6 +39,16 @@ struct Waiter {
     turn: Turn,
     /// When it began to wait.
     since: Millis,
+}
+
+impl Status {
+    /// How many more slots of `size`, a machine size or a deploy size, would fit now.
+    pub fn free_of(&self, size: Size) -> u32 {
+        match Size::DEPLOY.iter().position(|deploy| *deploy == size) {
+            Some(at) => self.free_deploys[at],
+            None => self.free.of(size),
+        }
+    }
 }
 
 /// One slot of the budget: the memory and CPUs of one VM, from its reservation to its release.
@@ -121,6 +132,9 @@ pub enum Refusal {
     /// As many macOS machines (`cf-macos-gpu`) run as the owner allows, 2 at most: Apple's own limit
     /// ([`macos_admit`]).
     MacOs { cap: u32 },
+    /// Room the host keeps for deploy jobs ([`Settings::deploy_reserve`]): one more machine of this size would fit
+    /// without the `machines` kept, and only a deploy job books them.
+    KeptForDeploys { machines: u32 },
 }
 
 impl Refusal {
@@ -140,6 +154,7 @@ impl Refusal {
             Refusal::AssignedFirst { .. } => "assigned-first",
             Refusal::MakingRoom { .. } => "making-room",
             Refusal::MacOs { .. } => "macos-full",
+            Refusal::KeptForDeploys { .. } => "kept-for-deploys",
         }
     }
 
@@ -228,14 +243,15 @@ pub struct Observed {
     pub started: Vec<Grant>,
 }
 
-/// How many more slots of each size would fit now, each size counted alone.
+/// How many more slots of each machine size would fit now, each size counted alone, in the order of [`Size::ALL`].
+/// A deploy size's are [`Status::free_of`] and [`Budget::free_of`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Free(pub [u32; 4]);
 
 impl Free {
-    /// How many more slots of this size would fit if no other size were claimed.
+    /// How many more slots of this machine size would fit if no other size were claimed; 0 for a deploy size.
     pub fn of(&self, size: Size) -> u32 {
-        self.0[size.index()]
+        self.0.get(size.index()).copied().unwrap_or(0)
     }
 }
 
@@ -265,6 +281,21 @@ pub struct Status {
     pub reading: Option<HostReading>,
     /// What would fit now.
     pub free: Free,
+    /// What would fit now of each deploy size, in the order of [`Size::DEPLOY`].
+    pub free_deploys: [u32; 2],
+    /// The machines kept for deploys ([`Settings::deploy_reserve`]), one entry a deploy size that keeps any.
+    pub kept: Vec<Kept>,
+}
+
+/// The machines of one deploy size the host keeps for deploy jobs, as [`Status`] shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// The deploy size.
+    pub size: Size,
+    /// How many the owner keeps.
+    pub count: u32,
+    /// How many of them no deploy job books now.
+    pub free: u32,
 }
 
 /// One slot the budget counts, as [`Status`] shows it.
@@ -312,6 +343,18 @@ pub struct Charge {
     pub cpus: u32,
 }
 
+impl Charge {
+    /// Both charges as one.
+    pub(crate) fn plus(self, other: Charge) -> Charge {
+        Charge {
+            vm_bytes: self.vm_bytes.saturating_add(other.vm_bytes),
+            host_bytes: self.host_bytes.saturating_add(other.host_bytes),
+            resident_bytes: self.resident_bytes.saturating_add(other.resident_bytes),
+            cpus: self.cpus.saturating_add(other.cpus),
+        }
+    }
+}
+
 /// Whether one more macOS machine may start while `held` of them hold a slot and the owner allows `cap` at once.
 /// Apple lets a Mac run two macOS machines at most, so a cap above 2 counts as 2, and a cap of 0 starts none. Each
 /// macOS machine is also counted with every other machine by [`admit`].
@@ -347,6 +390,110 @@ pub fn admit(
         settings.vcpus_of(size),
         CpuRoom::of(settings, limits, None, 0),
     )
+}
+
+/// [`admit`] of one machine alone beside the machines kept for deploys ([`Settings::deploy_reserve`]), none of them
+/// booked but by `size` itself: whether it fits once every machine of ours ended, since the kept ones stay kept.
+pub fn admit_alone(
+    settings: &Settings,
+    limits: &Profile,
+    available_bytes: u64,
+    size: Size,
+) -> Result<(), Refusal> {
+    admit_kept(
+        settings,
+        limits,
+        available_bytes,
+        &[],
+        &settings.kept_room(size, []),
+        size,
+        settings.vcpus_of(size),
+        CpuRoom::of(settings, limits, None, 0),
+    )
+}
+
+/// [`admit`] on cores that are idle: whether `size` fits beside `charges` at all, the CPUs overcommitted as the
+/// settings allow. For what the settings could ever hold, where no reading says how busy the cores are.
+pub(crate) fn admit_idle(
+    settings: &Settings,
+    limits: &Profile,
+    available_bytes: u64,
+    charges: &[Charge],
+    kept: &KeptRoom,
+    size: Size,
+) -> Result<(), Refusal> {
+    admit_kept(
+        settings,
+        limits,
+        available_bytes,
+        charges,
+        kept,
+        size,
+        settings.vcpus_of(size),
+        CpuRoom::of(settings, limits, Some(0), 0),
+    )
+}
+
+/// [`admit_idle`] for a macOS machine of `size`, with the macOS vCPUs ([`Settings::macos_vcpus`]).
+pub(crate) fn admit_idle_macos(settings: &Settings, kept: &KeptRoom, size: Size) -> Result<(), Refusal> {
+    let limits = &settings.away;
+    admit_kept(
+        settings,
+        limits,
+        settings.total_bytes,
+        &[],
+        kept,
+        size,
+        settings.vcpus_as(size, true),
+        CpuRoom::of(settings, limits, Some(0), 0),
+    )
+}
+
+/// [`admit_with`] beside the machines kept for deploys (`kept`): they count as booked, their vCPUs as machines about
+/// to start. What smaller deploys leave of a larger kept machine is no machine of its own: it counts with one that
+/// runs, or not at all when nothing else does, since then the deploy admitted is the one that books it. A refusal
+/// that only the kept machines cause is [`Refusal::KeptForDeploys`].
+#[allow(clippy::too_many_arguments)]
+fn admit_kept(
+    settings: &Settings,
+    limits: &Profile,
+    available_bytes: u64,
+    charges: &[Charge],
+    kept: &KeptRoom,
+    size: Size,
+    cpus: u32,
+    room: CpuRoom,
+) -> Result<(), Refusal> {
+    // With nothing else counted, the deploy admitted is the one that books the rest.
+    let rest = kept
+        .rest
+        .filter(|_| !charges.is_empty() || !kept.machines.is_empty());
+    if kept.machines.is_empty() && rest.is_none() {
+        return admit_with(settings, limits, available_bytes, charges, size, cpus, room);
+    }
+    let mut all = charges.to_vec();
+    all.extend_from_slice(&kept.machines);
+    if let Some(rest) = rest {
+        all[0] = all[0].plus(rest);
+    }
+    let kept_cpus = kept
+        .machines
+        .iter()
+        .chain(&rest)
+        .fold(0u32, |sum, charge| sum.saturating_add(charge.cpus));
+    let kept_room = CpuRoom {
+        unshown: room.unshown.saturating_add(kept_cpus),
+        ..room
+    };
+    admit_with(settings, limits, available_bytes, &all, size, cpus, kept_room).map_err(|why| {
+        if admit_with(settings, limits, available_bytes, charges, size, cpus, room).is_ok() {
+            Refusal::KeptForDeploys {
+                machines: kept.count(),
+            }
+        } else {
+            why
+        }
+    })
 }
 
 /// The CPUs admission books vCPUs against.
@@ -748,9 +895,9 @@ impl Budget {
         }
     }
 
-    /// The jobs that wait, in the order they start: first those put first ([`Turn::first`]), oldest first; then those
-    /// of the size room is made for ([`Budget::make_room`]); then those that waited [`DEFER_LIMIT`] or longer, oldest
-    /// first; then the urgent ones
+    /// The jobs that wait, in the order they start: first those put first ([`Turn::first`]), oldest first; then the
+    /// deploys ([`Size::is_deploy`]), among themselves in the order below; then those of the size room is made for
+    /// ([`Budget::make_room`]); then those that waited [`DEFER_LIMIT`] or longer, oldest first; then the urgent ones
     /// ([`Turn::urgent`]); then the rest. Within the urgent ones and within the rest, the repository that started a
     /// job least recently goes first, then the job that came first. A job the settings have since ruled out is not
     /// in it: it holds nobody up.
@@ -774,14 +921,18 @@ impl Budget {
                 let waiter = &self.waiting[index];
                 let overdue = now.elapsed.since(waiter.since) >= DEFER_LIMIT;
                 let made = self.making_room == Some(waiter.size);
-                let (kind, repo) = match (waiter.turn.first, made, overdue, waiter.turn.urgent) {
-                    (true, ..) => (0, None),
-                    (false, true, _, _) => (1, None),
-                    (false, false, true, _) => (2, None),
-                    (false, false, false, true) => (3, Some(last.get(&waiter.turn.repo).copied())),
-                    (false, false, false, false) => (4, Some(last.get(&waiter.turn.repo).copied())),
+                let repo = Some(last.get(&waiter.turn.repo).copied());
+                let (kind, within, repo) = match (waiter.turn.first, waiter.size.is_deploy(), made, overdue) {
+                    (true, ..) => (0, 0, None),
+                    // The deploys, among themselves in the usual order.
+                    (false, true, _, true) => (1, 0, None),
+                    (false, true, _, false) => (1, if waiter.turn.urgent { 1 } else { 2 }, repo),
+                    (false, false, true, _) => (2, 0, None),
+                    (false, false, false, true) => (3, 0, None),
+                    (false, false, false, false) if waiter.turn.urgent => (4, 0, repo),
+                    (false, false, false, false) => (5, 0, repo),
                 };
-                (kind, repo, index)
+                (kind, within, repo, index)
             })
             .map(|(at, _)| at)
         {
@@ -852,14 +1003,15 @@ impl Budget {
             return false;
         }
         let mut charges = self.charges();
-        charges.extend(offered.iter().map(|&size| self.unstarted(size)));
+        charges.extend(offered.iter().map(|&size| self.settings.unstarted(size)));
         let cpus = self.settings.vcpus_as(size, turn.macos);
         let limits = profile_for(&self.settings, Some(reading));
-        admit_with(
+        admit_kept(
             &self.settings,
             limits,
             reading.available_bytes,
             &charges,
+            &self.kept(size, offered),
             size,
             cpus,
             self.cpu_room(limits, reading, offered),
@@ -1019,46 +1171,55 @@ impl Budget {
     /// [`Budget::free`] with a slot of each of `offered` counted as held: the room the Runner has offered GitHub
     /// for jobs not assigned yet, which another offer must not offer again.
     pub fn free_beside(&self, now: Now, offered: &[Size]) -> Free {
+        Free(Size::ALL.map(|size| self.free_beside_of(now, offered, size)))
+    }
+
+    /// How many more slots of `size`, a machine size or a deploy size, would fit now: [`Budget::free`] of one size.
+    pub fn free_of(&self, now: Now, size: Size) -> u32 {
+        self.free_beside_of(now, &[], size)
+    }
+
+    /// [`Budget::free_beside`] of one size.
+    fn free_beside_of(&self, now: Now, offered: &[Size], size: Size) -> u32 {
         let Ok(reading) = self.takes_jobs(now) else {
-            return Free::default();
+            return 0;
         };
         let limits = profile_for(&self.settings, Some(reading));
-        let unstarted = |size: Size| self.unstarted(size);
-        let mut held = self.charges();
-        held.extend(offered.iter().copied().map(unstarted));
-        let room = self.cpu_room(limits, reading, offered);
-        Free(Size::ALL.map(|size| {
-            if self.made_for(size).is_err() {
-                return 0;
-            }
-            let mut charges = held.clone();
-            let mut room = room;
-            let one_more = unstarted(size);
-            // Each slot counted leaves a job that waits for CPUs alone its memory, beside those offered before.
-            let mut beside = offered.to_vec();
+        let unstarted = |size: Size| self.settings.unstarted(size);
+        if self.made_for(size).is_err() {
+            return 0;
+        }
+        let mut charges = self.charges();
+        charges.extend(offered.iter().copied().map(unstarted));
+        let mut room = self.cpu_room(limits, reading, offered);
+        let one_more = unstarted(size);
+        let mut using = offered.to_vec();
+        // Each slot counted leaves a job that waits for CPUs alone its memory, beside those offered before.
+        let mut beside = using.clone();
+        beside.push(size);
+        let mut more = 0;
+        // The cap is at most the Mac's memory, so this ends; the bound is for a setting that slipped through.
+        while more < 1024
+            && self.in_turn_beside(now, size, &beside).is_ok()
+            && admit_kept(
+                &self.settings,
+                limits,
+                reading.available_bytes,
+                &charges,
+                &self.kept(size, &using),
+                size,
+                self.settings.vcpus_of(size),
+                room,
+            )
+            .is_ok()
+        {
+            charges.push(one_more);
+            using.push(size);
             beside.push(size);
-            let mut more = 0;
-            // The cap is at most the Mac's memory, so this ends; the bound is for a setting that slipped through.
-            while more < 1024
-                && self.assigned_first(now, Some(size), &beside).is_none()
-                && admit_with(
-                    &self.settings,
-                    limits,
-                    reading.available_bytes,
-                    &charges,
-                    size,
-                    self.settings.vcpus_of(size),
-                    room,
-                )
-                .is_ok()
-            {
-                charges.push(one_more);
-                room.unshown = room.unshown.saturating_add(one_more.cpus);
-                beside.push(size);
-                more += 1;
-            }
-            more
-        }))
+            room.unshown = room.unshown.saturating_add(one_more.cpus);
+            more += 1;
+        }
+        more
     }
 
     /// Everything the tray, the console and `status` show.
@@ -1086,7 +1247,35 @@ impl Budget {
             waiting: self.waiting_now(now),
             reading,
             free: self.free(now),
+            free_deploys: Size::DEPLOY.map(|size| self.free_of(now, size)),
+            kept: self.kept_status(),
         }
+    }
+
+    /// The machines kept for deploys, with how many no deploy job books now.
+    fn kept_status(&self) -> Vec<Kept> {
+        let left = self.settings.kept_left(self.slots.values().map(|slot| slot.size));
+        Size::DEPLOY
+            .into_iter()
+            .zip(self.settings.deploy_reserve)
+            .filter(|(_, count)| *count > 0)
+            .map(|(size, count)| Kept {
+                size,
+                count,
+                free: left.iter().filter(|kept| **kept == size).count() as u32,
+            })
+            .collect()
+    }
+
+    /// What of the machines kept for deploys stands in the way of one more machine of `size` beside the slots and
+    /// `offered`, as admission counts it ([`Settings::kept_room`]).
+    fn kept(&self, size: Size, offered: &[Size]) -> KeptRoom {
+        if self.settings.kept_machines() == 0 {
+            return KeptRoom::default();
+        }
+        let booked = self.slots.values().map(|slot| slot.size);
+        self.settings
+            .kept_room(size, booked.chain(offered.iter().copied()))
     }
 
     /// Why the Mac takes no job of any size now: it does not take jobs, or jobs in line go first.
@@ -1151,11 +1340,12 @@ impl Budget {
 
     /// The arithmetic for one more slot of `size` with `cpus` vCPUs under `limits`, on what `reading` shows.
     fn admits(&self, reading: &HostReading, limits: &Profile, size: Size, cpus: u32) -> Result<(), Refusal> {
-        admit_with(
+        admit_kept(
             &self.settings,
             limits,
             reading.available_bytes,
             &self.charges(),
+            &self.kept(size, &[]),
             size,
             cpus,
             self.cpu_room(limits, reading, &[]),
@@ -1173,11 +1363,12 @@ impl Budget {
     ) -> Result<(), Refusal> {
         let room = self.cpu_room(limits, reading, &[]).raised(cpus);
         let (settings, limits) = self.raised(limits, size);
-        admit_with(
+        admit_kept(
             &settings,
             &limits,
             reading.available_bytes,
             &self.charges(),
+            &self.kept(size, &[]),
             size,
             cpus,
             room,
@@ -1222,6 +1413,14 @@ impl Budget {
     /// [`Budget::in_turn`] with a slot of each of `beside` about to start, the slot of `size` among them: none may
     /// take the memory a job that waits for CPUs alone needs ([`Budget::holds_up`]).
     fn in_turn_beside(&self, now: Now, size: Size, beside: &[Size]) -> Result<(), Refusal> {
+        if size.is_deploy() {
+            // A deploy takes the first turn: only the jobs put first and the deploys that wait go before it. A job
+            // behind it that waits for CPUs alone keeps none of its memory from it: once the CPUs come, the deploy,
+            // ahead in line, would start first and take that memory anyway, so holding it back gains that job nothing.
+            return self
+                .held_up_by(now, beside, |waiter| waiter.turn.first || waiter.size.is_deploy())
+                .map_or(Ok(()), Err);
+        }
         self.made_for(size)?;
         self.assigned_first(now, Some(size), beside).map_or(Ok(()), Err)
     }
@@ -1238,7 +1437,8 @@ impl Budget {
     /// Whether a slot of `size` may be granted while room is made ([`Budget::make_room`]).
     fn made_for(&self, size: Size) -> Result<(), Refusal> {
         match self.making_room {
-            Some(made) if made != size => Err(Refusal::MakingRoom { size: made }),
+            // Room made for another size holds back no deploy: it takes the first turn.
+            Some(made) if made != size && !size.is_deploy() => Err(Refusal::MakingRoom { size: made }),
             _ => Ok(()),
         }
     }
@@ -1273,12 +1473,13 @@ impl Budget {
     /// keeps its place and starts as soon as it fits; once the host gives back enough that only our jobs are in
     /// its way, it holds everyone up again until they end.
     ///
-    /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host, but one put
-    /// first ([`Turn::first`]) on a host that does not overcommit its CPUs: it holds it until it fits. Nor, on a
-    /// host that overcommits its CPUs ([`Settings::overcommits`]), while all it lacks is CPUs, however long it
-    /// waited: the memory it needs is there now, and the cores it waits for come and go with what the jobs do, not
-    /// with ours ending. Slots of `beside` that would take the memory it needs do not go before it, for the hold and
-    /// at least [`HOLD_WAIT`]: it would then lack memory, which our jobs hold. Either way it keeps its place, goes
+    /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host, but a deploy
+    /// ([`Size::is_deploy`]) on every host, and one put first ([`Turn::first`]) on a host that does not overcommit its
+    /// CPUs: it holds it until it fits. Nor, deploys too, on a host that overcommits its CPUs
+    /// ([`Settings::overcommits`]), while all it lacks is CPUs, however long it waited: the memory it needs is there
+    /// now, and the cores it waits for come and go with what the jobs do, not with ours ending. Slots of `beside` that
+    /// would take the memory it needs do not go before it, for the hold and at least [`HOLD_WAIT`]: it would then lack
+    /// memory, which our jobs hold, and a deploy then holds the host until it fits. Either way it keeps its place, goes
     /// first whenever it is tried, and holds everyone up again the moment it fits, until it starts.
     fn holds_up(&self, now: Now, waiter: &Waiter, beside: &[Size]) -> bool {
         let Ok(reading) = self.health(now) else {
@@ -1301,7 +1502,7 @@ impl Budget {
                     return false;
                 }
             } else if waited >= self.settings.hold_wait
-                && !(waiter.turn.first && !self.settings.overcommits())
+                && !(waiter.size.is_deploy() || (waiter.turn.first && !self.settings.overcommits()))
             {
                 return false;
             }
@@ -1312,11 +1513,14 @@ impl Budget {
         let ours = self.slots.values().fold(0u64, |sum, slot| {
             sum.saturating_add(slot.held_bytes().max(slot.charge().resident_bytes))
         });
-        admit_with(
+        // The machines kept for deploys stay kept when ours end: one that fits only without them waits for nothing.
+        let kept = self.settings.kept_room(waiter.size, []);
+        admit_kept(
             &self.settings,
             &limits,
             reading.available_bytes.saturating_add(ours),
             &[],
+            &kept,
             waiter.size,
             self.settings.vcpus_as(waiter.size, waiter.turn.macos),
             // Alone, it never goes past the CPUs, so how busy they are does not matter.
@@ -1336,7 +1540,11 @@ impl Budget {
         why: Refusal,
         beside: &[Size],
     ) -> bool {
-        if !matches!(why, Refusal::Cpus { .. } | Refusal::CpusBusy { .. }) {
+        // Kept for deploys may be the kept machines' vCPUs alone: the memory below says which.
+        if !matches!(
+            why,
+            Refusal::Cpus { .. } | Refusal::CpusBusy { .. } | Refusal::KeptForDeploys { .. }
+        ) {
             return false;
         }
         let any_cpus = CpuRoom {
@@ -1352,12 +1560,14 @@ impl Budget {
             (self.settings.clone(), *limits)
         };
         let mut charges = self.charges();
-        charges.extend(beside.iter().map(|&size| self.unstarted(size)));
-        admit_with(
+        charges.extend(beside.iter().map(|&size| self.settings.unstarted(size)));
+        // The slots of `beside` book the machines kept for deploys before they take its memory.
+        admit_kept(
             &settings,
             &limits,
             reading.available_bytes,
             &charges,
+            &self.kept(waiter.size, beside),
             waiter.size,
             self.settings.vcpus_as(waiter.size, waiter.turn.macos),
             any_cpus,
@@ -1369,16 +1579,6 @@ impl Budget {
     fn started(&mut self, turn: &Turn) {
         self.starts += 1;
         self.started_last.insert(turn.repo.clone(), self.starts);
-    }
-
-    /// A slot of `size` offered but not taken yet, as admission counts it: all of it still to come.
-    fn unstarted(&self, size: Size) -> Charge {
-        Charge {
-            vm_bytes: size.vm_bytes(),
-            host_bytes: self.settings.host_bytes(size),
-            resident_bytes: 0,
-            cpus: self.settings.vcpus_of(size),
-        }
     }
 
     /// The CPUs under `limits` on what `reading` shows, with a machine of each of `offered` about to start: the

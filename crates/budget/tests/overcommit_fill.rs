@@ -533,3 +533,178 @@ fn room_offered_together_leaves_a_job_that_waits_for_cpus_its_memory() {
     assert!(!budget.fits_beside(secs(60), &[G2], G2, &Default::default()));
     assert_eq!(budget.free_beside(secs(60), &[G2]).of(G2), 0);
 }
+
+#[test]
+fn a_deploy_that_fits_starts_before_a_job_behind_it_that_waits_for_cpus() {
+    // The deploy is ahead of the cf-8g in line: held back, it would start first the moment the CPUs come and take the
+    // memory then, so it waits for nothing and the cf-8g gains nothing. It starts now.
+    let (mut budget, cf8g) = cpu_waiter_on_a_small_host();
+    assert_eq!(budget.fits(secs(60), Size::Deploy4), Ok(()));
+    assert_eq!(budget.free_of(secs(60), Size::Deploy4), 1);
+    let Assigned::Start(_) = budget.assign(secs(60), Size::Deploy4) else {
+        panic!("the cf-deploy-4g should start");
+    };
+    // Now our machines hold the memory the cf-8g needs: it holds up those behind it for the hold, as any job that
+    // waits for memory does, and lacks memory, not CPUs alone, so a slot that passes it from then on counts towards
+    // room made again for its size.
+    assert_eq!(
+        budget.fits(secs(60), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    let status = budget.status(secs(60));
+    let waiter = status
+        .waiting
+        .iter()
+        .find(|waiter| waiter.slot == cf8g)
+        .expect("it waits");
+    assert!(waiter.holds, "{waiter:?}");
+    assert!(
+        matches!(waiter.why, Some(Refusal::Memory { .. } | Refusal::Full { .. })),
+        "{waiter:?}"
+    );
+    assert_eq!(budget.withdraw(cf8g), Ok(G8));
+}
+
+#[test]
+fn a_kept_machine_and_a_job_that_waits_for_cpus_never_take_each_others_room() {
+    // The small host with a cf-deploy kept and its cores idle: a cf-8g waits for the kept machine's vCPUs alone, the
+    // cf-2g, the kept machine and it booking 8 of the 6 the host allows; its memory is there beside the kept machine.
+    let settings = Settings::for_headless(
+        HostFacts {
+            total_bytes: 16 * GIB,
+            cores: 4,
+        },
+        0,
+    )
+    .limited(&Limits {
+        cpu_overcommit_percent: Some(150),
+        deploy_reserve: [1, 0],
+        ..Limits::default()
+    })
+    .unwrap();
+    let total = settings.total_bytes;
+    let mut budget = Budget::new(settings).unwrap();
+    read_busy(&mut budget, 0, 60, total, Some(0));
+    assert!(matches!(budget.assign(secs(60), G2), Assigned::Start(_)));
+    let Assigned::Waits { slot: cf8g, why } = budget.assign(secs(60), G8) else {
+        panic!("the cf-8g should wait");
+    };
+    assert_eq!(why, Refusal::KeptForDeploys { machines: 1 });
+    assert_eq!(budget.level(secs(60)), Level::Open, "it lacks only CPUs");
+    // A cf-2g finds no kept machine to take, so it would take the cf-8g's memory: it does not pass.
+    assert_eq!(
+        budget.fits(secs(60), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    assert_eq!(budget.free_of(secs(60), G2), 0);
+    // A cf-deploy takes the kept machine and leaves the cf-8g its memory.
+    assert_eq!(budget.fits(secs(60), Size::Deploy2), Ok(()));
+    assert!(budget.claim(secs(60), Size::Deploy2).is_ok());
+    assert_eq!(budget.level(secs(60)), Level::Open, "it still lacks only CPUs");
+    assert_eq!(budget.withdraw(cf8g), Ok(G8));
+}
+
+/// [`full_cpus`] at 70% busy whose host has room for a cf-2g and not for a cf-4g, and a job of `size` and `turn`
+/// assigned to it, which lacks memory: our cf-2g hold it.
+fn waits_for_memory(size: Size, turn: cf_budget::Turn) -> (Budget, SlotId, u64) {
+    let settings = gcp(200);
+    let available = settings.away.floor_bytes + settings.host_bytes(G2) + GIB;
+    let (mut budget, running) = full_cpus(settings, 70);
+    read_busy(&mut budget, 61, 61, available, Some(70));
+    let Assigned::Waits { slot, why } = budget.assign_in_turn(secs(61), size, turn) else {
+        panic!("the {size:?} should wait");
+    };
+    assert!(
+        matches!(why, Refusal::Memory { .. } | Refusal::Full { .. }),
+        "{why:?}"
+    );
+    assert_eq!(
+        budget.fits(secs(61), G2),
+        Err(Refusal::AssignedFirst { waiting: 1 })
+    );
+    assert_eq!(running.len(), 4);
+    (budget, slot, available)
+}
+
+#[test]
+fn on_an_overcommitting_host_a_deploy_that_lacks_memory_holds_it_until_it_fits() {
+    let (mut budget, deploy, available) = waits_for_memory(Size::Deploy4, cf_budget::Turn::default());
+    let total = budget.settings().total_bytes;
+    let end = 61 + 10 * (budget.settings().hold_wait.0 / 1000);
+    // A cf-2g behind it fits in the memory there is: it starts the second the deploy stops holding the host.
+    let (test, why) = waits(budget.assign(secs(61), G2));
+    assert_eq!(why, Refusal::AssignedFirst { waiting: 1 });
+    let started = read_busy_started(&mut budget, 62, end, available, Some(70));
+    assert_eq!(
+        started,
+        [],
+        "no test job starts in the memory the deploy waits for"
+    );
+    // Our machines give their memory back: the deploy starts the moment it fits, before the cf-2g behind it.
+    let started = read_busy_started(&mut budget, end + 1, end + 1, total, Some(70));
+    // The deploy's 2 vCPUs, young, leave a cf-2g room up to 65% busy: at 70 it waits for the cores, not the deploy.
+    assert_eq!(started, [deploy]);
+    assert_eq!(budget.line(secs(end + 1)), [test]);
+}
+
+#[test]
+fn on_an_overcommitting_host_a_job_put_first_that_lacks_memory_holds_it_for_the_hold_only() {
+    let turn = cf_budget::Turn {
+        first: true,
+        ..cf_budget::Turn::default()
+    };
+    let (mut budget, first, available) = waits_for_memory(G4, turn);
+    let hold = budget.settings().hold_wait.0 / 1000;
+    read_busy(&mut budget, 62, 61 + hold - 1, available, Some(70));
+    assert_eq!(
+        budget.claim(secs(61 + hold - 1), G2).map(|_| ()),
+        Err(Refusal::AssignedFirst { waiting: 1 }),
+        "a second before the hold ends"
+    );
+    read_busy(&mut budget, 61 + hold, 61 + hold, available, Some(70));
+    assert!(budget.claim(secs(61 + hold), G2).is_ok(), "the hold is over");
+    let status = budget.status(secs(61 + hold));
+    assert_eq!((status.waiting[0].slot, status.waiting[0].holds), (first, false));
+}
+
+#[test]
+fn on_an_overcommitting_host_a_deploy_that_lacks_only_cpus_closes_it_to_nobody() {
+    // Eight vCPUs on the eight CPUs at 95% busy: a cf-deploy-4g has its memory, not the cores.
+    let (mut budget, _) = full_cpus(gcp(200), 95);
+    let total = budget.settings().total_bytes;
+    let (deploy, why) = waits(budget.assign(secs(60), Size::Deploy4));
+    assert_eq!(
+        why,
+        Refusal::CpusBusy {
+            busy_percent: Some(95)
+        }
+    );
+    let end = 60 + 10 * (budget.settings().hold_wait.0 / 1000);
+    for at in 60..=end {
+        read_busy(&mut budget, at, at, total, Some(95));
+        if ![60, 60 + HOLD_WAIT.0 / 1000, end].contains(&at) {
+            continue;
+        }
+        let status = budget.status(secs(at));
+        assert_eq!(status.closed_by, None, "at {at}");
+        assert_eq!(
+            (status.waiting[0].slot, status.waiting[0].holds),
+            (deploy, false),
+            "at {at}"
+        );
+        // A cf-2g leaves it its memory: what keeps it out is the cores, as the deploy.
+        assert_eq!(
+            budget.fits(secs(at), G2),
+            Err(Refusal::CpusBusy {
+                busy_percent: Some(95)
+            }),
+            "at {at}"
+        );
+    }
+    let started = read_busy_started(&mut budget, end + 1, end + SHOWN, total, Some(20));
+    assert_eq!(
+        started.first(),
+        Some(&deploy),
+        "the cores calm down: it goes first"
+    );
+}

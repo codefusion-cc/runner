@@ -91,6 +91,11 @@ pub struct ServePolicy {
     /// Labels whose scale sets' jobs go first ([`crate::first`]): before every other job in line, with room for one
     /// machine of their size beyond the counts. Empty: none does.
     pub first_labels: Vec<String>,
+    /// Whether this host serves the deploy sets (`cf-deploy`, `cf-deploy-4g`): every served repository gets them,
+    /// whether its workflows name them or not. Off, no set that asks for a deploy label is served, named or not: a
+    /// container host and a trusted host never serve one, since a deploy job holds deploy tokens and runs in a machine
+    /// of its own on a shared host.
+    pub deploy_sets: bool,
     /// A trusted host's rules (`cf_trusted`): it serves their repository alone, with no scale set but one Actions
     /// runner of the label `trusted` at a time, and its machines refuse every job the rules do not accept. None on a
     /// shared host.
@@ -112,6 +117,7 @@ impl Default for ServePolicy {
             host_labels: Vec::new(),
             only_labels: Vec::new(),
             first_labels: Vec::new(),
+            deploy_sets: false,
             trusted: None,
             macos: None,
             job_disks: None,
@@ -154,6 +160,14 @@ impl ServePolicy {
     /// Why this host leaves a label set to others for its host labels, or none when it serves it
     /// ([`ServePolicy::serves_labels`]).
     pub fn labels_refusal(&self, set: &LabelSet) -> Option<&'static str> {
+        if !self.deploy_sets
+            && set
+                .labels()
+                .iter()
+                .any(|label| cf_workflows::is_deploy_label(label))
+        {
+            return Some("this host serves no deploy jobs");
+        }
         // Both lowercase: a LabelSet's and the config's own, which takes no other.
         if !set
             .host_labels()
