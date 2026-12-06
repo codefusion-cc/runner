@@ -671,6 +671,18 @@ fn a_piece_beside_a_control_character_or_a_unicode_space_at_a_lines_edge_goes() 
     }
 }
 
+#[test]
+fn a_value_cut_at_its_own_line_break_loses_its_longer_piece() {
+    // 9 bytes, the fifth a line break, with the next line indented or the line before ending in a space: no 8 of
+    // them are in a row, and fewer than 8 are not whitespace. The longer piece is the one with the line break.
+    let value = "a \u{e9}\n0^ 0";
+    let out = tail_of("x a \u{e9}\n  0^ 0 y", &held(&[value]), &lines(10));
+    assert_eq!(out.log, "x [removed]\n  0^ 0 y");
+    let value = "0^ 0\na \u{e9}";
+    let out = tail_of("x 0^ 0 \na \u{e9} y", &held(&[value]), &lines(10));
+    assert_eq!(out.log, "x 0^ 0 \n[removed] y");
+}
+
 // ---- the console asking ----
 
 #[test]
