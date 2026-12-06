@@ -579,6 +579,9 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         updates.end();
     }
     runtime.shutdown_timeout(Duration::from_secs(5));
+    // Nothing is filtered any more: the record's copies of the secrets are zeroed. A value a task that did not end
+    // still holds stays where that task has it, until the process ends.
+    cf_secret::forget_held();
     if ran.is_ok()
         && let Some(state) = installed_state(&program)
         && let Err(error) = update::ended_in_order(state, VERSION)
