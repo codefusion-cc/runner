@@ -4,28 +4,49 @@
 //! `Debug` prints `Secret(..)` and nothing of the value; there is no `Display`, no `Serialize`, and no `Clone` for
 //! types that do not already allow it. The value comes out only through [`Secret::expose`], so every use of it can be
 //! found with a search.
+//!
+//! Every value wrapped is also written down in [`held`], for the filter that removes them from text that leaves the
+//! host: a new kind of secret is collected the moment it is wrapped.
 
 mod file;
+mod held;
 
 use std::fmt;
+use std::sync::Arc;
 
 pub use file::{private_dir, replace_private, replace_private_as};
+pub use held::{HISTORY, HISTORY_BYTES, Remember, held};
 
 /// A value that must not be printed. See the [crate documentation](crate).
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret<T>(T);
+#[derive(Clone)]
+pub struct Secret<T> {
+    value: T,
+    /// Keeps the value in [`held`] while this or a clone of it lives.
+    _held: Option<Arc<held::Mark>>,
+}
 
-impl<T> Secret<T> {
-    /// Wraps a value.
+impl<T: Remember> Secret<T> {
+    /// Wraps a value, and writes it down in [`held`].
     pub fn new(value: T) -> Self {
-        Secret(value)
-    }
-
-    /// The value. Whoever calls this is responsible for where it goes: not into a log line, an error or a file.
-    pub fn expose(&self) -> &T {
-        &self.0
+        let _held = held::remember(value.bytes());
+        Secret { value, _held }
     }
 }
+
+impl<T> Secret<T> {
+    /// The value. Whoever calls this is responsible for where it goes: not into a log line, an error or a file.
+    pub fn expose(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: PartialEq> PartialEq for Secret<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl<T: Eq> Eq for Secret<T> {}
 
 impl<T> fmt::Debug for Secret<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -33,9 +54,9 @@ impl<T> fmt::Debug for Secret<T> {
     }
 }
 
-impl<T> From<T> for Secret<T> {
+impl<T: Remember> From<T> for Secret<T> {
     fn from(value: T) -> Self {
-        Secret(value)
+        Secret::new(value)
     }
 }
 
