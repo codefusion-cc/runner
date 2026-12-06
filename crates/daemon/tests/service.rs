@@ -70,6 +70,8 @@ struct Rig {
     round_pause: Duration,
     /// What the Runner's configuration holds beyond [`parts_with`]'s, for every start ([`Rig::configure`]).
     tweak: Tweak,
+    /// Whether the Runner starts with no console to report to ([`Rig::without_console`]).
+    no_console: bool,
 }
 
 /// A change to the Runner's configuration that each of its starts makes.
@@ -242,6 +244,7 @@ impl Rig {
             pump: None,
             round_pause: ROUND_PAUSE,
             tweak: Arc::new(|_| {}),
+            no_console: false,
         };
         rig.pump();
         rig
@@ -255,10 +258,18 @@ impl Rig {
         self.pump();
     }
 
+    /// The Runner starts again at once with no console, on the App's key as a host from before the console.
+    async fn without_console(&mut self) {
+        self.stop_pump().await;
+        self.no_console = true;
+        self.service = Arc::new(self.made_service());
+        self.pump();
+    }
+
     /// The Runner's service as it starts now, with its configuration's [`Rig::tweak`].
     fn made_service(&self) -> TestService {
         let tweak = self.tweak.clone();
-        service_with(
+        let mut parts = parts_with(
             &self.github,
             &self.console,
             &self.parts,
@@ -273,7 +284,19 @@ impl Rig {
                 self.update_limit,
             ),
             move |config| tweak(config),
-        )
+        );
+        if self.no_console {
+            // A host with no console still holds the App's key: GitHub's tokens are its own.
+            let tokens = key_tokens(&self.github, http(), self.parts.clock.clone());
+            parts.app = key_app(&self.github, &tokens, http());
+            parts.held_key = Some(HeldKey {
+                tokens,
+                file: self.folder.path().join("app-key.pem"),
+                take_out: Arc::new(|| Err("no console to go through".into())),
+            });
+            parts.console = None;
+        }
+        Service::new(parts)
     }
 
     fn pump(&mut self) {
@@ -9972,5 +9995,563 @@ async fn a_log_tails_lines_arrive_once_after_a_failed_report_and_a_restart() {
     assert_eq!(
         (&heard[0]["ok"], &heard[0]["message"], &heard[0]["log"]),
         (&json!(true), &json!("1 line"), &json!("the line read"))
+    );
+}
+
+/// Time passes, and the Mac reads an answer the console gave after it, as its reports every few seconds do.
+async fn later_heard(rig: &Rig, time: Duration) {
+    rig.later(time);
+    answered_since(rig, MACHINE).await;
+}
+
+/// The console's answers to the rig's Mac say `chase` (none leaves the key out), and the Mac has read one of them.
+async fn chase(rig: &Rig, chase: Option<Value>) {
+    rig.console.chase(MACHINE, chase);
+    answered_since(rig, MACHINE).await;
+}
+
+/// Waits until two more reports of the host named `machine` reached the console: the answer to the second was made
+/// after this moment, and its rounds read each answer before the next report.
+async fn answered_since(rig: &Rig, machine: &str) {
+    let of = || {
+        rig.console
+            .reports()
+            .iter()
+            .filter(|report| report["status"]["machine"] == json!(machine))
+            .count()
+    };
+    let before = of();
+    rig.settles("two more reports answered", || of() >= before + 2)
+        .await;
+}
+
+/// A group of held jobs as the console names it.
+fn group(repo: &str, labels: &[&str]) -> Value {
+    json!({ "repo": repo, "labels": labels })
+}
+
+/// The report's `heldJobs` as (repository, labels, jobs).
+fn held_named(status: &Value) -> Vec<(String, Vec<String>, u64)> {
+    status["heldJobs"]
+        .as_array()
+        .map(|held| {
+            held.iter()
+                .map(|set| {
+                    (
+                        set["repo"].as_str().unwrap_or_default().to_string(),
+                        serde_json::from_value(set["labels"].clone()).unwrap_or_default(),
+                        set["jobs"].as_u64().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The test's one held group, as the report names it.
+fn the_held_group() -> Vec<(String, Vec<String>, u64)> {
+    vec![(REPO.to_string(), set_labels(), 1)]
+}
+
+/// The two lanes' label sets of [`lanes_held`].
+const LANES: [&[&str]; 2] = [
+    &["self-hosted", "cf-2g", "lane-a"],
+    &["self-hosted", "cf-2g", "lane-b"],
+];
+
+/// A job of each of two lanes, which a workflow names, held back from the Mac while it has room for both. Says their
+/// IDs.
+async fn lanes_held(rig: &Rig) -> Vec<i64> {
+    rig.github.set_workflow(
+        REPO,
+        "lanes.yml",
+        "on: push\njobs:\n  a:\n    runs-on: [self-hosted, cf-2g, lane-a]\n    steps: []\n  b:\n    runs-on: [self-hosted, cf-2g, lane-b]\n    steps: []\n",
+    );
+    rig.service.discover().await;
+    rig.settles("three sessions", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 3
+    })
+    .await;
+    hold(rig, &LANES).await
+}
+
+/// The lane each Actions runner of its own was registered for, by name.
+fn own_lanes(rig: &Rig) -> BTreeSet<(String, String)> {
+    rig.github
+        .plain_runners()
+        .into_iter()
+        .map(|(name, repo, labels)| {
+            assert_eq!(repo, REPO, "{name}");
+            let lane = labels
+                .into_iter()
+                .find(|label| label.starts_with("lane-"))
+                .unwrap_or_default();
+            (name, lane)
+        })
+        .collect()
+}
+
+fn lanes_of(own: &BTreeSet<(String, String)>) -> Vec<&str> {
+    own.iter().map(|(_, lane)| lane.as_str()).collect()
+}
+
+// added: with no `chase` in the console's answers, a held job gets its Actions runner of its own exactly as before:
+// one, after its two minutes, and the log says nothing of the console's word.
+#[tokio::test]
+async fn without_the_consoles_word_a_held_group_gets_its_actions_runner_of_its_own_as_before() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    answered_since(&rig, MACHINE).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+    assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    assert_eq!(log.lines("this host chases"), Vec::<String>::new());
+}
+
+// added: a host with no console to report to hears no word and starts its Actions runner of its own as before, even
+// while the console would say `null` to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_with_no_console_gets_its_actions_runner_of_its_own_as_before() {
+    let mut rig = Rig::new(2).await;
+    rig.console.chase(MACHINE, Some(Value::Null));
+    rig.without_console().await;
+    held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+    assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+}
+
+// added: `null` names the host for no group: it starts none for the group it sees held, however long, and still names
+// the group in its report for the console to name another host.
+#[tokio::test]
+async fn a_host_named_for_nothing_starts_none_and_still_reports_the_held_group() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    chase(&rig, Some(Value::Null)).await;
+    for _ in 0..3 {
+        later_heard(&rig, Duration::from_secs(130)).await;
+        rig.service.look_at_queue().await;
+        assert_eq!(own_runners(&rig), Vec::<String>::new());
+        assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    }
+    assert_eq!(
+        log.lines("this host chases"),
+        [
+            "this host chases no held jobs: the console names it for none, and no Actions runner of their own starts here"
+        ]
+    );
+}
+
+// added: a host that sees two groups held and is named for one starts an Actions runner of its own for that one and
+// none for the other, and reports both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_named_for_one_of_two_held_groups_starts_one_for_that_group_only() {
+    let rig = Rig::new(3).await;
+    lanes_held(&rig).await;
+    chase(&rig, Some(group(REPO, LANES[0]))).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(lanes_of(&own_lanes(&rig)), ["lane-a"]);
+    later_heard(&rig, Duration::from_secs(400)).await;
+    rig.service.look_at_queue().await;
+    assert!(
+        !lanes_of(&own_lanes(&rig)).contains(&"lane-b"),
+        "{:?}",
+        own_lanes(&rig)
+    );
+    let held = held_named(&rig.report()["status"]);
+    assert_eq!(held.len(), 2, "{held:?}");
+}
+
+// added: the word moves from one group to another, then to `null`, then away. The group named last gets its Actions
+// runner of its own and the one before keeps its own until today's rules retire it; `null` starts none once they are
+// gone; with no word again both groups get one. Each change is said once.
+#[tokio::test]
+async fn the_word_moves_from_group_to_group_to_nothing_to_none() {
+    let log = support::Log::start();
+    let rig = Rig::new(3).await;
+    lanes_held(&rig).await;
+    chase(&rig, Some(group(REPO, LANES[0]))).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    let first = own_lanes(&rig);
+    assert_eq!(lanes_of(&first), ["lane-a"]);
+
+    chase(&rig, Some(group(REPO, LANES[1]))).await;
+    rig.service.look_at_queue().await;
+    let both = own_lanes(&rig);
+    let mut lanes = lanes_of(&both);
+    lanes.sort_unstable();
+    assert_eq!(lanes, ["lane-a", "lane-b"]);
+    assert!(first.is_subset(&both), "lane-a's is not removed: {both:?}");
+    assert!(rig.github.removed_at_request().is_empty());
+
+    chase(&rig, Some(Value::Null)).await;
+    // Today's rule retires both once they waited five minutes.
+    later_heard(&rig, cf_daemon::held::OWN_WAIT + Duration::from_secs(10)).await;
+    rig.service.look_at_queue().await;
+    rig.settles("both retired and gone", || {
+        both.iter()
+            .all(|(name, _)| rig.github.removed_at_request().contains(name) && !rig.standing().contains(name))
+    })
+    .await;
+    later_heard(&rig, Duration::from_secs(10)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_lanes(&rig), BTreeSet::new(), "none starts for `null`");
+    assert_eq!(held_named(&rig.report()["status"]).len(), 2);
+
+    chase(&rig, None).await;
+    rig.service.look_at_queue().await;
+    let again = own_lanes(&rig);
+    let mut lanes = lanes_of(&again);
+    lanes.sort_unstable();
+    assert_eq!(lanes, ["lane-a", "lane-b"], "as before the console chose");
+    assert!(again.is_disjoint(&both));
+    let said = log.lines("this host chases");
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(said[0].contains("lane-a"), "{}", said[0]);
+    assert!(said[1].contains("lane-b"), "{}", said[1]);
+    assert!(
+        said[2].starts_with("this host chases no held jobs"),
+        "{}",
+        said[2]
+    );
+    assert!(
+        said[3].starts_with("this host chases every group of held jobs it sees: the console names no host")
+    );
+}
+
+// added: the named group matches the held set whatever the order, case and repeats of its labels and the case of its
+// repository, as GitHub's names are; a label more or fewer is another group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_named_group_matches_in_any_order_and_case_and_not_with_a_label_more_or_fewer() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    for other in [
+        group(REPO, &["self-hosted", "cf-2g", "cf-macos"]),
+        group(REPO, &["cf-2g"]),
+        group("org/app-other", &["self-hosted", "cf-2g"]),
+    ] {
+        chase(&rig, Some(other.clone())).await;
+        rig.service.look_at_queue().await;
+        assert_eq!(own_runners(&rig), Vec::<String>::new(), "{other}");
+        assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    }
+    chase(
+        &rig,
+        Some(group(&REPO.to_uppercase(), &["SELF-HOSTED", "cf-2g", "Cf-2G"])),
+    )
+    .await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+}
+
+// added: a group this host does not serve, of another repository or labels it has no scale set for, names it for
+// nothing it sees: none starts, and the group it sees is still reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_this_host_does_not_serve_starts_nothing() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    for (k, other) in [
+        group("org/elsewhere", &["self-hosted", "cf-2g"]),
+        group(REPO, &["self-hosted", "cf-8g"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chase(&rig, Some(other.clone())).await;
+        later_heard(&rig, Duration::from_secs(if k == 0 { 130 } else { 400 })).await;
+        rig.service.look_at_queue().await;
+        assert_eq!(own_runners(&rig), Vec::<String>::new(), "{other}");
+        assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    }
+}
+
+// added: `size` and `job` are for the log: wrong ones still match the group, and the log says them.
+#[tokio::test]
+async fn size_and_job_never_decide_the_match() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    let mut named = group(REPO, &["self-hosted", "cf-2g"]);
+    named["size"] = json!("cf-8g");
+    named["job"] = json!({"repo": "org/elsewhere", "jobId": 4242});
+    chase(&rig, Some(named)).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+    let said = log.lines("this host chases one group");
+    assert_eq!(said.len(), 1, "{said:?}");
+    for words in [format!("repo={REPO}"), "size=cf-8g".into(), "job=4242".into()] {
+        assert!(said[0].contains(&words), "{words} in {}", said[0]);
+    }
+}
+
+// added: a `chase` the Runner cannot read is no word at all, said once at WARN however often it comes, and the rest of
+// the answer holds: the pause and a command in it are done.
+#[tokio::test]
+async fn a_word_that_cannot_be_read_is_as_today_and_the_rest_of_the_answer_holds() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    chase(&rig, Some(json!("org/app"))).await;
+    answered_since(&rig, MACHINE).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1, "as today");
+    assert_eq!(log.lines("cannot be read").len(), 1, "said once");
+
+    for (k, bad) in [
+        json!(7),
+        json!({"repo": REPO}),
+        json!({"repo": REPO, "labels": ["self-hosted", 2]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.console.pause(k == 2);
+        let id = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+        chase(&rig, Some(bad.clone())).await;
+        rig.settles("the command's result", || {
+            !results_of(&rig.console, &id).is_empty()
+        })
+        .await;
+        if k == 2 {
+            rig.settles("the pause", || {
+                rig.console
+                    .reports()
+                    .last()
+                    .is_some_and(|r| r["status"]["paused"] == json!(true))
+            })
+            .await;
+        }
+        assert_eq!(log.lines("cannot be read").len(), 2 + k, "{bad}");
+    }
+    assert_eq!(
+        log.lines("this host chases one group").len() + log.lines("this host chases no held jobs").len(),
+        0
+    );
+}
+
+// added: the word stands while the console does not answer for five minutes less a second; at five minutes the host
+// chases every group it sees again, says so once, and the held group gets its Actions runner of its own.
+#[tokio::test]
+async fn without_an_answer_for_five_minutes_the_host_chases_every_group_again() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    // The answers are stamped with the test's time alone: the second short stays short however slow the Mac.
+    rig.clock.hold();
+    chase(&rig, Some(Value::Null)).await;
+    rig.console.reports_down(true);
+    let rounds = rig.rounds();
+    rig.settles("reports that go unanswered", || rig.rounds() >= rounds + 2)
+        .await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    rig.later(cf_daemon::held::CHASE_KEPT - Duration::from_secs(131));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig), Vec::<String>::new(), "a second short");
+    assert_eq!(log.lines("again").len(), 0);
+    rig.later(Duration::from_secs(1));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1, "five minutes without an answer");
+    let rounds = rig.rounds();
+    rig.settles("more reports that go unanswered", || rig.rounds() >= rounds + 3)
+        .await;
+    assert_eq!(
+        log.lines("this host chases every group of held jobs it sees again"),
+        [
+            "this host chases every group of held jobs it sees again: the console has not answered for as long after_s=300"
+        ]
+    );
+}
+
+// added: the word is kept in memory only: a Runner that starts again chases every group it sees until the console
+// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_that_starts_again_forgets_the_word() {
+    let mut rig = Rig::new(2).await;
+    held_job(&rig).await;
+    chase(&rig, Some(Value::Null)).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig), Vec::<String>::new());
+    rig.console.reports_down(true);
+    rig.restart().await;
+    for set in rig.github.scale_sets() {
+        // GitHub lets a session that nobody polls expire.
+        rig.github.lose_session(set.id);
+    }
+    rig.service.discover().await;
+    room_again(&rig, &[&["self-hosted", "cf-2g"]]).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+}
+
+/// A second host of the pool beside the rig's Mac: enrolled at the same console, served by the same GitHub on the
+/// same clock, with machines, records and a folder of its own, and its rounds run as the rig's are.
+struct Beside {
+    service: Arc<TestService>,
+    machines: Arc<TestMachines>,
+    _folder: tempfile::TempDir,
+    stop: Arc<AtomicBool>,
+    pump: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.pump.abort();
+        self.service.kill();
+    }
+}
+
+impl Beside {
+    async fn new(rig: &Rig, machine: &'static str) -> Beside {
+        rig.console.add_code("second-code");
+        let enrolled = enroll(
+            &Http::new(Duration::from_secs(5), RetryPolicy { retries: 0, ..fast() }),
+            &rig.console.url(),
+            &Enroll {
+                code: Secret::new("second-code".to_string()),
+                machine: machine.into(),
+                hostname: "Build-Mac-3.local".into(),
+                model: "Mac16,12".into(),
+                version: "0.1.0".into(),
+                cpus: 16,
+                memory_bytes: 64 << 30,
+                os: cf_console_client::Os::this(),
+            },
+        )
+        .await
+        .expect("enrolled");
+        assert!(rig.console.set_broker(machine, true));
+        let parts = TestParts {
+            vms: FakeVms::default(),
+            store: Arc::new(CrashingStore::default()),
+            roster: Arc::new(Roster::new()),
+            clock: rig.clock.clone(),
+            reports: Arc::new(ReportLog::default()),
+            settings: settings_for(2),
+            nudges: Arc::new(AtomicUsize::new(0)),
+            boot: "start-1".into(),
+            bell: Arc::new(Nudge::default()),
+        };
+        let machines = parts.machines(None);
+        let folder = tempfile::tempdir().expect("folder");
+        let outbox = Arc::new(Outbox::open(folder.path().join("outbox.json"), OUTBOX_CAPACITY));
+        let settings = Arc::new(FakeSettings::default());
+        let mut service_parts = parts_with(
+            &rig.github,
+            &rig.console,
+            &parts,
+            &machines,
+            &enrolled.token,
+            &rig.battery,
+            (&outbox, None, &settings, folder.path(), rig.update_limit),
+            |config| config.machine = machine.to_string(),
+        );
+        let client = Client::new(
+            &rig.console.url(),
+            Secret::new(enrolled.token.expose().clone()),
+            http(),
+        );
+        service_parts.app = app_on(
+            &rig.github,
+            &client,
+            machine,
+            http(),
+            parts.clock.clone(),
+            Arc::new(Ticks(parts.clock.clone())),
+        );
+        let service = Arc::new(Service::new(service_parts));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, rounds, round) = (stop.clone(), machines.clone(), service.clone());
+        let pump = tokio::spawn(async move {
+            while !stopped.load(Ordering::Relaxed) {
+                pass(&rounds, 1);
+                round.sweep().await;
+                round.look_at_holds();
+                round.report().await;
+                tokio::time::sleep(ROUND_PAUSE).await;
+            }
+        });
+        Beside {
+            service,
+            machines,
+            _folder: folder,
+            stop,
+            pump,
+        }
+    }
+}
+
+// added: two hosts of a pool see the same group held. The console names one: only that host registers an Actions
+// runner of its own, the other registers none, and both still name the group in their reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_hosts_that_see_one_held_group_only_the_one_the_console_names_starts_one() {
+    const OTHER: &str = "mac-c";
+    let rig = Rig::new(2).await;
+    let other = Beside::new(&rig, OTHER).await;
+    rig.service.discover().await;
+    other.service.discover().await;
+    rig.settles("both hosts' sessions", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 2
+    })
+    .await;
+    // Queued while neither host had room, then room on both, and GitHub does not look again.
+    let short = rig.parts.settings.away.floor_bytes + (1 << 30);
+    for machines in [&rig.machines, &other.machines] {
+        machines.with_host(|host| host.set(|reading| reading.available_bytes = short));
+    }
+    rig.settles("no room offered", || !rig.github.offers_room(REPO))
+        .await;
+    let job = rig.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
+    for machines in [&rig.machines, &other.machines] {
+        machines.with_host(|host| host.set(|reading| reading.available_bytes = 64 << 30));
+    }
+    rig.settles("room on both hosts' scale sets", || {
+        let sets = |service: &TestService| {
+            let sets = service.sets();
+            !sets.is_empty() && sets.iter().all(|set| set.room_since.is_some())
+        };
+        rig.github.offers_room(REPO) && sets(&rig.service) && sets(&other.service)
+    })
+    .await;
+    assert_eq!(rig.github.job_state(job), Some(JobState::Available));
+
+    rig.console.chase_group(MACHINE, REPO, &["self-hosted", "cf-2g"]);
+    rig.console.chase(OTHER, Some(Value::Null));
+    answered_since(&rig, MACHINE).await;
+    answered_since(&rig, OTHER).await;
+    rig.later(Duration::from_secs(130));
+    answered_since(&rig, MACHINE).await;
+    answered_since(&rig, OTHER).await;
+    rig.service.look_at_queue().await;
+    other.service.look_at_queue().await;
+    let own = own_runners(&rig);
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert!(own[0].starts_with(&format!("{MACHINE}-")), "{own:?}");
+    assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    pass(&other.machines, 1);
+    let status = serde_json::to_value(other.service.status()).expect("a report")["status"].clone();
+    assert_eq!(held_named(&status), the_held_group());
+    // However often the other host looks, it starts none.
+    rig.later(Duration::from_secs(400));
+    answered_since(&rig, OTHER).await;
+    other.service.look_at_queue().await;
+    assert!(
+        own_runners(&rig)
+            .iter()
+            .all(|name| !name.starts_with(&format!("{OTHER}-"))),
+        "{:?}",
+        own_runners(&rig)
     );
 }

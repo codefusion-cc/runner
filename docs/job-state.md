@@ -60,7 +60,9 @@ for GitHub's word, `RESULT_WAIT`, is over for one nobody heard of a job on). Thr
 - **An Actions runner of its own.** One started for a job GitHub holds (`held.rs`) belongs to no scale set: no
   session message ever names its job. It is retired (`Hosts::retire`) at the first look at the queue that finds no
   job of its set it could take, or five minutes after it started. A 422 then says it took the job, and the 404 after
-  the job says it is over, as for any machine whose messages went with a session.
+  the job says it is over, as for any machine whose messages went with a session. A host of a pool starts one only
+  for the group of held jobs the console names it (`chase`); one it started for a group named no longer is retired
+  by these rules, not at once.
 
 A start heard while asking runs the job; a stop or an eviction ends the ask.
 
