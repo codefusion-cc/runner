@@ -411,3 +411,25 @@ async fn a_new_token_the_service_took_is_refreshed_again_when_it_runs_out() {
     );
     assert_eq!(tokens.iter().collect::<std::collections::HashSet<_>>().len(), 4);
 }
+
+// A host that holds the key reads GitHub's `Retry-After` as it comes. A refresh refused with a wait no clock can add
+// is the refresh's error, and holds back the next one, for an hour at most, as every wait obeyed here.
+#[tokio::test]
+async fn a_refresh_refused_with_a_wait_past_any_clock_is_its_error_and_holds_back_the_next() {
+    let h = harness().await;
+    let client = keyed(&h, MACHINE);
+    let set = client
+        .ensure_scale_set(&format!("{MACHINE}--cf-2g"), &labels(&["self-hosted", "cf-2g"]))
+        .await
+        .expect("a scale set");
+    let session = client.open_session(set.id).await.expect("a session");
+    h.fake.set_poll_timeout(Duration::from_millis(100));
+    h.fake.expire_session_token(set.id);
+    let refused = Reply::status_json(429, &json!({"message": "slow down"}))
+        .with_header("retry-after", &u64::MAX.to_string());
+    h.fake.fail(&refresh_line(&set), refused, 1);
+    let error = session.poll(0, 1).await.unwrap_err();
+    assert_eq!(error.status(), Some(429), "{error:?}");
+    assert_eq!(session.poll(0, 1).await.unwrap_err(), error, "held back");
+    assert_eq!(h.fake.count(&refresh_line(&set)), 1);
+}

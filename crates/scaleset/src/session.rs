@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use crate::client::{API_VERSION, ScaleSetClient, decode, encode};
 use crate::error::Error;
+use crate::listener::MAX_RETRY_AFTER;
 use crate::types::{Message, RawMessage, Statistics};
 
 struct State {
@@ -38,7 +39,7 @@ type Outcome = Option<Result<(), Error>>;
 struct Refreshing(watch::Receiver<Outcome>);
 
 /// How long a failed refresh holds back the next one of the session, the first step of
-/// [`crate::Backoff::standard`]; a `Retry-After` that asks for more is obeyed. The console client's own retries of a
+/// [`crate::Backoff::standard`]; a `Retry-After` that asks for more is obeyed, up to [`MAX_RETRY_AFTER`]. The console client's own retries of a
 /// 5xx or a timeout came before the refresh failed.
 pub const REFRESH_FAILED_WAIT: Duration = Duration::from_secs(5);
 
@@ -212,7 +213,9 @@ impl MessageSession {
                     Ok(())
                 }
                 Err(error) => {
-                    let wait = error.retry_after().unwrap_or_default().max(REFRESH_FAILED_WAIT);
+                    // An hour at most, as every wait obeyed here: a `Retry-After` past any clock must not panic.
+                    let wait =
+                        (error.retry_after().unwrap_or_default()).clamp(REFRESH_FAILED_WAIT, MAX_RETRY_AFTER);
                     s.failed = Some((Instant::now() + wait, error.clone()));
                     Err(error)
                 }
