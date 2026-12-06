@@ -553,15 +553,18 @@ fn git(checkout: &Path, args: &[&str]) -> Result<String, String> {
     run_at_most(&mut command, GIT_LIMIT).map_err(|error| format!("git {}: {error}", args.join(" ")))
 }
 
-/// Runs `command` for at most `limit`: its standard output when it succeeds, else what it said went wrong.
+/// Runs `command` for at most `limit`: its standard output when it succeeds, else what it said went wrong. Its
+/// program may be one written a moment before (a new program asked its version): see
+/// [`cf_daemon::update::start_new_program`].
 pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<String, String> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|error| error.to_string())?;
+    let mut child = cf_daemon::update::start_new_program(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0),
+    )
+    .map_err(|error| error.to_string())?;
     // Read while it runs: a child that writes more than a pipe holds would wait for its reader.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {

@@ -333,6 +333,31 @@ pub fn at_start(pending: Option<Pending>, running: &str) -> AtStart {
     }
 }
 
+/// How often [`start_new_program`] starts a program again that was "Text file busy", and the first pause.
+const BUSY_STARTS: u32 = 6;
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
+
+/// Starts `command`, whose program this process may have written a moment before: a new program, downloaded or
+/// copied beside the one installed, and tried before it goes in. Linux refuses a program while any process holds it
+/// open for writing ("Text file busy"); a process another thread of the service started while the file was open is
+/// a copy of this one that holds it until its own `exec`, which is soon. Such a start is made again, after a pause
+/// that doubles from 10 ms, at most [`BUSY_STARTS`] times in all (0.3 s of pauses); any other error is answered at
+/// once.
+pub fn start_new_program(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let mut pause = BUSY_PAUSE;
+    let mut tries = 1;
+    loop {
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && tries < BUSY_STARTS => {
+                std::thread::sleep(pause);
+                pause *= 2;
+                tries += 1;
+            }
+            started => return started,
+        }
+    }
+}
+
 /// [`UPDATE_FILE`] of a state folder, for this user alone.
 #[derive(Clone, Debug)]
 pub struct UpdateFile(PathBuf);
@@ -374,6 +399,91 @@ impl UpdateFile {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A new program written by this process, as a download or a copy is, and started at once while other threads
+    /// start processes (the service starts vm-hosts while an update is fetched): it starts. Without the starts made
+    /// again, Linux refuses some of them with "Text file busy".
+    #[test]
+    fn a_program_written_here_a_moment_ago_starts_while_other_threads_start_processes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir().expect("a folder");
+        let _others = cf_test_program::Spawners::start(3);
+        for round in 0..200 {
+            let path = folder.path().join(format!("program-{round}"));
+            std::fs::write(&path, "#!/bin/sh\nexit 7\n").expect("written");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("runnable");
+            let started =
+                start_new_program(std::process::Command::new(&path).stdin(std::process::Stdio::null()));
+            assert!(
+                !cf_test_program::text_busy(&started),
+                "round {round}: Text file busy"
+            );
+            let status = started.expect("it starts").wait().expect("it ends");
+            assert_eq!(status.code(), Some(7), "round {round}");
+        }
+    }
+
+    /// A program that cannot start for another reason is answered at once, not tried again.
+    #[test]
+    fn a_program_that_is_missing_or_not_runnable_is_an_error_at_once() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let began = std::time::Instant::now();
+        let missing = start_new_program(&mut std::process::Command::new(folder.path().join("missing")));
+        assert_eq!(missing.expect_err("missing").kind(), std::io::ErrorKind::NotFound);
+        let text = folder.path().join("text");
+        std::fs::write(&text, "#!/bin/sh\n").expect("written");
+        let refused = start_new_program(&mut std::process::Command::new(&text));
+        assert_eq!(
+            refused.expect_err("not runnable").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            began.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    /// The race made sure: the program is held open for writing (here by this process itself) until 50 ms have
+    /// passed. Linux only: macOS starts a program held open for writing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_held_open_for_writing_a_moment_starts_once_it_is_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("program");
+        let mut held = std::fs::File::create(&path).expect("created");
+        std::io::Write::write_all(&mut held, b"#!/bin/sh\nexit 7\n").expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("runnable");
+        let refused = std::process::Command::new(&path).spawn();
+        assert!(cf_test_program::text_busy(&refused), "{refused:?}");
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        let status = start_new_program(&mut std::process::Command::new(&path))
+            .expect("it starts once closed")
+            .wait()
+            .expect("it ends");
+        assert_eq!(status.code(), Some(7));
+        closing.join().expect("closed");
+
+        // Held open for good, it is refused after the last try, within the pauses and the starts.
+        let held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        let began = std::time::Instant::now();
+        let refused = start_new_program(&mut std::process::Command::new(&path));
+        assert!(cf_test_program::text_busy(&refused), "{refused:?}");
+        assert!(
+            began.elapsed() >= Duration::from_millis(310),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        drop(held);
+    }
 
     fn pending(from: &str, to: &str, starts: u32) -> Pending {
         Pending {

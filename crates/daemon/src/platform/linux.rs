@@ -105,13 +105,15 @@ impl Platform for Linux {
                 program.display()
             )
         };
-        let mut child = Command::new(program)
-            .arg("vmm")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| unknown(&error))?;
+        // A new program, copied here a moment before: see `start_new_program`.
+        let mut child = crate::update::start_new_program(
+            Command::new(program)
+                .arg("vmm")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|error| unknown(&error))?;
         let began = Instant::now();
         loop {
             match child.try_wait() {
