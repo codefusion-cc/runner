@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cf_budget::{Battery, FakeHost, GIB, Millis, Mode, Settings, Size};
+use cf_budget::{Battery, FakeHost, GIB, Host as _, Millis, Mode, Settings, Size};
 use cf_console_client::{Client, Enroll, JobEvent, MAX_RESULTS, OUTBOX_CAPACITY, Outbox, enroll};
 use cf_daemon::names::job_name;
 use cf_daemon::testing::{
@@ -5794,6 +5794,506 @@ async fn an_update_whose_machine_outlasts_its_limit_installs_nothing_and_takes_j
     assert!(!rig.service.restart_requested());
     rig.job_running().await;
     assert_eq!(rig.standing().len(), 2, "jobs start again beside {runner}");
+}
+
+// --- A host that waits to restart retires the Actions runners that wait for a job ---
+
+/// A job is queued, its machine comes up, and GitHub never hands it over: an Actions runner that waits for its job,
+/// as on pdx1 on 2026-12-06, which waited 7 minutes. The job stays GitHub's for the scale set, so the scaler sees no
+/// surplus and only a restart's hold can retire it. Past [`cf_daemon::IDLE_GRACE`] on the Runner's clock. Says which.
+async fn idle_runner(rig: &Rig) -> String {
+    let runner = waiting_runner(rig).await;
+    rig.later(cf_daemon::IDLE_GRACE + Duration::from_secs(1));
+    runner
+}
+
+/// [`idle_runner`], within its grace.
+async fn waiting_runner(rig: &Rig) -> String {
+    let before = rig.standing();
+    rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() > before.len())
+        .await;
+    let runner = rig
+        .standing()
+        .into_iter()
+        .find(|r| !before.contains(r))
+        .expect("runner");
+    rig.settles("its Actions runner waits for its job", || waits(rig, &runner))
+        .await;
+    runner
+}
+
+/// Whether the Actions runner's machine is up with no job.
+fn waits(rig: &Rig, runner: &str) -> bool {
+    rig.machines
+        .snapshot()
+        .machines
+        .iter()
+        .any(|machine| machine.runner == runner && machine.state == "idle")
+}
+
+/// The host's clock, which moves a second a round of the Runner.
+fn host_now(rig: &Rig) -> Millis {
+    rig.machines.with_host(|host| host.now().elapsed)
+}
+
+/// How many times the console heard this Actions runner's job start, and end.
+fn told(rig: &Rig, runner: &str) -> (usize, usize) {
+    let events = rig.events();
+    let count = |id: String| events.iter().filter(|(heard, _)| *heard == id).count();
+    (
+        count(format!("{runner}/started")),
+        count(format!("{runner}/completed")),
+    )
+}
+
+/// Whether a stop or a kill was sent for this Actions runner's machine.
+fn stopped(rig: &Rig, runner: &str) -> bool {
+    let job = job_name(runner);
+    rig.parts.vms.stopped().iter().any(|(stopped, ..)| stopped == job)
+        || rig.parts.vms.killed().iter().any(|killed| killed == job)
+}
+
+/// The lifecycle's phases of the records on disk.
+fn phases(rig: &Rig) -> Vec<cf_lifecycle::Phase> {
+    rig.parts
+        .store
+        .load()
+        .into_iter()
+        .filter_map(|record| record.slot.map(|slot| slot.saved().phase))
+        .collect()
+}
+
+/// The idle limit the machines are started with: what an idle Actions runner waited out before.
+fn idle_limit() -> Millis {
+    cf_daemon::MachineConfig::new(MACHINE, "", "", Duration::from_secs(6 * 3600))
+        .limits
+        .idle
+}
+
+/// The edge of the Actions runner's grace on the Runner's clock, which the test holds ([`TestClock::hold`]): one
+/// second before it, for some rounds, nothing is asked of GitHub; at it, the removal is asked for and GitHub takes it.
+async fn removed_at_the_grace(rig: &Rig, runner: &str) {
+    let started = rig.parts.roster.get(runner).expect("in the roster").started;
+    let left = (started + cf_daemon::IDLE_GRACE)
+        .duration_since(rig.clock.now())
+        .expect("within its grace");
+    rig.later(left - Duration::from_secs(1));
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(rig.github.count(REMOVAL), 0, "a second before the grace");
+    assert!(waits(rig, runner));
+    rig.later(Duration::from_secs(1));
+    rig.settles("the removal at the grace", || {
+        rig.github.removed_at_request() == [runner.to_string()]
+    })
+    .await;
+}
+
+/// The pdx1 case: an update while the one machine is an Actions runner that waits for its job. Its removal is asked
+/// for at once, GitHub takes it, and the update installs well within the idle limit and without waiting
+/// `RESULT_WAIT` for a job that never was. The console hears no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_retires_the_runner_that_waits_for_a_job_at_once() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let began = host_now(&rig);
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    let waited = host_now(&rig).since(began);
+    assert!(
+        waited < Millis(duration_ms(RESULT_WAIT)),
+        "installed {waited:?} after the update came: the idle limit is {:?}",
+        idle_limit()
+    );
+    assert_eq!(rig.github.removed_at_request(), vec![runner.clone()]);
+    assert!(rig.standing().is_empty());
+    assert!(!rig.github.runners().contains(&runner));
+    assert_eq!(told(&rig, &runner), (0, 0), "no job ran there");
+}
+
+/// An update while the one machine is an Actions runner that has waited for a job for less than its grace: it is
+/// left alone until the grace ends, then removed, and the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_retires_a_runner_within_its_grace_when_the_grace_ends() {
+    let rig = Rig::new(2).await;
+    rig.clock.hold();
+    rig.service.discover().await;
+    let runner = waiting_runner(&rig).await;
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the update waits for the machine", || {
+        last_status(&rig.console)["reason"]
+            == json!(format!("updating to {NEWER}: waiting for 1 machine to end"))
+    })
+    .await;
+    removed_at_the_grace(&rig, &runner).await;
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (0, 0));
+}
+
+fn duration_ms(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).expect("millis")
+}
+
+/// The race, one way: the Actions runner takes its job just before its removal is asked for, and the start goes
+/// with a session, so the Runner believes it idle. GitHub refuses the removal for the job: nothing is stopped, the
+/// update waits for the job, which ends and is told once, and then installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_idle_runner_took_a_job_unheard_waits_for_that_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let set = rig.github.scale_sets()[0].id;
+    // Only the answer to the removal can tell of the job: its messages go with the session, and the REST view says
+    // idle.
+    let id = rig.github.runner_id(&runner).expect("registered");
+    rig.github.fail_until_recovered(
+        "GET /repos/org/app/actions/runners/",
+        Reply::status_json(
+            200,
+            &json!({"id": id, "name": runner, "busy": false, "status": "online"}),
+        ),
+    );
+    no_session_for_a_while(&rig, set);
+    rig.github.lose_session(set);
+    rig.github.start_job(&runner);
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("GitHub's refusal heard as the job's start", || {
+        told(&rig, &runner).0 == 1
+    })
+    .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.github.complete_job(&runner, "succeeded");
+    rig.parts.vms.end(job_name(&runner), End::Ok);
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+}
+
+/// The race, the other way: the removal is on its way when GitHub hands the Actions runner its job, and refuses it.
+/// The job runs, the update waits for it, and installs once it is over and told once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_idle_runner_takes_a_job_as_it_is_removed_waits_for_that_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let taker = runner.clone();
+    rig.github.before(REMOVAL, move |github| {
+        github.start_job(&taker);
+    });
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the job's start", || told(&rig, &runner).0 == 1)
+        .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.finish(&runner, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+    assert!(
+        rig.github.count(REMOVAL) >= 1,
+        "the removal was asked for and refused"
+    );
+}
+
+/// The update waits for the job on this Actions runner: for some rounds its machine stands, unstopped, and
+/// nothing is installed.
+async fn the_update_waits_for_the_job(rig: &Rig, runner: &str) {
+    rig.settles("the update waits for the job", || {
+        last_status(&rig.console)["reason"]
+            == json!(format!("updating to {NEWER}: waiting for 1 machine to end"))
+    })
+    .await;
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(rig.standing(), [runner], "the machine of a job stands");
+    assert!(!stopped(rig, runner), "stops {:?}", rig.parts.vms.stopped());
+    assert_eq!(rig.updates.installed(), []);
+}
+
+/// One machine runs a job and one waits for a job: the idle one is removed at once, the update waits for the job,
+/// and installs once it is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_retires_the_idle_runner_and_waits_for_the_running_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let busy = rig.job_running().await;
+    rig.settles("the job's start", || told(&rig, &busy).0 == 1).await;
+    let idle = idle_runner(&rig).await;
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the idle one removed", || {
+        rig.github.removed_at_request() == [idle.clone()]
+    })
+    .await;
+    rig.settles("its machine gone", || rig.standing() == [busy.clone()])
+        .await;
+    the_update_waits_for_the_job(&rig, &busy).await;
+    // The machine ends before GitHub says how the job went: its end waits for that word, hold or not.
+    rig.parts.vms.end(job_name(&busy), End::Ok);
+    rig.settles("the machine gone", || rig.standing().is_empty())
+        .await;
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(told(&rig, &busy), (1, 0), "{:?}", rig.events());
+    assert_eq!(rig.updates.installed(), []);
+    rig.github.complete_job(&busy, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(rig.github.removed_at_request(), vec![idle.clone()]);
+    assert_eq!(told(&rig, &busy), (1, 1), "{:?}", rig.events());
+    let ended = rig
+        .events()
+        .into_iter()
+        .find(|(id, _)| *id == format!("{busy}/completed"))
+        .map(|(_, end)| end);
+    assert_eq!(ended, Some(json!("success")));
+    assert_eq!(told(&rig, &idle), (0, 0), "{:?}", rig.events());
+}
+
+/// A removal GitHub does not answer (a dropped connection, a 5xx, a 429) proves nothing: nothing is stopped, the
+/// removal is asked again, and once GitHub takes it the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_removal_fails_asks_again_and_stops_nothing_meanwhile() {
+    let replies = [
+        ("a dropped connection", Reply::Drop),
+        ("a 503", Reply::status_json(503, &json!({"message": "try again"}))),
+        (
+            "a 429",
+            Reply::status_json(429, &json!({"message": "slow down"})).with_header("retry-after", "1"),
+        ),
+    ];
+    for (what, reply) in replies {
+        let rig = Rig::new(2).await;
+        rig.service.discover().await;
+        let runner = idle_runner(&rig).await;
+        rig.github.fail_until_recovered(REMOVAL, reply);
+        rig.updates.build_gives(Ok(NEWER));
+        rig.console.queue_command("update", None);
+        rig.settles(&format!("removals that fail with {what}, asked again"), || {
+            rig.github.count(REMOVAL) > PAST_RETRIES
+        })
+        .await;
+        assert_eq!(rig.standing(), [runner.as_str()], "{what}");
+        assert!(!stopped(&rig, &runner), "{what}");
+        assert_eq!(rig.updates.installed(), [], "{what}");
+        rig.github.recover(REMOVAL);
+        rig.settles("installed", || rig.updates.installed().len() == 1)
+            .await;
+        assert_eq!(rig.github.removed_at_request(), vec![runner.clone()], "{what}");
+        assert_eq!(told(&rig, &runner), (0, 0), "{what}");
+    }
+}
+
+/// The removal fails, and meanwhile the Actions runner takes a job: once GitHub answers again it refuses, and the
+/// job runs to its end before the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_removal_fails_until_the_runner_took_a_job_waits_for_that_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    rig.github.fail_until_recovered(
+        REMOVAL,
+        Reply::status_json(502, &json!({"message": "bad gateway"})),
+    );
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("removals that fail", || rig.github.count(REMOVAL) > PAST_RETRIES)
+        .await;
+    rig.github.start_job(&runner);
+    rig.github.recover(REMOVAL);
+    rig.settles("the job's start", || told(&rig, &runner).0 == 1)
+        .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.finish(&runner, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+}
+
+/// A machine that comes up under the hold was started for a job GitHub handed its scale set: it is not removed
+/// within its grace, GitHub hands it the job, the job runs and is told once, and the update installs after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_that_comes_up_under_the_hold_takes_its_job_and_the_update_waits_for_it() {
+    let rig = Rig::new(2).await;
+    rig.clock.hold();
+    let runner = booted_under_the_hold(&rig).await;
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(
+        rig.github.count(REMOVAL),
+        0,
+        "nothing is removed within the grace"
+    );
+    rig.github.start_job(&runner);
+    rig.settles("the job's start", || told(&rig, &runner).0 == 1)
+        .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.finish(&runner, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+}
+
+/// As above, and no job comes to it: removed once its grace has passed, not before, and the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_that_comes_up_under_the_hold_with_no_job_is_removed_at_its_grace() {
+    let rig = Rig::new(2).await;
+    rig.clock.hold();
+    let runner = booted_under_the_hold(&rig).await;
+    removed_at_the_grace(&rig, &runner).await;
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (0, 0));
+}
+
+/// A machine boots for a queued job, the update comes, and the machine comes up under its hold. Says its Actions
+/// runner, which waits for its job.
+async fn booted_under_the_hold(rig: &Rig) -> String {
+    rig.service.discover().await;
+    rig.parts.vms.slow_boot(true);
+    rig.queue().await;
+    rig.settles("a machine that boots", || rig.booting().len() == 1)
+        .await;
+    let runner = rig.booting()[0].clone();
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the update waits for the machine", || {
+        last_status(&rig.console)["reason"]
+            == json!(format!("updating to {NEWER}: waiting for 1 machine to end"))
+    })
+    .await;
+    assert_eq!(rig.github.count(REMOVAL), 0, "nothing is removed while it boots");
+    rig.parts.vms.ready(job_name(&runner));
+    rig.settles("its Actions runner waits for its job", || waits(rig, &runner))
+        .await;
+    runner
+}
+
+/// An update that gives up while a job outlasts its limit takes jobs again as before: no machine is left asking for
+/// its removal, and an Actions runner that waits for a job from then on waits out its idle limit again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_gives_up_leaves_nothing_retiring_and_retires_no_runner_early_after() {
+    let rig = Rig::limited(2, Duration::from_secs(4)).await;
+    rig.service.discover().await;
+    let busy = rig.job_running().await;
+    rig.settles("the job's start", || told(&rig, &busy).0 == 1).await;
+    let idle = idle_runner(&rig).await;
+    rig.updates.build_gives(Ok(NEWER));
+    let update = rig.console.queue_command("update", None);
+    rig.settles("the idle one removed", || {
+        rig.github.removed_at_request() == [idle.clone()]
+    })
+    .await;
+    rig.settles("the update gives up", || {
+        !results_of(&rig.console, &update).is_empty()
+    })
+    .await;
+    assert_eq!(results_of(&rig.console, &update)[0]["ok"], json!(false));
+    assert_eq!(rig.updates.installed(), []);
+    assert!(
+        !phases(&rig).contains(&cf_lifecycle::Phase::Asking),
+        "{:?}",
+        phases(&rig)
+    );
+    // The job GitHub still holds for the scale set gets a machine again, as before the update.
+    rig.settles("a machine for the job GitHub holds", || rig.standing().len() == 2)
+        .await;
+    let again = rig
+        .standing()
+        .into_iter()
+        .find(|runner| *runner != busy)
+        .expect("runner");
+    assert_ne!(again, idle);
+    rig.settles("its Actions runner waits for its job", || waits(&rig, &again))
+        .await;
+    // Past its grace, which a hold would end it at.
+    rig.later(cf_daemon::IDLE_GRACE + Duration::from_secs(1));
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 60).await;
+    assert!(waits(&rig, &again), "it still waits for its job");
+    assert_eq!(rig.github.removed_at_request(), vec![idle.clone()]);
+    assert_eq!(rig.standing().len(), 2);
+}
+
+/// The control: a host that is not waiting to restart, taking jobs or paused, leaves an Actions runner that waits for
+/// its job alone until its idle limit, past its grace too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_not_waiting_to_restart_retires_no_idle_runner_early() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let began = host_now(&rig);
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 100).await;
+    rig.console.pause(true);
+    rig.settles("the pause", || last_status(&rig.console)["open"] == json!(false))
+        .await;
+    let from = rig.rounds();
+    rig.settles("more rounds", || rig.rounds() >= from + 100).await;
+    assert!(host_now(&rig).since(began) < idle_limit());
+    assert_eq!(rig.github.count(REMOVAL), 0);
+    assert!(waits(&rig, &runner));
+    assert!(!stopped(&rig, &runner));
+}
+
+/// Off the hold, a surplus Actions runner GitHub removed with a 204 settles as before: its record waits
+/// `RESULT_WAIT` on the host's clock for a late word of a job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surplus_removed_off_the_hold_still_waits_for_a_late_word() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let job = rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() == 1)
+        .await;
+    let runner = rig.standing()[0].clone();
+    rig.settles("its Actions runner waits for its job", || waits(&rig, &runner))
+        .await;
+    rig.github.cancel_job(job);
+    rig.later(cf_daemon::IDLE_GRACE + Duration::from_secs(1));
+    rig.settles("the surplus removed", || {
+        rig.github.removed_at_request() == [runner.clone()]
+    })
+    .await;
+    rig.settles("its machine gone", || rig.standing().is_empty())
+        .await;
+    let gone = host_now(&rig);
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 30).await;
+    assert!(host_now(&rig).since(gone) < Millis(duration_ms(RESULT_WAIT)));
+    assert_eq!(rig.parts.store.load().len(), 1, "the record waits");
+    rig.settles("the record settled", || rig.parts.store.load().is_empty())
+        .await;
+    assert!(host_now(&rig).since(gone) >= Millis(duration_ms(RESULT_WAIT) - 10_000));
+    assert_eq!(told(&rig, &runner), (0, 0));
+}
+
+/// New settings wait for the machines as an update does: the Actions runner that waits for a job is removed at
+/// once, and the Runner ends to start again on them well within the idle limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_settings_retire_the_runner_that_waits_for_a_job_at_once() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let began = host_now(&rig);
+    rig.settings.says(changed("v2"));
+    rig.settles("the Runner is to end", || rig.service.restart_requested())
+        .await;
+    let waited = host_now(&rig).since(began);
+    assert!(waited < Millis(duration_ms(RESULT_WAIT)), "{waited:?}");
+    assert_eq!(rig.github.removed_at_request(), vec![runner.clone()]);
+    assert!(rig.standing().is_empty());
+    assert_eq!(told(&rig, &runner), (0, 0));
 }
 
 /// An install that fails is said, and the Mac takes jobs again with the program it has.
