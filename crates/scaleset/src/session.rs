@@ -24,12 +24,10 @@ struct State {
     generation: u64,
     /// The refresh on its way, which every user refused with the token of now waits for instead of asking again.
     refreshing: Option<Refreshing>,
-    /// Whether the service took the token of now at least once. A token from a refresh that it refuses before it
-    /// took it is not refreshed again.
-    taken: bool,
     /// The last refresh of the token of now failed with this error; none is asked for again before the instant.
     failed: Option<(Instant, Error)>,
-    /// When the refresh that brought the token of now ended; none of the session's tokens before.
+    /// When the refresh that brought the token of now ended; none for the token the session opened with. A token is
+    /// not refreshed again sooner than [`REFRESH_GAP`] after.
     refreshed_at: Option<Instant>,
 }
 
@@ -45,8 +43,9 @@ struct Refreshing(watch::Receiver<Outcome>);
 pub const REFRESH_FAILED_WAIT: Duration = Duration::from_secs(5);
 
 /// The least time between two refreshes of a session's token, which lasts an hour. A token refused sooner after the
-/// refresh that brought it is the caller's error, so a service that takes a token and refuses it again at once costs
-/// a refresh a minute at most, not one every other call.
+/// refresh that brought it is the caller's error, so a service that refuses a new token at once, or takes it and
+/// refuses it again, costs a refresh a minute at most, not one every other call. Whether the service took the token
+/// is not asked: on a busy host a nudge can drop every wait before GitHub answers one.
 pub const REFRESH_GAP: Duration = Duration::from_secs(60);
 
 struct Inner {
@@ -109,7 +108,6 @@ impl MessageSession {
                     service_url: opened.service_url.trim_end_matches('/').to_string(),
                     generation: 0,
                     refreshing: None,
-                    taken: true,
                     failed: None,
                     refreshed_at: None,
                 }),
@@ -148,9 +146,9 @@ impl MessageSession {
 
     /// Replaces the token of `generation`, which the service refused with `refusal`. A token replaced since is not
     /// refreshed again, and a refresh on its way is waited for rather than asked for again. A token from a refresh
-    /// that the service never took, or took less than [`REFRESH_GAP`] after it came, is not refreshed again: the
-    /// refusal is the caller's error. Within [`REFRESH_FAILED_WAIT`] of a failed refresh, or the `Retry-After` it met,
-    /// none is asked for: its error comes back.
+    /// less than [`REFRESH_GAP`] ago is not refreshed again: the refusal is the caller's error. Within
+    /// [`REFRESH_FAILED_WAIT`] of a failed refresh, or the `Retry-After` it met, none is asked for: its error comes
+    /// back.
     ///
     /// The refresh runs as a task of its own, so its token is kept even when every caller waiting for it gave up
     /// (a nudge that ended the wait, a listener that stops): the console counted the call, and GitHub has replaced
@@ -165,7 +163,7 @@ impl MessageSession {
             let too_soon = s.refreshed_at.is_some_and(|at| now < at + REFRESH_GAP);
             match (&s.refreshing, &s.failed) {
                 (Some(refreshing), _) => refreshing.clone(),
-                (None, _) if !s.taken || too_soon => return Err(refusal),
+                (None, _) if too_soon => return Err(refusal),
                 (None, Some((until, error))) if now < *until => return Err(error.clone()),
                 (None, _) => {
                     let (tell, waiting) = watch::channel(None);
@@ -217,7 +215,6 @@ impl MessageSession {
                     }
                     s.service_url = info.service_url.trim_end_matches('/').to_string();
                     s.generation += 1;
-                    s.taken = false;
                     s.failed = None;
                     s.refreshed_at = Some(self.inner.client.now());
                     Ok(())
@@ -264,13 +261,6 @@ impl MessageSession {
                 Err(e) if e.status() == Some(401) && !refreshed => {
                     refreshed = true;
                     self.renew(generation, e).await?;
-                }
-                Ok(response) => {
-                    let mut s = self.state();
-                    if s.generation == generation {
-                        s.taken = true;
-                    }
-                    return Ok(response);
                 }
                 other => return other,
             }

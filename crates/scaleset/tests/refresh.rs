@@ -273,9 +273,8 @@ async fn a_refresh_that_returns_while_the_listener_stops_is_kept() {
     assert_ne!(tokens[2], tokens[1]);
 }
 
-// A token the service refuses again after its refresh, before it took it once, is the caller's error: no second
-// refresh, also for a call that began after the one that refreshed gave up (a nudge dropped it), and for two users
-// at once.
+// A token the service refuses again within REFRESH_GAP of its refresh is the caller's error: no second refresh, also
+// for a call that began after the one that refreshed gave up (a nudge dropped it), and for two users at once.
 #[tokio::test]
 async fn a_refreshed_token_refused_again_is_an_error_with_no_second_refresh() {
     let h = harness().await;
@@ -475,6 +474,34 @@ async fn a_token_taken_and_refused_again_at_once_is_not_refreshed_before_the_gap
         session.poll(0, 1).await,
         Ok(None),
         "refreshed once the gap is over"
+    );
+    assert_eq!(h.fake.count(&refresh_line(&set)), 2);
+}
+
+// On a busy host every slot taken rings every listener, so an idle scale set's long polls can all be dropped before
+// GitHub answers one: no call ever comes back with the new token, though GitHub took it for an hour of waits. When it
+// runs out, it is refreshed as any token is, and the wait goes on.
+#[tokio::test]
+async fn a_new_token_whose_every_wait_was_dropped_is_refreshed_when_it_runs_out() {
+    let h = harness().await;
+    let (set, session) = with_session(&h).await;
+    h.clock.hold();
+    h.fake.set_poll_timeout(Duration::from_secs(30));
+    h.fake.expire_session_token(set.id);
+    let polling = tokio::spawn({
+        let session = session.clone();
+        async move { session.poll(0, 1).await }
+    });
+    until("the wait with the new token", || polls(&h, &set) == 2).await;
+    polling.abort();
+    assert_eq!(h.fake.count(&refresh_line(&set)), 1);
+    h.clock.advance(Duration::from_secs(60 * 60));
+    h.fake.set_poll_timeout(Duration::from_millis(100));
+    h.fake.expire_session_token(set.id);
+    assert_eq!(
+        session.poll(0, 1).await,
+        Ok(None),
+        "refreshed, and the wait went on"
     );
     assert_eq!(h.fake.count(&refresh_line(&set)), 2);
 }
