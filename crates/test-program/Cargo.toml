@@ -1,0 +1,13 @@
+[package]
+name = "cf-test-program"
+description = "A stand-in program put in place for a test, which the test's process never holds open for writing (dev-dependency only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

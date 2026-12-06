@@ -6,8 +6,7 @@
 #![cfg(target_os = "macos")]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const NEW_SETTINGS: &str = "2026-12-02T21:59:00Z INFO  cf_daemon::service new settings; no new job until the machines that stand are gone, then the Runner starts again on them";
@@ -35,11 +34,6 @@ struct Mac {
     bin: PathBuf,
     store: PathBuf,
     bundle: PathBuf,
-}
-
-fn executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn mac(events: &[&str]) -> Mac {
@@ -89,7 +83,7 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
         ),
     )
     .unwrap();
-    executable(
+    cf_test_program::program(
         &runner,
         &format!(
             "#!/bin/bash\ncase $1 in\n  version) echo 'codefusion-runner 0.1.0+test';;\n  help) echo '  macos-image install <folder>'; exit 1;;\n  check) [ ! -f \"$(dirname \"$0\")/../console-writes\" ] || mv \"$(dirname \"$0\")/../console-writes\" {config:?}; stop=$(/usr/bin/plutil -extract disk_stop_gb raw -o - \"$3\" 2>/dev/null) || exit 0; [ \"$stop\" -le 25 ] || {{ echo 'disk_stop_gb: above disk_hold_gb'; exit 1; }};;\n  *) exit 0;;\nesac\n",
@@ -100,8 +94,8 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
     fs::write(&log, "2026-12-02T21:15:31Z INFO  codefusion_runner::service the Runner starts version=\"old\" machine=mini-vm\n").unwrap();
     let events_file = root.path().join("events");
     fs::write(&events_file, events.join("\n") + "\n").unwrap();
-    executable(
-        &bin.join("sleep"),
+    cf_test_program::program(
+        bin.join("sleep"),
         &format!(
             "#!/bin/bash\nevents={events:?}\nline=$(head -1 \"$events\")\ntail -n +2 \"$events\" > \"$events.rest\" && mv \"$events.rest\" \"$events\"\ncase $line in\n  '') ;;\n  '{CONSOLE_WRITES}'*) printf '%s' \"${{line#{CONSOLE_WRITES}}}\" > {config:?};;\n  *) printf '%s\\n' \"$line\" >> {log:?};;\nesac\n",
             events = events_file.to_str().unwrap(),
@@ -109,13 +103,13 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
             config = config.to_str().unwrap(),
         ),
     );
-    executable(
-        &bin.join("curl"),
+    cf_test_program::program(
+        bin.join("curl"),
         "#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && : > \"$2\"; shift; done\n",
     );
     if older_plutil {
-        executable(
-            &bin.join("plutil"),
+        cf_test_program::program(
+            bin.join("plutil"),
             "#!/bin/bash\nexec /usr/bin/plutil \"$@\" 2>&1\n",
         );
     }

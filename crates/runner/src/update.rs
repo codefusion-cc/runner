@@ -730,9 +730,10 @@ chmod +x target/release/codefusion-runner"#;
 
         let cargo_home = root.join("cargo");
         std::fs::create_dir_all(cargo_home.join("bin")).expect("folder");
-        let cargo = cargo_home.join("bin/cargo");
-        std::fs::write(&cargo, format!("#!/bin/sh\nset -e\n{build}\n")).expect("cargo");
-        set_mode(&cargo, 0o755);
+        let cargo = cf_test_program::program(
+            cargo_home.join("bin/cargo"),
+            &format!("#!/bin/sh\nset -e\n{build}\n"),
+        );
         let state = root.join("state");
         std::fs::create_dir_all(state.join("bin")).expect("folder");
         std::fs::create_dir_all(root.join("marks")).expect("folder");
@@ -767,11 +768,6 @@ chmod +x target/release/codefusion-runner"#;
             second,
             update,
         }
-    }
-
-    fn set_mode(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
     }
 
     impl Bench {

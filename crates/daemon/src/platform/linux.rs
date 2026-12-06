@@ -481,13 +481,7 @@ mod tests {
     #[test]
     fn a_program_that_carries_no_cloud_hypervisor_is_not_fit_and_the_error_is_what_it_says() {
         let folder = tempfile::tempdir().expect("folder");
-        let program = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt as _;
-            let path = folder.path().join(name);
-            std::fs::write(&path, body).expect("a program");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("a mode");
-            path
-        };
+        let program = |name: &str, body: &str| cf_test_program::program(folder.path().join(name), body);
         let without = program(
             "without",
             "#!/bin/sh\n[ \"$1\" = vmm ] && echo 'codefusion-runner: no cloud-hypervisor: build it' >&2 && exit 1\nexit 0\n",
