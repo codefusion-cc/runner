@@ -1033,6 +1033,86 @@ pub struct Answer {
     /// serve them, to make room for; left out for none. A label the Runner does not know names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub make_room_for: Option<String>,
+    /// The one group of held jobs ([`HeldJobs`]) this host, one of a pool, starts Actions runners of their own for.
+    /// Left out (`None`): every host starts them for any group it sees held, as before the console chose. `null`
+    /// ([`Chase::Nothing`]): the console chooses and names this host for none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chase: Option<Chase>,
+}
+
+/// What the console's answer says in `chase` ([`Answer::chase`]), once the key is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chase {
+    /// `null`: no group of held jobs is this host's.
+    Nothing,
+    /// The group of held jobs that is this host's.
+    Group(ChaseGroup),
+    /// A value that is not `null` and not a group (a string, a number, an object without `repo` or `labels`, labels
+    /// that are not all strings), kept as it came: the Runner reads it as no word at all. Written back as it came, so
+    /// `null` or a group written here reads back as those.
+    Unreadable(serde_json::Value),
+}
+
+/// A group of held jobs as the console names it: `repo` and `labels` exactly as the report's [`HeldJobs`] said them.
+/// `size` and `job` are said in the log only; one that cannot be read is left out, not the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChaseGroup {
+    /// `owner/name`.
+    pub repo: String,
+    /// The labels the jobs ask for.
+    pub labels: Vec<String>,
+    /// The size the console counts the group's jobs as (`cf-4g`).
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub size: Option<String>,
+    /// The job the console has in mind.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub job: Option<JobRef>,
+}
+
+impl Serialize for Chase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Chase::Nothing => serializer.serialize_none(),
+            Chase::Group(group) => group.serialize(serializer),
+            Chase::Unreadable(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Chase {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Chase, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.is_null() {
+            return Ok(Chase::Nothing);
+        }
+        Ok(ChaseGroup::deserialize(&value).map_or(Chase::Unreadable(value), Chase::Group))
+    }
+}
+
+/// A key that is there is `Some`, `null` included: serde reads a `null` `Option` as `None`, which is the key left out.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Chase>, D::Error> {
+    Chase::deserialize(deserializer).map(Some)
+}
+
+/// A value that cannot be read as `T` is none.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).ok())
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference

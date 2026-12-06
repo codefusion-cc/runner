@@ -22,7 +22,7 @@ pub use scaleset::{
     SESSIONS_PER_WINDOW, SETS_PER_WINDOW,
 };
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -101,6 +101,8 @@ struct State {
     paused: bool,
     /// The size the answers name the Mac to make room for.
     make_room_for: Option<String>,
+    /// What the answers to a Mac say in `chase`, by the Mac's name: a Mac not named gets no `chase` key.
+    chase: HashMap<String, Value>,
     watched: bool,
     faults: Faults,
     /// The Runners App's installations, as the console reaches them with its key; none until a test attaches one.
@@ -346,6 +348,9 @@ impl State {
             json!({ "paused": self.paused, "reportEvery": if quick { 5 } else { 60 }, "commands": commands });
         if let Some(size) = &self.make_room_for {
             answer["makeRoomFor"] = json!(size);
+        }
+        if let Some(chase) = self.chase.get(&name) {
+            answer["chase"] = chase.clone();
         }
         Reply::json(&answer)
     }
@@ -630,6 +635,21 @@ impl FakeConsole {
     /// The size the answers name the Mac to make room for (`makeRoomFor`), or none.
     pub fn make_room_for(&self, size: Option<&str>) {
         self.lock().make_room_for = size.map(String::from);
+    }
+
+    /// What the answers to the Mac named `machine` say in `chase`, as it is written here: `None` leaves the key out,
+    /// `Some(Value::Null)` is `null`, a group is `{"repo": …, "labels": [...]}`, and anything else goes as it is.
+    pub fn chase(&self, machine: &str, chase: Option<Value>) {
+        let mut state = self.lock();
+        match chase {
+            Some(chase) => state.chase.insert(machine.to_string(), chase),
+            None => state.chase.remove(machine),
+        };
+    }
+
+    /// Names the Mac `machine` for the held jobs of `repo` with these `labels` (`chase`), with no size or job.
+    pub fn chase_group(&self, machine: &str, repo: &str, labels: &[&str]) {
+        self.chase(machine, Some(json!({ "repo": repo, "labels": labels })));
     }
 
     /// Whether someone watches the console's page: `reportEvery` is 5 instead of 60.
