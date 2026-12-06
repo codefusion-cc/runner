@@ -662,7 +662,8 @@ fn the_hosts_disk_wait_is_kept_by_each_shares_worst_and_through_readings_of_none
 fn a_reading_of_the_hosts_disk_wait_after_the_machine_ended_does_not_count() {
     let (_dir, layout) = state_dir();
     // A guest that is ready and then says nothing: the heartbeat's limit stops its machine, and the publish that
-    // follows the stop comes after the machine ended.
+    // follows the stop comes after the machine ended. The fake's machine ends at its stop; cloud-hypervisor's is seen
+    // ended a moment later, so there the reading at the stop may still count.
     let vmm = FakeVmm::new([
         formatter(),
         job(|stream, power, _| {

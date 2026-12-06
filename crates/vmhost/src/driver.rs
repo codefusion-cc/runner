@@ -461,10 +461,11 @@ fn run_in(
                     host_cpu_peak = host_cpu
                         .map(|now| host_cpu_peak.map_or(now, |peak| peak.max(now)))
                         .or(host_cpu_peak);
-                    // The host's disk wait counts while the job's machine is up, as its CPU wait does: not at the
-                    // publish after a stop, nor once the machine ended by itself.
-                    if vm.as_ref().is_some_and(|vm| vm.wait(Duration::ZERO).is_none())
-                        && let Some(now) = vmm.host_io_pressure()
+                    // The host's disk wait counts while the job's machine is up, as its CPU wait does: not once the
+                    // machine is seen ended. The reading comes first: where the host has none (a Mac), the machine
+                    // is not asked, which there waits on its queue.
+                    if let Some(now) = vmm.host_io_pressure()
+                        && vm.as_ref().is_some_and(|vm| vm.wait(Duration::ZERO).is_none())
                     {
                         host_io_peak = Some(host_io_peak.map_or(now, |peak| peak.max(now)));
                     }

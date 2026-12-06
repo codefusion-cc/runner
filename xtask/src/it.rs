@@ -1,7 +1,7 @@
 //! `cargo xtask it`: the Runner against real virtual machines on this host, one small machine at a time.
 //!
 //! It runs by hand, on a Mac or on a Linux host (arm64 or x86_64) with KVM, with the image release of the host's
-//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall` on one. It
+//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io` on one. It
 //! needs the built binary (`cargo xtask build`) and a signed image release in a folder (`gh release download <tag>
 //! -R <repository> -D target/it/release`), which it installs through the verifying store. Each scenario
 //! starts `codefusion-runner vm` the way the daemon does, with a shell script in place of the Actions runner, and
@@ -1337,11 +1337,12 @@ fn disk_io(bench: &Bench) -> Fallible<Vec<String>> {
             "a Mac keeps no account of a machine's disk bytes or of the host's disk wait".into(),
         ]);
     }
-    // `date +%s%N` in nanoseconds; the sleep lets the vm-host publish the host's disk wait while the machine runs.
+    // `date +%s%N` in nanoseconds. The sleep is longer than the vm-host's 10 s between two looks, so one look counts
+    // the written bytes while the job still runs, not only the one at its end, which races the guest's power off.
     let script = r#"began=$(date +%s%N)
 dd if=/dev/zero of="$HOME/it-disk-io" bs=1M count=64 oflag=direct status=none && sync; echo dd=$?
 echo write_ms=$(( ($(date +%s%N) - began) / 1000000 ))
-rm -f "$HOME/it-disk-io"; sleep 5"#;
+rm -f "$HOME/it-disk-io"; sleep 12"#;
     let running = start(bench, "it-disk-io", 1024, 120, script, &[])?;
     #[cfg(target_os = "linux")]
     let host = running.child.id();

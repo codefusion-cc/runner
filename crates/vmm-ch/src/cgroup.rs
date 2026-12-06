@@ -524,18 +524,18 @@ mod linux {
         /// ([`super::comm_of`]) its monitor.
         pub fn disk_io(&self, monitor: &[u8]) -> Option<cf_vmm::DiskIo> {
             let pids = fs::read_to_string(self.path.join("cgroup.procs")).ok()?;
-            let (mut monitors, mut others) = (None, Vec::new());
+            let (mut found, mut its, mut others) = (false, None, Vec::new());
             for pid in pids.lines() {
                 let proc = Path::new("/proc").join(pid.trim());
                 let io = fs::read_to_string(proc.join("io")).ok();
                 let comm = fs::read(proc.join("comm")).unwrap_or_default();
-                if monitors.is_none() && comm.strip_suffix(b"\n").unwrap_or(&comm) == monitor {
-                    monitors = Some(io);
+                if !found && comm.strip_suffix(b"\n").unwrap_or(&comm) == monitor {
+                    (found, its) = (true, io);
                 } else {
                     others.extend(io);
                 }
             }
-            super::disk_io(monitors.flatten().as_deref(), others)
+            super::disk_io(its.as_deref(), others)
         }
 
         /// The most memory it held since it was made, `memory.peak` (kernel 5.19 and later).
