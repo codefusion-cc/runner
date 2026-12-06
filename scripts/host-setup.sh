@@ -642,8 +642,9 @@ build_here() {
     change "install rustup"
     ((dry)) ||
       as_user "step=$step; $(declare -f fetch)
+        trap 'rm -f rustup-init.sh' EXIT
         fetch https://sh.rustup.rs rustup-init.sh --proto =https --tlsv1.2 &&
-        sh rustup-init.sh -y -q --profile minimal --default-toolchain none --no-modify-path && rm -f rustup-init.sh"
+        sh rustup-init.sh -y -q --profile minimal --default-toolchain none --no-modify-path"
   fi
   step=checkout
   if [[ ! -d $checkout/.git ]]; then
