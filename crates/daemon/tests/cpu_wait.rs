@@ -6,6 +6,7 @@ mod support;
 
 use cf_budget::{GIB, Millis, Size};
 use cf_daemon::PASSED_LIMIT;
+use cf_daemon::Reach;
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
 use cf_daemon::{Claim, Slots};
@@ -148,7 +149,7 @@ async fn a_job_kept_out_by_the_wait_makes_no_room_and_offers_no_place() {
     pass(&w.m, 1);
     // Room made would free no CPUs: no size is held back for it, and no place is offered for one more.
     assert_eq!(w.m.snapshot().room(Size::G2).why, Some("cpus-waiting"));
-    assert!(!w.m.offers_place(Size::G4));
+    assert!(!w.m.offers_place(Size::G4, Reach::Alone));
     // Nor is its size passed: past `PASSED_LIMIT`, the wait still over its limit, no room is made again for it.
     let mut waited = 1;
     while Millis::secs(waited) <= PASSED_LIMIT {
@@ -157,6 +158,6 @@ async fn a_job_kept_out_by_the_wait_makes_no_room_and_offers_no_place() {
         waited += 10;
     }
     assert_eq!(w.m.snapshot().room(Size::G2).why, Some("cpus-waiting"));
-    assert!(!w.m.offers_place(Size::G4));
+    assert!(!w.m.offers_place(Size::G4, Reach::Alone));
     w.m.withdraw(ticket);
 }

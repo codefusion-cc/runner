@@ -6,9 +6,10 @@
 //! other size starts until it does: the budget holds them back ([`cf_budget::Budget::make_room`]) and puts it first
 //! in line. Its scale set keeps offering a place in line while GitHub has taken the job back, so that GitHub hands
 //! it here again. A size whose polls have found no room for long is offered that place before any of its jobs is
-//! assigned, since none would be otherwise. Room is made for one size at a time, for as long as a job that waits
-//! holds the host at most ([`cf_budget::Settings::hold_wait`], 2 minutes unless set): room made longer left memory
-//! idle while jobs of other sizes waited. A size passed that way for [`PASSED_LIMIT`], whichever of its jobs waited,
+//! assigned, since none would be otherwise. Both only for a scale set no headless host serves (see below). Room is
+//! made for one size at a time, for as long as a job that waits holds the host at most
+//! ([`cf_budget::Settings::hold_wait`], 2 minutes unless set): room made longer left memory idle while jobs of other
+//! sizes waited. A size passed that way for [`PASSED_LIMIT`], whichever of its jobs waited,
 //! has room made again until one starts, for [`MAKE_ROOM_LIMIT`] at most, so that no size starves. A size the empty
 //! Mac cannot run is never offered a place.
 //!
@@ -16,8 +17,15 @@
 //! from those with room, holds back its other sizes for it, and loses it when GitHub takes it back five minutes
 //! later. So a headless host makes room, and offers a place, only for the size the console names it
 //! ([`Making::name`]): the console sees every host and names one, for a size none has room for.
+//!
+//! A Mac decides alone only for the scale sets no headless host serves ([`Reach::Alone`]: a host label such as
+//! `cf-macos`, or macOS machines). The others' jobs ([`Reach::Pool`]) a host of the pool may run at once, so for them
+//! a Mac is one of the pool: their polls get a place only for the size the console names, and room made for one of
+//! their jobs that cannot start lasts while GitHub leaves it here, never after GitHub took it back.
 
 use cf_budget::{Budget, Millis, Now, Refusal, Settings, Size, Status, Waiting};
+
+use crate::traits::Reach;
 
 /// How long room is made for a size passed for [`PASSED_LIMIT`] at most. Then none is made, and no place offered,
 /// for as long again, as after any room that could not be made.
@@ -50,6 +58,10 @@ struct Room {
     empty: Option<Millis>,
     /// Made because the size was passed for [`PASSED_LIMIT`]: it lasts past the hold, until one starts.
     again: bool,
+    /// Whether every job of the size it was made for is one a headless host could run too ([`Waiting::pool`]): once
+    /// GitHub took them back, a host that decides alone gives the room up at once, unless the console names the size.
+    /// One job of a set only hosts like it serve keeps the room as for any job GitHub took back.
+    pool: bool,
 }
 
 /// How long a size passed is still counted so, and room made for it again still made, with none of its jobs in line:
@@ -75,7 +87,8 @@ pub struct Making {
     /// Since when jobs of each size have been passed, across their places in line and GitHub's take-backs, deploy sizes
     /// too, in the order of [`Size::EVERY`].
     passed: [Option<Passed>; 6],
-    /// The size the console named this host to make room for: on a headless host, the only one it makes room for.
+    /// The size the console named this host to make room for: on a headless host, and on a Mac for the scale sets a
+    /// headless host serves too ([`Reach::Pool`]), the only one it offers a place for.
     named: Option<Size>,
 }
 
@@ -149,6 +162,11 @@ impl Making {
                     Some(_) => None,
                     None => room.alone.or(Some(now.elapsed)),
                 };
+                room.pool &= status
+                    .waiting
+                    .iter()
+                    .filter(|waiter| waiter.size == size)
+                    .all(|waiter| waiter.pool);
                 room.empty = if short && status.slots.is_empty() {
                     room.empty.or(Some(now.elapsed))
                 } else {
@@ -159,7 +177,7 @@ impl Making {
                 };
                 let end = if budget.settings().can_run(size).is_err() {
                     Some((false, "the settings no longer run this size"))
-                } else if !may_make(budget.settings(), named, size) {
+                } else if !may_make(budget.settings(), named, size, Reach::Alone) {
                     Some((
                         false,
                         "the console no longer names this host to make room for this size",
@@ -175,6 +193,14 @@ impl Making {
                     Some((
                         false,
                         "room was made for as long as a waiting job holds the host: others may have room",
+                    ))
+                } else if room.alone.is_some()
+                    && !may_make(budget.settings(), named, size, Reach::from(room.pool))
+                {
+                    // A host of the pool may run the job now: making room to win it again would take it from one.
+                    Some((
+                        false,
+                        "GitHub took the job back and a host of the pool may run it: none is held back to win it again",
                     ))
                 } else if past(room.empty, NO_ROOM_WAIT) {
                     Some((
@@ -205,7 +231,7 @@ impl Making {
                 let mut line = status.waiting.iter().filter(|waiter| !waiter.never).peekable();
                 let first = match line.peek() {
                     Some(first) if held_back(budget.settings(), first.why) => line.find(|waiter| {
-                        may_make(budget.settings(), named, waiter.size)
+                        may_make(budget.settings(), named, waiter.size, Reach::Alone)
                             && worth(budget.settings(), &status, waiter.size)
                             && (!overdue(budget.settings(), waiter) || again[waiter.size.index()])
                     }),
@@ -229,6 +255,11 @@ impl Making {
                         alone: None,
                         empty: None,
                         again,
+                        pool: status
+                            .waiting
+                            .iter()
+                            .filter(|other| other.size == waiter.size)
+                            .all(|other| other.pool),
                     });
                 }
             }
@@ -250,8 +281,9 @@ impl Making {
         }
     }
 
-    /// What a poll of `size` offers GitHub: as many machines as fit, or a place in line.
-    pub fn offer(&mut self, budget: &Budget, now: Now, size: Size) -> Offered {
+    /// What the poll of a scale set of `size` and `reach` offers GitHub: as many machines as fit, or a place in line
+    /// ([`Making::place`]).
+    pub fn offer(&mut self, budget: &Budget, now: Now, size: Size, reach: Reach) -> Offered {
         let at = size.index();
         let free = budget.free_of(now, size);
         if free > 0 {
@@ -260,17 +292,19 @@ impl Making {
         }
         self.starved[at].get_or_insert(now.elapsed);
         match budget.fits(now, size) {
-            Err(why) if self.place(budget, now, size, why) => Offered::Place,
+            Err(why) if self.place(budget, now, size, why, reach) => Offered::Place,
             _ => Offered::Nothing,
         }
     }
 
-    /// Whether a poll of `size`, of which no machine fits for `why`, offers a place in line: the size room is made
-    /// for, while GitHub has taken its job back; or a size whose polls have found no room for [`STARVED_AFTER`],
-    /// for which room would be made ([`Making::check`]) once a job of it waits.
-    pub fn place(&self, budget: &Budget, now: Now, size: Size, why: Refusal) -> bool {
+    /// Whether the poll of a scale set of `size` and `reach`, of which no machine fits for `why`, offers a place in
+    /// line: the size room is made for, while GitHub has taken its job back; or a size whose polls have found no room
+    /// for [`STARVED_AFTER`], for which room would be made ([`Making::check`]) once a job of it waits. Only where room
+    /// may be made for the set's jobs ([`may_make`]): on a headless host, and for a set of [`Reach::Pool`] anywhere,
+    /// only for the size the console names, and then at once.
+    pub fn place(&self, budget: &Budget, now: Now, size: Size, why: Refusal, reach: Reach) -> bool {
         let settings = budget.settings();
-        if !may_make(settings, self.named, size) {
+        if !may_make(settings, self.named, size, reach) {
             return false;
         }
         if let Some(room) = self.room {
@@ -278,7 +312,7 @@ impl Making {
         }
         // The console names a size once none of the hosts had room for it long enough: this host need not have
         // found none for as long itself.
-        let starved = (settings.headless && self.named == Some(size))
+        let starved = ((settings.headless || reach.pool()) && self.named == Some(size))
             || self.starved[size.index()].is_some_and(|since| now.elapsed.since(since) >= STARVED_AFTER);
         if !starved || self.rests(now) || !held_back(settings, Some(why)) || budget.slots() == 0 {
             return false;
@@ -322,10 +356,13 @@ impl Making {
     }
 }
 
-/// Whether room may be made, and a place offered, for `size` here: on a Mac, which decides alone, for every size; on
-/// a headless host only for the one the console names (`named`).
-fn may_make(settings: &Settings, named: Option<Size>, size: Size) -> bool {
-    !settings.headless || named == Some(size)
+/// Whether room may be made, and a place offered, for a job of `size` of a scale set of `reach` here: for the size the
+/// console names (`named`) on every host; and on a Mac, which decides alone, for every size of a set only hosts like
+/// it serve ([`Reach::Alone`]). A set a headless host could serve too ([`Reach::Pool`]) is one of the pool's on a Mac
+/// as well. Room made for a pool set's job that GitHub assigned here, through room that was there when offered, is
+/// kept while the job waits here ([`Making::check`] asks with [`Reach::Alone`] then), never after GitHub took it back.
+fn may_make(settings: &Settings, named: Option<Size>, size: Size, reach: Reach) -> bool {
+    named == Some(size) || (!settings.headless && reach == Reach::Alone)
 }
 
 /// Whether the job that waits holds the host no longer: it waited [`Settings::hold_wait`], and room made for it would

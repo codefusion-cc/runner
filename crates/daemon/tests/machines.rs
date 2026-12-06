@@ -4,6 +4,7 @@
 
 mod support;
 
+use cf_daemon::Reach;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
@@ -535,10 +536,13 @@ async fn a_host_under_its_stop_offers_github_nothing_whatever_the_system_would_f
         pass(&w.m, 61);
     };
     disk(0, 7 * GIB);
-    assert_eq!(w.m.offer_room(&(REPO.to_string(), SET), SIZE, None), 0);
+    assert_eq!(
+        w.m.offer_room(&(REPO.to_string(), SET), SIZE, None, Reach::Alone),
+        0
+    );
     disk(7 * GIB, 0);
     assert_eq!(
-        w.m.offer_room(&(REPO.to_string(), SET), SIZE, None),
+        w.m.offer_room(&(REPO.to_string(), SET), SIZE, None, Reach::Alone),
         1,
         "at the stop and the hold, room is offered again"
     );
@@ -937,8 +941,12 @@ async fn a_job_that_can_never_fit_is_refused_at_once_and_holds_nothing() {
     assert_eq!(why, "full");
     assert_eq!(w.slots(), 0);
     assert_eq!(w.m.snapshot().waiting, 0);
-    assert_eq!(w.m.open_slots(Size::G8), 0);
-    assert_eq!(w.m.open_slots(SIZE), 2, "the jobs that fit are not in its way");
+    assert_eq!(w.m.open_slots(Size::G8, Reach::Alone), 0);
+    assert_eq!(
+        w.m.open_slots(SIZE, Reach::Alone),
+        2,
+        "the jobs that fit are not in its way"
+    );
 }
 
 #[tokio::test]
@@ -955,13 +963,13 @@ async fn a_place_in_line_that_is_given_up_is_nobodys_and_a_machines_slot_cannot_
     w.m.release(ticket);
     w.m.withdraw(ticket);
     assert_eq!(w.slots(), 1);
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     w.m.withdraw(waiting);
     assert_eq!(w.m.snapshot().waiting, 0);
     w.parts.vms.end(job_name(&runner), End::Ok);
     pass(&w.m, 5);
     assert!(!w.m.ready(waiting), "a place that was given up never gets a turn");
-    assert_eq!(w.m.open_slots(SIZE), 1);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 1);
     w.assert_nothing_left();
 }
 
@@ -1065,7 +1073,7 @@ async fn a_machine_that_boots_or_runs_while_the_daemon_starts_again_is_adopted_a
             .collect::<Vec<_>>(),
         ["adopted", "adopted"]
     );
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     assert_eq!(w.parts.vms.standing().len(), 2, "nothing was stopped");
     assert_eq!(w.parts.vms.killed(), Vec::<String>::new());
     let adopted: Vec<String> = w
@@ -1566,7 +1574,11 @@ fn the_last_slot_one_scale_set_takes_ends_the_polls_that_still_offer_it() {
     // The Air, 2026-10-12: eight scale sets each offered GitHub the one slot that was free, GitHub assigned a job
     // to several, and all but one waited in line for memory while the other Mac had room.
     let w = World::new(2);
-    assert_eq!(w.m.open_slots(SIZE), 2, "a listener begins its poll with room");
+    assert_eq!(
+        w.m.open_slots(SIZE, Reach::Alone),
+        2,
+        "a listener begins its poll with room"
+    );
     let before = w.nudges();
     assert!(matches!(w.m.claim(SIZE, None), Claim::Start(_)));
     assert_eq!(
@@ -1574,10 +1586,10 @@ fn the_last_slot_one_scale_set_takes_ends_the_polls_that_still_offer_it() {
         before,
         "a slot is left: every poll's offer still holds"
     );
-    assert_eq!(w.m.open_slots(SIZE), 1);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 1);
     assert!(matches!(w.m.claim(SIZE, None), Claim::Start(_)));
     assert_eq!(w.nudges(), before + 1, "the last slot went: the polls are told");
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     // A job GitHub assigned all the same waits in line, and nobody is told twice of room that was gone already.
     assert!(matches!(w.m.claim(SIZE, None), Claim::Waits { .. }));
     assert_eq!(w.nudges(), before + 1);
@@ -1586,7 +1598,7 @@ fn the_last_slot_one_scale_set_takes_ends_the_polls_that_still_offer_it() {
 #[test]
 fn a_promise_for_the_last_slot_ends_the_polls_that_still_offer_it() {
     let w = World::new(1);
-    assert_eq!(w.m.open_slots(SIZE), 1);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 1);
     let before = w.nudges();
     let ticket = w.m.reserve(SIZE).expect("a slot");
     assert_eq!(w.nudges(), before + 1);
@@ -1609,7 +1621,7 @@ fn room_that_went_or_came_back_with_the_macs_memory_is_told_at_the_next_look_and
     let w = World::new(2);
     let short = memory_for_no_machine(&w);
     let set = |bytes: u64| w.m.with_host(|host| host.set(|r| r.available_bytes = bytes));
-    assert_eq!(w.m.open_slots(SIZE), 2);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 2);
     let before = w.nudges();
     pass(&w.m, 3);
     assert_eq!(w.nudges(), before, "nothing changed: no poll is ended");
@@ -1621,7 +1633,7 @@ fn room_that_went_or_came_back_with_the_macs_memory_is_told_at_the_next_look_and
         before + 1,
         "room went: told at the first look that sees it"
     );
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     pass(&w.m, 10);
     assert_eq!(w.nudges(), before + 1, "and once");
 
@@ -1642,14 +1654,14 @@ fn room_that_went_or_came_back_with_the_macs_memory_is_told_at_the_next_look_and
 
     // Memory that comes and goes ends the polls every five seconds at most.
     assert_eq!(
-        w.m.open_slots(SIZE),
+        w.m.open_slots(SIZE, Reach::Alone),
         2,
         "the listeners asked again and offer the room"
     );
     set(short);
     pass(&w.m, 1);
     assert_eq!(w.nudges(), before + 3);
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     set(64 * GIB);
     pass(&w.m, 4);
     assert_eq!(
@@ -1661,7 +1673,7 @@ fn room_that_went_or_came_back_with_the_macs_memory_is_told_at_the_next_look_and
     assert_eq!(w.nudges(), before + 4, "and then");
 
     // Room that went and came back within the wait is what the listeners heard: nothing is owed for it.
-    assert_eq!(w.m.open_slots(SIZE), 2);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 2);
     set(short);
     pass(&w.m, 2);
     set(64 * GIB);
@@ -1678,12 +1690,12 @@ fn a_size_no_listener_asked_about_and_a_pause_the_listeners_heard_of_ring_no_bel
     assert_eq!(w.nudges(), before, "no poll offers anything");
 
     let w = World::new(2);
-    assert_eq!(w.m.open_slots(SIZE), 2);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 2);
     let before = w.nudges();
     w.m.pause(true);
     assert_eq!(w.nudges(), before + 1);
     // The listeners ask again at once and hear that nothing fits.
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     pass(&w.m, 10);
     assert_eq!(
         w.nudges(),
@@ -1703,7 +1715,7 @@ fn an_open_mac_with_no_room_for_a_size_says_so_once_and_when_one_fits_again() {
     pass(&w.m, 1);
     assert_eq!(w.m.snapshot().short_of(SIZE), Some("memory"));
     for _ in 0..3 {
-        assert_eq!(w.m.open_slots(SIZE), 0);
+        assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
         pass(&w.m, 30);
     }
     let said = "the host is open, but no machine of this size fits now: its jobs stay at GitHub size=\"cf-2g\" why=\"memory\"";
@@ -1713,8 +1725,8 @@ fn an_open_mac_with_no_room_for_a_size_says_so_once_and_when_one_fits_again() {
     set(64 * GIB);
     pass(&w.m, 1);
     assert_eq!(w.m.snapshot().short_of(SIZE), None);
-    assert_eq!(w.m.open_slots(SIZE), 2);
-    assert_eq!(w.m.open_slots(SIZE), 2);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 2);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 2);
     assert_eq!(
         log.lines("of this size"),
         [said, "a machine of this size fits again size=\"cf-2g\""]
@@ -1726,12 +1738,12 @@ fn a_mac_its_own_machines_fill_and_a_closed_mac_are_not_said_to_be_short_of_memo
     let w = World::new(1);
     let log = Log::start();
     assert!(matches!(w.m.claim(SIZE, None), Claim::Start(_)));
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     assert_eq!(w.m.snapshot().short_of(SIZE), None, "full of its own machines");
     w.m.pause(true);
     w.m.with_host(|host| host.set(|r| r.available_bytes = w.parts.settings.away.floor_bytes + GIB));
     pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     assert_eq!(
         w.m.snapshot().short_of(SIZE),
         None,
@@ -1747,13 +1759,13 @@ fn room_one_listener_heard_is_gone_is_still_told_to_those_whose_polls_offer_it()
     let w = World::new(2);
     let short = memory_for_no_machine(&w);
     let set = |bytes: u64| w.m.with_host(|host| host.set(|r| r.available_bytes = bytes));
-    assert_eq!(w.m.open_slots(SIZE), 2);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 2);
     let before = w.nudges();
     set(short);
     pass(&w.m, 1);
     assert_eq!(w.nudges(), before + 1);
     assert_eq!(
-        w.m.open_slots(SIZE),
+        w.m.open_slots(SIZE, Reach::Alone),
         0,
         "every listener asks again and offers nothing"
     );
@@ -1766,7 +1778,7 @@ fn room_one_listener_heard_is_gone_is_still_told_to_those_whose_polls_offer_it()
         before + 1,
         "within five seconds of the last time: not yet"
     );
-    assert_eq!(w.m.open_slots(SIZE), 2);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 2);
     pass(&w.m, 4);
     assert_eq!(
         w.nudges(),
@@ -1774,7 +1786,7 @@ fn room_one_listener_heard_is_gone_is_still_told_to_those_whose_polls_offer_it()
         "the others still offer nothing while there is room: they are told"
     );
     assert_eq!(
-        w.m.open_slots(SIZE),
+        w.m.open_slots(SIZE, Reach::Alone),
         2,
         "every listener asks again and offers the room"
     );
@@ -1789,7 +1801,7 @@ fn room_one_listener_heard_is_gone_is_still_told_to_those_whose_polls_offer_it()
         "within five seconds of the last time: not yet"
     );
     assert_eq!(
-        w.m.open_slots(SIZE),
+        w.m.open_slots(SIZE, Reach::Alone),
         0,
         "one listener asks and hears that the room is gone"
     );
@@ -1799,7 +1811,7 @@ fn room_one_listener_heard_is_gone_is_still_told_to_those_whose_polls_offer_it()
         before + 3,
         "the others still offer the slot: they are told"
     );
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     pass(&w.m, 10);
     assert_eq!(w.nudges(), before + 3, "and once");
 }
@@ -1809,13 +1821,13 @@ fn a_bell_rung_for_another_reason_leaves_nothing_owed_to_the_listeners() {
     // A slot given back rings every bell: each listener asks again, and what it heard before counts no more. A
     // look must not ring again for it.
     let w = World::new(1);
-    assert_eq!(w.m.open_slots(SIZE), 1);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 1);
     let ticket = w.m.reserve(SIZE).expect("a slot");
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     let before = w.nudges();
     w.m.release(ticket);
     assert_eq!(w.nudges(), before + 1, "the slot is back: the listeners are told");
-    assert_eq!(w.m.open_slots(SIZE), 1);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 1);
     pass(&w.m, 10);
     assert_eq!(
         w.nudges(),
@@ -1837,7 +1849,7 @@ async fn a_mac_whose_own_machine_takes_the_memory_is_not_said_to_be_short_of_it(
     // What is still to come for the machine that runs, and the floor, leave a second one a gigabyte too little.
     set(&w, floor + machine + GIB);
     pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     assert_eq!(room_of(&w, SIZE).free, Some(0));
     assert_eq!(
         w.m.snapshot().short_of(SIZE),
@@ -1849,7 +1861,7 @@ async fn a_mac_whose_own_machine_takes_the_memory_is_not_said_to_be_short_of_it(
     w.parts.vms.usage(job_name(&runner), held, 0);
     set(&w, floor + machine + GIB - held);
     pass(&w.m, 2);
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     assert_eq!(
         w.m.snapshot().short_of(SIZE),
         None,
@@ -1860,7 +1872,7 @@ async fn a_mac_whose_own_machine_takes_the_memory_is_not_said_to_be_short_of_it(
     // The Mac's other programs take more: with what the machine holds given back, no machine would fit now.
     set(&w, floor + 256 * MIB);
     pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(SIZE), 0);
+    assert_eq!(w.m.open_slots(SIZE, Reach::Alone), 0);
     assert_eq!(w.m.snapshot().short_of(SIZE), Some("memory"));
     assert_eq!(log.lines("of this size").len(), 1);
 }
@@ -1989,7 +2001,7 @@ mod mini {
     pub fn second_fits(w: &World, available: u64) -> bool {
         w.m.with_host(|host| host.set(|r| r.available_bytes = available));
         pass(&w.m, 2);
-        w.m.open_slots(Size::G4) > 0
+        w.m.open_slots(Size::G4, Reach::Alone) > 0
     }
 
     /// What a second cf-4g machine needs available beside a first the Mac holds `held` of: what the first may still

@@ -276,6 +276,7 @@ async fn an_urgent_test_run_goes_before_a_ci_job_that_waited_longer() {
             refusable: false,
             first: false,
             macos: false,
+            pool: false,
         },
     ) else {
         panic!("the CI job got room");
