@@ -333,7 +333,8 @@ pub fn at_start(pending: Option<Pending>, running: &str) -> AtStart {
     }
 }
 
-/// How often [`start_new_program`] starts a program again that was "Text file busy", and the first pause.
+/// How many starts [`start_new_program`] makes in all of a program that stays "Text file busy", and the first
+/// pause.
 const BUSY_STARTS: u32 = 6;
 const BUSY_PAUSE: Duration = Duration::from_millis(10);
 
@@ -341,7 +342,7 @@ const BUSY_PAUSE: Duration = Duration::from_millis(10);
 /// copied beside the one installed, and tried before it goes in. Linux refuses a program while any process holds it
 /// open for writing ("Text file busy"); a process another thread of the service started while the file was open is
 /// a copy of this one that holds it until its own `exec`, which is soon. Such a start is made again, after a pause
-/// that doubles from 10 ms, at most [`BUSY_STARTS`] times in all (0.3 s of pauses); any other error is answered at
+/// that doubles from 10 ms, at most [`BUSY_STARTS`] times in all (0.31 s of pauses); any other error is answered at
 /// once.
 pub fn start_new_program(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     again_while_busy(|| command.spawn(), std::thread::sleep)
