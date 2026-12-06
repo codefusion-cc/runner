@@ -18,6 +18,13 @@
 //! later. So a headless host makes room, and offers a place, only for the size the console names it
 //! ([`Making::name`]): the console sees every host and names one, for a size none has room for.
 //!
+//! A deploy has no room made for it: one that waits here goes first in line and holds the host by itself
+//! ([`cf_budget::Budget::line`]), so the next room any machine frees is its own. What it needs is to be here: GitHub
+//! hands the room a machine leaves to the next job of that machine's own scale set as the job ends, before a deploy
+//! set's poll can show it, so on a host the queue keeps full a deploy waiting at GitHub never gets in. So a deploy size
+//! gets its place in line whatever sizes the host runs, one at a time, and on a host that overcommits its CPUs also
+//! when it lacks only CPUs; on a headless host, as for any size, only when the console names it.
+//!
 //! A Mac decides alone only for the scale sets no headless host serves ([`Reach::Alone`]: a host label such as
 //! `cf-macos`, or macOS machines). The others' jobs ([`Reach::Pool`]) a host of the pool may run at once, so for them
 //! a Mac is one of the pool: their polls get a place only for the size the console names, and room made for one of
@@ -231,7 +238,10 @@ impl Making {
                 let mut line = status.waiting.iter().filter(|waiter| !waiter.never).peekable();
                 let first = match line.peek() {
                     Some(first) if held_back(budget.settings(), first.why) => line.find(|waiter| {
-                        may_make(budget.settings(), named, waiter.size, Reach::Alone)
+                        // A deploy that waits holds the host by itself, first in line: room made for it would add a
+                        // hold only once GitHub took it back, when nothing is here to hold for.
+                        !waiter.size.is_deploy()
+                            && may_make(budget.settings(), named, waiter.size, Reach::Alone)
                             && worth(budget.settings(), &status, waiter.size)
                             && (!overdue(budget.settings(), waiter) || again[waiter.size.index()])
                     }),
@@ -314,12 +324,21 @@ impl Making {
         // found none for as long itself.
         let starved = ((settings.headless || reach.pool()) && self.named == Some(size))
             || self.starved[size.index()].is_some_and(|since| now.elapsed.since(since) >= STARVED_AFTER);
-        if !starved || self.rests(now) || !held_back(settings, Some(why)) || budget.slots() == 0 {
+        // A deploy that lacks only CPUs gets its place on a host that overcommits them too: the CPUs our machines
+        // book or keep busy come back as they end, and once here it goes first in line for them.
+        let held = held_back(settings, Some(why)) || (size.is_deploy() && why.lacks_cpus());
+        if !starved || self.rests(now) || !held || budget.slots() == 0 {
             return false;
         }
-        // A job of the size that waits has room made for it already ([`Making::check`]), unless it is one to make
+        let status = budget.status(now);
+        // A deploy has one place at a time: one that waits here holds the host itself, with no room made for it
+        // ([`Making::check`]), and the next freed room is its own. Another job of the size goes to the next host.
+        if size.is_deploy() && status.waiting.iter().any(|waiter| waiter.size == size) {
+            return false;
+        }
+        // A job of another size that waits has room made for it already ([`Making::check`]), unless it is one to make
         // none for, which this is not either.
-        worth(budget.settings(), &budget.status(now), size)
+        worth(budget.settings(), &status, size)
     }
 
     /// Notes the sizes whose jobs are passed now: one waited the hold and holds the host no more, for room that
@@ -396,14 +415,21 @@ fn held_back(settings: &Settings, why: Option<Refusal>) -> bool {
     )
 }
 
-/// Whether making room for `size` is worth it: the Mac holds machines of its own, every one smaller, so that none
-/// that ends leaves its room to a job of the size by itself, and the Mac would run one without them.
+/// Whether making room for `size`, or offering it a place, is worth it: the Mac holds machines of its own, every one
+/// smaller, so that none that ends leaves its room to a job of the size by itself, and the Mac would run one without
+/// them.
+///
+/// For a deploy, whatever the sizes of the machines: one of the same size or larger that ends leaves room the deploy
+/// fits in, but GitHub hands that room to the next job of the ended machine's own scale set as the job ends, against
+/// polls that still counted it (inferred, `docs/github-protocol.md`), before the deploy's scale set can show it. Only a
+/// deploy already in line here, which goes first, takes it.
 fn worth(settings: &Settings, status: &Status, size: Size) -> bool {
     !status.slots.is_empty()
-        && status
-            .slots
-            .iter()
-            .all(|held| held.size.vm_bytes() < size.vm_bytes())
+        && (size.is_deploy()
+            || status
+                .slots
+                .iter()
+                .all(|held| held.size.vm_bytes() < size.vm_bytes()))
         && theirs(settings, status, size)
 }
 

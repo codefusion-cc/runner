@@ -946,10 +946,11 @@ async fn a_job_in_line_of_a_size_the_settings_no_longer_run_lacks_what_the_sizes
     w.m.withdraw(cf6g);
 }
 
-/// A cf-deploy-4g job on a Mac that cf-2g jobs keep full has room made for it as a cf-4g job would: the cf-2g jobs that
-/// keep coming wait, and it starts once the machine beside it ends.
+/// A cf-deploy-4g job on a Mac that cf-2g jobs keep full holds the Mac by itself, first in line, with no room made for
+/// it: the cf-2g jobs that keep coming wait, and it starts once the machine beside it ends.
 #[tokio::test]
-async fn a_cf_deploy_4g_that_waits_has_room_made_for_it() {
+async fn a_cf_deploy_4g_that_waits_holds_the_mac_first_in_line() {
+    let log = Log::start();
     let settings = mini();
     let mut w = World::on(settings.clone());
     let runner = w.running_sized(Size::G2).await;
@@ -963,8 +964,12 @@ async fn a_cf_deploy_4g_that_waits_has_room_made_for_it() {
     let (deploy, why) = waits(w.m.claim(Size::Deploy4, None));
     assert_eq!(why, "memory");
     pass(&w.m, 1);
-    assert_eq!(w.m.reserve(Size::G2).map_err(|e| e.0), Err("making-room".into()));
+    assert_eq!(
+        w.m.reserve(Size::G2).map_err(|e| e.0),
+        Err("assigned-first".into())
+    );
     assert!(polls(&w, Size::G2, 60).iter().all(|offered| *offered == 0));
+    assert!(log.lines("smaller ones keep taking").is_empty(), "room was made");
 
     w.parts.vms.end(job_name(&runner), End::Ok);
     w.github(EventKind::Completed, &runner, "succeeded");
@@ -1578,4 +1583,523 @@ fn gcp_settings() -> cf_budget::Settings {
         },
         8,
     )
+}
+
+// ---- a place in line for a deploy the console names ----
+//
+// GitHub hands the room a machine leaves to the next job of that machine's own scale set as the job ends, against polls
+// that still counted it (inferred, `docs/github-protocol.md`). On a host the queue keeps full a deploy that waits at
+// GitHub never gets in, so the console names its size to one host: that host offers the deploy's scale set a place in
+// line whatever sizes it runs, and the deploy, once here, goes first for the next room any machine frees.
+
+/// A scale set of the deploys of `size`, of the pool's.
+fn deploy_set(size: Size) -> cf_daemon::SetKey {
+    (support::world::REPO.to_string(), 200 + size.index() as i64)
+}
+
+/// A host of these settings with a machine of each of `sizes` running.
+async fn running(settings: cf_budget::Settings, sizes: &[Size]) -> World {
+    let mut w = World::on(settings);
+    for size in sizes {
+        w.running_sized(*size).await;
+    }
+    pass(&w.m, 1);
+    w
+}
+
+/// What the poll of the scale set of deploys of `size` offers, and whether that is a place in line.
+fn deploy_offer(w: &World, size: Size) -> (usize, bool) {
+    let set = deploy_set(size);
+    let offered = w.m.offer_room(&set, size, None, Reach::Pool);
+    w.m.withdraw_offer(&set);
+    (offered, w.m.offers_place(size, Reach::Pool))
+}
+
+/// The machine of this Actions runner ends its job.
+fn machine_ends(w: &World, runner: &str) {
+    w.parts.vms.end(job_name(runner), End::Ok);
+    w.github(EventKind::Completed, runner, "succeeded");
+    pass(&w.m, 2);
+}
+
+/// GitHub assigns a job of this size, of a pool scale set: it waits.
+fn assigned(w: &World, size: Size) -> Ticket {
+    waits(w.m.claim_in_turn(size, None, turn_of(Reach::Pool))).0
+}
+
+#[tokio::test]
+async fn a_named_deploy_size_gets_its_place_on_a_full_headless_host_whatever_sizes_it_runs() {
+    let one_machine = cf_budget::Settings {
+        max_machines: Some(1),
+        ..gcp_settings()
+    };
+    for (what, settings, sizes, deploy, why) in [
+        (
+            "three cf-4g, as large",
+            gcp_settings(),
+            vec![Size::G4; 3],
+            Size::Deploy4,
+            "full",
+        ),
+        (
+            "a cf-6g and a cf-4g, larger",
+            gcp_settings(),
+            vec![Size::G6, Size::G4],
+            Size::Deploy4,
+            "full",
+        ),
+        (
+            "a cf-8g and a cf-2g, larger and smaller",
+            gcp_settings(),
+            vec![Size::G8, Size::G2],
+            Size::Deploy4,
+            "full",
+        ),
+        (
+            "a cf-2g and two cf-4g",
+            gcp_settings(),
+            vec![Size::G2, Size::G4, Size::G4],
+            Size::Deploy4,
+            "full",
+        ),
+        (
+            "three cf-4g, a cf-deploy",
+            gcp_settings(),
+            vec![Size::G4; 3],
+            Size::Deploy2,
+            "full",
+        ),
+        (
+            "a cf-deploy and two cf-4g",
+            gcp_settings(),
+            vec![Size::Deploy2, Size::G4, Size::G4],
+            Size::Deploy4,
+            "full",
+        ),
+        (
+            "one cf-2g of one machine at most, a cf-deploy",
+            one_machine,
+            vec![Size::G2],
+            Size::Deploy2,
+            "max-jobs",
+        ),
+    ] {
+        let w = running(settings, &sizes).await;
+        assert_eq!(w.m.snapshot().room(deploy).why, Some(why), "{what}");
+        assert_eq!(deploy_offer(&w, deploy), (0, false), "{what}: not named");
+        w.m.make_room_for(Some(deploy));
+        assert_eq!(deploy_offer(&w, deploy), (1, true), "{what}: named");
+        let other = if deploy == Size::Deploy4 {
+            Size::Deploy2
+        } else {
+            Size::Deploy4
+        };
+        assert!(
+            !deploy_offer(&w, other).1,
+            "{what}: the other deploy size is not named"
+        );
+        // The place holds nothing back: what was open is still open, and nothing waits.
+        assert!(w.m.snapshot().line.is_empty(), "{what}");
+        assert_ne!(w.m.snapshot().reason, "assigned-first", "{what}");
+        assert!(
+            w.m.snapshot()
+                .every_room()
+                .all(|room| room.why != Some("making-room")),
+            "{what}"
+        );
+    }
+}
+
+// added: the rule for other sizes is as before: a size the host already runs, or a larger one, gets no place, named
+// or not; a larger one named does.
+#[tokio::test]
+async fn a_named_size_that_is_no_deploy_still_gets_no_place_beside_machines_as_large() {
+    for (what, sizes, named, place) in [
+        ("cf-4g beside cf-4g", vec![Size::G4; 3], Size::G4, false),
+        ("cf-6g beside a cf-6g", vec![Size::G6, Size::G4], Size::G6, false),
+        ("cf-6g beside cf-4g", vec![Size::G4; 3], Size::G6, true),
+    ] {
+        let w = running(gcp_settings(), &sizes).await;
+        w.m.make_room_for(Some(named));
+        assert_eq!(w.m.open_slots(named, Reach::Pool), usize::from(place), "{what}");
+        assert_eq!(w.m.offers_place(named, Reach::Pool), place, "{what}");
+    }
+}
+
+// added: a host that runs nothing of its own offers no place: a deploy that fits is offered the room itself, and one
+// that the host's other programs keep out has no machine of ours to wait for.
+#[tokio::test]
+async fn an_empty_host_offers_a_named_deploy_its_room_and_never_a_place() {
+    let w = running(gcp_settings(), &[]).await;
+    w.m.make_room_for(Some(Size::Deploy4));
+    let (offered, place) = deploy_offer(&w, Size::Deploy4);
+    assert!(offered >= 1 && !place, "{offered} {place}");
+
+    let w = running(gcp_settings(), &[]).await;
+    w.m.with_host(|host| host.set(|r| r.available_bytes = 2 * GIB));
+    pass(&w.m, 1);
+    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("memory"));
+    w.m.make_room_for(Some(Size::Deploy4));
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
+}
+
+/// The common case: a headless host of the pool full of cf-4g jobs of one scale set, whose next job GitHub hands it as
+/// one ends, and a cf-deploy-4g the console names this host for. Says the host and its machines' Actions runners.
+async fn full_of_cf4g(settings: cf_budget::Settings) -> (World, Vec<String>) {
+    let mut w = World::on(settings);
+    let mut runners = Vec::new();
+    for _ in 0..3 {
+        runners.push(w.running_sized(Size::G4).await);
+    }
+    pass(&w.m, 1);
+    assert!(w.m.snapshot().room(Size::Deploy4).why.is_some(), "full");
+    w.m.make_room_for(Some(Size::Deploy4));
+    (w, runners)
+}
+
+// added: the deploy GitHub hands the place goes first for the next room: the job GitHub hands the ended machine's set
+// as it ends waits behind it. Meanwhile the deploy holds every other size back, for as long as it waits, with no room
+// made for it, and its set offers no second place.
+#[tokio::test]
+async fn the_deploy_in_its_place_takes_the_room_the_next_machine_leaves_before_its_own_sets_next_job() {
+    let log = Log::start();
+    let (w, runners) = full_of_cf4g(gcp_settings()).await;
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true));
+    let deploy = assigned(&w, Size::Deploy4);
+    for second in 0..15 * 60 {
+        pass(&w.m, 1);
+        assert_eq!(
+            deploy_offer(&w, Size::Deploy4),
+            (0, false),
+            "second {second}: one place"
+        );
+    }
+    assert_eq!(w.m.snapshot().reason, "assigned-first");
+    assert_eq!(
+        w.m.reserve(Size::G2).map(|_| ()).map_err(|e| e.0),
+        Err("assigned-first".into()),
+        "past its hold it still holds the host"
+    );
+    // A cf-4g job ends; GitHub hands its set's next one at once.
+    let refill = waits(w.m.claim_in_turn(Size::G4, None, turn_of(Reach::Pool)));
+    assert_eq!(refill.1, "assigned-first");
+    machine_ends(&w, &runners[0]);
+    assert!(w.m.ready(deploy), "the deploy got the room");
+    assert!(!w.m.ready(refill.0), "its set's next job waits");
+    assert!(
+        log.lines("smaller ones keep taking").is_empty(),
+        "no room was made"
+    );
+    assert!(log.lines("no more room is made").is_empty());
+    w.m.withdraw(refill.0);
+}
+
+// added: the control, the incident: with no name a full host offers the deploy nothing, so GitHub keeps it, and the
+// room the machine leaves goes to the job GitHub hands the machine's own set.
+#[tokio::test]
+async fn without_the_name_the_room_goes_to_the_ended_machines_set() {
+    let mut w = World::on(gcp_settings());
+    let mut runners = Vec::new();
+    for _ in 0..3 {
+        runners.push(w.running_sized(Size::G4).await);
+    }
+    pass(&w.m, 1);
+    for _ in 0..15 * 60 {
+        pass(&w.m, 1);
+        assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
+    }
+    let refill = assigned(&w, Size::G4);
+    machine_ends(&w, &runners[0]);
+    assert!(w.m.ready(refill));
+}
+
+// added: GitHub takes the deploy back after five minutes: nothing is held for it, its place is offered again at once,
+// and GitHub's second assignment waits first in line as the first did. A place no job comes to costs nothing: a
+// machine that ends leaves its room to whatever comes.
+#[tokio::test]
+async fn a_deploy_taken_back_leaves_its_place_offered_and_nothing_held() {
+    let log = Log::start();
+    let (w, runners) = full_of_cf4g(gcp_settings()).await;
+    let deploy = assigned(&w, Size::Deploy4);
+    pass(&w.m, 5 * 60);
+    w.m.withdraw(deploy);
+    pass(&w.m, 1);
+    assert_eq!(
+        deploy_offer(&w, Size::Deploy4),
+        (1, true),
+        "offered again at once"
+    );
+    assert!(w.m.snapshot().line.is_empty());
+    assert_ne!(w.m.snapshot().reason, "assigned-first", "nothing is held");
+    let again = assigned(&w, Size::Deploy4);
+    pass(&w.m, 1);
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
+    assert_eq!(w.m.snapshot().reason, "assigned-first");
+    w.m.withdraw(again);
+    pass(&w.m, 1);
+    // No job comes to the place: a machine that ends leaves its room to the next job of any size.
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true));
+    machine_ends(&w, &runners[0]);
+    let cf4g = w.m.claim_in_turn(Size::G4, None, turn_of(Reach::Pool));
+    assert!(matches!(cf4g, Claim::Start(_)), "{cf4g:?}");
+    assert!(log.lines("no more room is made").is_empty());
+}
+
+// added: the console takes the name back. While only the place stands, it goes at once; once the deploy waits here,
+// it stays first in line and takes the next room, since GitHub gave it this host and no other can run it now.
+#[tokio::test]
+async fn the_name_taken_back_ends_the_place_but_not_the_deploy_already_in_line() {
+    let (w, _) = full_of_cf4g(gcp_settings()).await;
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true));
+    w.m.make_room_for(None);
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
+
+    let (w, runners) = full_of_cf4g(gcp_settings()).await;
+    let deploy = assigned(&w, Size::Deploy4);
+    pass(&w.m, 30);
+    w.m.make_room_for(None);
+    pass(&w.m, 30);
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
+    assert_eq!(w.m.snapshot().reason, "assigned-first");
+    machine_ends(&w, &runners[1]);
+    assert!(w.m.ready(deploy));
+}
+
+/// A headless host at 200% CPU overcommit with plenty of memory and few cores, as the Google hosts can be: four
+/// cores, two cf-4g machines, and its cores as busy as `busy`.
+async fn overcommitted_by_cpus(busy: u32) -> (World, Vec<String>) {
+    let settings = cf_budget::Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 64 * GIB,
+            cores: 4,
+        },
+        4,
+    )
+    .limited(&cf_budget::Limits {
+        cpu_overcommit_percent: Some(200),
+        ..cf_budget::Limits::default()
+    })
+    .expect("settings");
+    assert!(settings.overcommits());
+    let mut w = World::on(settings);
+    w.m.with_host(|host| host.set(|r| r.available_bytes = 60 * GIB));
+    let mut runners = Vec::new();
+    for _ in 0..2 {
+        runners.push(w.running_sized(Size::G4).await);
+    }
+    w.m.with_host(|host| host.set(|r| r.cpu_busy_percent = Some(busy)));
+    pass(&w.m, 1);
+    (w, runners)
+}
+
+// added: on a host that overcommits its CPUs and is full by memory, the place and the line work as on any host: the
+// deploy waits past its hold, and takes the room the next machine leaves before its set's next job.
+#[tokio::test]
+async fn on_a_host_that_overcommits_and_is_full_by_memory_the_named_deploy_takes_the_next_room() {
+    let settings = cf_budget::Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 15_600 * cf_budget::MIB,
+            cores: 8,
+        },
+        8,
+    )
+    .limited(&cf_budget::Limits {
+        cpu_overcommit_percent: Some(200),
+        ..cf_budget::Limits::default()
+    })
+    .unwrap();
+    assert!(settings.overcommits());
+    let (w, runners) = full_of_cf4g(settings).await;
+    w.m.with_host(|host| host.set(|r| r.cpu_busy_percent = Some(0)));
+    pass(&w.m, 1);
+    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("full"));
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true));
+    let deploy = assigned(&w, Size::Deploy4);
+    pass(&w.m, 10 * 60);
+    let refill = assigned(&w, Size::G4);
+    machine_ends(&w, &runners[2]);
+    assert!(w.m.ready(deploy), "the deploy got the room");
+    assert!(!w.m.ready(refill));
+    w.m.withdraw(refill);
+}
+
+// added: on a host that overcommits its CPUs and is full by CPUs alone, its memory free, a named deploy gets its place
+// too: before, a deploy that lacked only CPUs got none there. Once here it waits first in line, past its hold, and
+// starts when the cores come back, before its set's next job.
+#[tokio::test]
+async fn on_a_host_that_overcommits_and_is_full_by_cpus_alone_the_named_deploy_gets_its_place_and_the_cores()
+{
+    let (w, runners) = overcommitted_by_cpus(100).await;
+    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("cpus-busy"));
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "not named");
+    w.m.make_room_for(Some(Size::Deploy4));
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true), "named");
+    let deploy = assigned(&w, Size::Deploy4);
+    pass(&w.m, 10 * 60);
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "one place");
+    let refill = assigned(&w, Size::G4);
+    pass(&w.m, 60);
+    assert!(!w.m.ready(refill), "nothing passes it while the cores are busy");
+    machine_ends(&w, &runners[0]);
+    w.m.with_host(|host| host.set(|r| r.cpu_busy_percent = Some(10)));
+    let mut first = None;
+    for second in 0..120 {
+        pass(&w.m, 1);
+        match (w.m.ready(deploy), w.m.ready(refill)) {
+            (true, _) => {
+                first = Some(("deploy", second));
+                break;
+            }
+            (false, true) => {
+                first = Some(("its set's next job", second));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(first.map(|(who, _)| who), Some("deploy"), "{first:?}");
+    w.m.withdraw(refill);
+}
+
+// added: a Mac the console names a deploy size for, which it never does, does what a headless host does for a scale
+// set of the pool: a place at once, the deploy first in line, no room made, and nothing held once GitHub took it back.
+#[tokio::test]
+async fn a_mac_named_a_deploy_size_does_as_a_headless_host_and_holds_nothing_once_it_is_gone() {
+    let log = Log::start();
+    let (w, _cf4g) = mini_with_a_cf4g().await;
+    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("full"));
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
+    w.m.make_room_for(Some(Size::Deploy4));
+    assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true));
+    let deploy = assigned(&w, Size::Deploy4);
+    pass(&w.m, 1);
+    assert_eq!(
+        w.m.reserve(Size::G2).map(|_| ()).map_err(|e| e.0),
+        Err("assigned-first".into())
+    );
+    pass(&w.m, 5 * 60);
+    w.m.withdraw(deploy);
+    pass(&w.m, 1);
+    assert!(w.m.reserve(Size::G2).is_ok(), "nothing held once it is gone");
+    assert!(log.lines("smaller ones keep taking").is_empty());
+}
+
+#[derive(Clone, Debug)]
+enum DeployStep {
+    /// Time passes, a look each second.
+    Pass(u64),
+    /// GitHub hands the deploy set a job, if its poll offers room or a place.
+    Deploy,
+    /// GitHub takes the deploy that waits back.
+    TakeBack,
+    /// The machine at this place, counted round, ends; GitHub hands its set the next cf-4g job.
+    End(usize),
+    /// The console names a cf-deploy-4g, a cf-deploy, or nothing.
+    Name(Option<Size>),
+}
+
+fn deploy_step() -> impl Strategy<Value = DeployStep> {
+    prop_oneof![
+        4 => (1u64..400).prop_map(DeployStep::Pass),
+        2 => Just(DeployStep::Deploy),
+        1 => Just(DeployStep::TakeBack),
+        2 => (0usize..4).prop_map(DeployStep::End),
+        2 => prop::option::of(prop::sample::select(vec![Size::Deploy4, Size::Deploy2])).prop_map(DeployStep::Name),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Whatever the looks, ends, names and take-backs, a host that has no deploy assigned and no deploy size named
+    /// offers no place for one and holds nothing back for one; it has one deploy in line at most; and a deploy in line
+    /// takes the first room that frees.
+    #[test]
+    fn a_host_is_never_held_for_a_deploy_once_none_is_here_and_none_named(
+        steps in prop::collection::vec(deploy_step(), 1..40),
+    ) {
+        runtime().block_on(async {
+            let mut w = World::on(gcp_settings());
+            let mut running: Vec<(String, Size)> = Vec::new();
+            for _ in 0..3 {
+                running.push((w.running_sized(Size::G4).await, Size::G4));
+            }
+            pass(&w.m, 1);
+            let mut named = None;
+            let mut deploy: Option<Ticket> = None;
+            for (at, step) in steps.iter().enumerate() {
+                match *step {
+                    DeployStep::Pass(seconds) => pass(&w.m, seconds),
+                    DeployStep::Deploy => {
+                        if deploy.is_none() && deploy_offer(&w, Size::Deploy4).0 > 0 {
+                            match w.m.claim_in_turn(Size::Deploy4, None, turn_of(Reach::Pool)) {
+                                Claim::Start(ticket) => {
+                                    running.push((support::world::begin(&mut w, ticket, Size::Deploy4).await, Size::Deploy4));
+                                }
+                                Claim::Waits { ticket, .. } => deploy = Some(ticket),
+                                Claim::Never(why) => prop_assert!(false, "step {}: never: {}", at, why),
+                            }
+                        }
+                    }
+                    DeployStep::TakeBack => {
+                        if let Some(ticket) = deploy.take() {
+                            w.m.withdraw(ticket);
+                            pass(&w.m, 1);
+                        }
+                    }
+                    DeployStep::End(index) if !running.is_empty() => {
+                        let (runner, _) = running.remove(index % running.len());
+                        machine_ends(&w, &runner);
+                        // Every machine here is of 4 GB: the room one leaves is the deploy's.
+                        if let Some(ticket) = deploy {
+                            prop_assert!(w.m.ready(ticket), "step {}: the deploy did not get the room", at);
+                        }
+                        if let Some(ticket) = deploy
+                            && w.m.ready(ticket)
+                        {
+                            deploy = None;
+                            running.push((support::world::begin(&mut w, ticket, Size::Deploy4).await, Size::Deploy4));
+                        }
+                        // GitHub hands the ended machine's set its next job: it starts if nothing goes before it.
+                        match w.m.claim_in_turn(Size::G4, None, turn_of(Reach::Pool)) {
+                            Claim::Start(ticket) => running.push((support::world::begin(&mut w, ticket, Size::G4).await, Size::G4)),
+                            // The host is full again, or a deploy goes first: GitHub takes it back in time.
+                            Claim::Waits { ticket, .. } => w.m.withdraw(ticket),
+                            Claim::Never(why) => prop_assert!(false, "step {}: never: {}", at, why),
+                        }
+                    }
+                    DeployStep::End(_) => {}
+                    DeployStep::Name(size) => {
+                        named = size;
+                        w.m.make_room_for(size);
+                    }
+                }
+                pass(&w.m, 1);
+                let snapshot = w.m.snapshot();
+                prop_assert!(
+                    snapshot.line.iter().filter(|job| job.size.is_deploy()).count() <= 1,
+                    "step {}: {:?}", at, snapshot.line.iter().map(|job| job.size).collect::<Vec<_>>()
+                );
+                prop_assert!(
+                    snapshot.every_room().all(|room| room.why != Some("making-room")),
+                    "step {}: room made for a deploy", at
+                );
+                if deploy.is_none() {
+                    prop_assert!(snapshot.line.is_empty(), "step {}", at);
+                    prop_assert_ne!(snapshot.reason.as_str(), "assigned-first", "step {}", at);
+                    if named.is_none() {
+                        for size in Size::DEPLOY {
+                            prop_assert_eq!(deploy_offer(&w, size).1, false, "step {}: {:?}", at, size);
+                        }
+                    }
+                } else {
+                    prop_assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "step {}: one place", at);
+                }
+            }
+            if let Some(ticket) = deploy {
+                w.m.withdraw(ticket);
+            }
+            Ok(())
+        })?;
+    }
 }
