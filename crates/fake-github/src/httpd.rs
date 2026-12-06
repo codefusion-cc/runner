@@ -225,8 +225,10 @@ async fn serve_connection(stream: TcpStream, handler: Handler) -> std::io::Resul
                 write.flush().await?;
                 // An RST throws away what the peer has not read yet: it has a moment to read the bytes sent.
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                // A close with no linger sends an RST in place of a FIN.
+                // A close with no linger sends an RST in place of a FIN. The write half is let go without its
+                // shutdown, whose FIN could reach the peer first and read as a body cut short.
                 AsRef::<TcpStream>::as_ref(&write).set_zero_linger()?;
+                write.forget();
                 return Ok(());
             }
             Reply::Stalled { body, sent } => {
