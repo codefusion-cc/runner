@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cf_console_client::OpenedSession;
 use cf_ghapp::Response;
@@ -7,9 +7,11 @@ use cf_secret::Secret;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::client::{API_VERSION, ScaleSetClient, decode, encode};
 use crate::error::Error;
+use crate::listener::MAX_RETRY_AFTER;
 use crate::types::{Message, RawMessage, Statistics};
 
 struct State {
@@ -18,7 +20,33 @@ struct State {
     token: Secret<String>,
     /// The Actions service's address, where `acquirejobs` goes with the session's token.
     service_url: String,
+    /// Counts the tokens the session has had. A refusal of one that was replaced since asks for no refresh.
+    generation: u64,
+    /// The refresh on its way, which every user refused with the token of now waits for instead of asking again.
+    refreshing: Option<Refreshing>,
+    /// The last refresh of the token of now failed with this error; none is asked for again before the instant.
+    failed: Option<(Instant, Error)>,
+    /// When the refresh that brought the token of now ended; none for the token the session opened with. A token is
+    /// not refreshed again sooner than [`REFRESH_GAP`] after.
+    refreshed_at: Option<Instant>,
 }
+
+/// How a refresh ended, once it did.
+type Outcome = Option<Result<(), Error>>;
+
+#[derive(Clone)]
+struct Refreshing(watch::Receiver<Outcome>);
+
+/// How long a failed refresh holds back the next one of the session, the first step of
+/// [`crate::Backoff::standard`]; a `Retry-After` that asks for more is obeyed, up to [`MAX_RETRY_AFTER`]. The console
+/// client's own retries of a 5xx or a timeout came before the refresh failed.
+pub const REFRESH_FAILED_WAIT: Duration = Duration::from_secs(5);
+
+/// The least time between two refreshes of a session's token, which lasts an hour. A token refused sooner after the
+/// refresh that brought it is the caller's error, so a service that refuses a new token at once, or takes it and
+/// refuses it again, costs a refresh a minute at most, not one every other call. Whether the service took the token
+/// is not asked: on a busy host a nudge can drop every wait before GitHub answers one.
+pub const REFRESH_GAP: Duration = Duration::from_secs(60);
 
 struct Inner {
     client: ScaleSetClient,
@@ -78,6 +106,10 @@ impl MessageSession {
                     queue_url: opened.queue_url,
                     token: opened.queue_token,
                     service_url: opened.service_url.trim_end_matches('/').to_string(),
+                    generation: 0,
+                    refreshing: None,
+                    failed: None,
+                    refreshed_at: None,
                 }),
             }),
         }
@@ -93,34 +125,117 @@ impl MessageSession {
         self.inner.scale_set_id
     }
 
-    fn snapshot(&self) -> (String, String, Secret<String>) {
-        let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        (s.session_id.clone(), s.queue_url.clone(), s.token.clone())
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn snapshot(&self) -> (u64, String, String, Secret<String>, Option<Refreshing>) {
+        let s = self.state();
+        (
+            s.generation,
+            s.session_id.clone(),
+            s.queue_url.clone(),
+            s.token.clone(),
+            s.refreshing.clone(),
+        )
     }
 
     fn service_url(&self) -> String {
-        let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.service_url.clone()
+        self.state().service_url.clone()
     }
 
-    async fn refresh(&self) -> Result<(), Error> {
-        let (session_id, _, _) = self.snapshot();
-        let info = self
+    /// Replaces the token of `generation`, which the service refused with `refusal`. A token replaced since is not
+    /// refreshed again, and a refresh on its way is waited for rather than asked for again. A token from a refresh
+    /// less than [`REFRESH_GAP`] ago is not refreshed again: the refusal is the caller's error. Within
+    /// [`REFRESH_FAILED_WAIT`] of a failed refresh, or the `Retry-After` it met, none is asked for: its error comes
+    /// back.
+    ///
+    /// The refresh runs as a task of its own, so its token is kept even when every caller waiting for it gave up
+    /// (a nudge that ended the wait, a listener that stops): the console counted the call, and GitHub has replaced
+    /// the token.
+    async fn renew(&self, generation: u64, refusal: Error) -> Result<(), Error> {
+        let waiting = {
+            let now = self.inner.client.now();
+            let mut s = self.state();
+            if s.generation != generation {
+                return Ok(());
+            }
+            let too_soon = s.refreshed_at.is_some_and(|at| now < at + REFRESH_GAP);
+            match (&s.refreshing, &s.failed) {
+                (Some(refreshing), _) => refreshing.clone(),
+                (None, _) if too_soon => return Err(refusal),
+                (None, Some((until, error))) if now < *until => return Err(error.clone()),
+                (None, _) => {
+                    let (tell, waiting) = watch::channel(None);
+                    s.refreshing = Some(Refreshing(waiting.clone()));
+                    tokio::spawn(self.clone().refresh(tell));
+                    Refreshing(waiting)
+                }
+            }
+        };
+        self.outcome(waiting).await
+    }
+
+    /// Waits for a refresh on its way to end.
+    async fn outcome(&self, Refreshing(mut waiting): Refreshing) -> Result<(), Error> {
+        let ended = waiting
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone());
+        if let Some(outcome) = ended {
+            return outcome;
+        }
+        // The task ended without a word: its runtime is going away. The next refusal asks again.
+        let mut s = self.state();
+        if s.refreshing.as_ref().is_some_and(|r| r.0.same_channel(&waiting)) {
+            s.refreshing = None;
+        }
+        Err(Error::Api(cf_ghapp::Error::Transport(
+            "the refresh of the session's token ended without an answer".into(),
+        )))
+    }
+
+    /// Asks for a new token and keeps it, then tells whoever waits.
+    async fn refresh(self, tell: watch::Sender<Outcome>) {
+        let session_id = self.state().session_id.clone();
+        let refreshed = self
             .inner
             .client
             .refresh_session(self.inner.scale_set_id, &session_id)
-            .await?;
-        let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.token = info.queue_token;
-        if let Some(queue) = info.queue_url {
-            s.queue_url = queue;
-        }
-        s.service_url = info.service_url.trim_end_matches('/').to_string();
-        Ok(())
+            .await;
+        let outcome = {
+            let mut s = self.state();
+            s.refreshing = None;
+            match refreshed {
+                Ok(info) => {
+                    s.token = info.queue_token;
+                    if let Some(queue) = info.queue_url {
+                        s.queue_url = queue;
+                    }
+                    s.service_url = info.service_url.trim_end_matches('/').to_string();
+                    s.generation += 1;
+                    s.failed = None;
+                    s.refreshed_at = Some(self.inner.client.now());
+                    Ok(())
+                }
+                Err(error) => {
+                    // An hour at most, as every wait obeyed here: a `Retry-After` past any clock must not panic.
+                    let wait = error
+                        .retry_after()
+                        .unwrap_or_default()
+                        .clamp(REFRESH_FAILED_WAIT, MAX_RETRY_AFTER);
+                    s.failed = Some((self.inner.client.now() + wait, error.clone()));
+                    Err(error)
+                }
+            }
+        };
+        tell.send_replace(Some(outcome));
     }
 
     /// Sends the request `url` names for the session as it is now. A token the service refuses is replaced once and
-    /// the request made again; a second refusal is the caller's error.
+    /// the request made again; a second refusal is the caller's error. A refresh another user of the session began
+    /// is waited for first, and counts as this call's one.
     async fn call(
         &self,
         method: Method,
@@ -131,7 +246,13 @@ impl MessageSession {
     ) -> Result<Response, Error> {
         let mut refreshed = false;
         loop {
-            let (session_id, queue_url, token) = self.snapshot();
+            let (generation, session_id, queue_url, token, refreshing) = self.snapshot();
+            // Once this call had its refresh, one another user began since is not waited for.
+            if let Some(refreshing) = refreshing.filter(|_| !refreshed) {
+                refreshed = true;
+                self.outcome(refreshing).await?;
+                continue;
+            }
             let url = url(&session_id, &queue_url);
             let result = self
                 .inner
@@ -141,7 +262,7 @@ impl MessageSession {
             match result {
                 Err(e) if e.status() == Some(401) && !refreshed => {
                     refreshed = true;
-                    self.refresh().await?;
+                    self.renew(generation, e).await?;
                 }
                 other => return other,
             }
@@ -220,7 +341,7 @@ impl MessageSession {
     /// Ends the session on the service, so the next one of this machine opens without waiting for this one to
     /// expire.
     pub async fn close(&self) -> Result<(), Error> {
-        let (session_id, _, _) = self.snapshot();
+        let session_id = self.state().session_id.clone();
         self.inner
             .client
             .delete_session(self.inner.scale_set_id, &session_id)

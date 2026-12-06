@@ -174,6 +174,7 @@ impl Harness {
             &format!("https://github.com/{repo}"),
             timeout,
         )
+        .with_ticks(self.clock.clone())
     }
 
     /// Another scale set client of [`REPO`] for this machine, whose calls give up after `timeout`.
@@ -205,7 +206,8 @@ pub async fn harness_as(machine: &str, options: Options, retry: RetryPolicy, tim
         REPO,
         &format!("https://github.com/{REPO}"),
         timeout,
-    );
+    )
+    .with_ticks(clock.clone());
     Harness {
         fake,
         console,
