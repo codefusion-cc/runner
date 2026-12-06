@@ -59,7 +59,36 @@ fn a_program_is_replaced_whole_and_runnable_by_everyone() {
 }
 
 #[test]
-#[should_panic(expected = "could not be written")]
+fn texts_empty_without_a_last_newline_or_larger_than_a_pipe_holds_are_written_whole() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let large = format!("#!/bin/sh\nexit 3\n#{}", "ü".repeat(2 << 20));
+    for (name, text) in [
+        ("empty", ""),
+        ("no last newline", "#!/bin/sh\nexit 3"),
+        ("-a name with spaces and a dash", "#!/bin/sh\nexit 3\n"),
+        ("large", large.as_str()),
+    ] {
+        let path = program(folder.path().join(name), text);
+        assert_eq!(std::fs::read(&path).expect("read"), text.as_bytes(), "{name}");
+        if !text.is_empty() {
+            let status = Command::new(&path).status().expect("it runs");
+            assert_eq!(status.code(), Some(3), "{name}");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "/nonexistent-folder-of-cf-test-program/program could not be written")]
 fn a_program_that_cannot_be_written_is_a_panic_that_names_it() {
     program("/nonexistent-folder-of-cf-test-program/program", "#!/bin/sh\n");
+}
+
+/// The shell ends before it read a text larger than a pipe holds: the panic still names the file, not the pipe.
+#[test]
+#[should_panic(expected = "/nonexistent-folder-of-cf-test-program/program could not be written")]
+fn a_large_program_that_cannot_be_written_is_a_panic_that_names_it() {
+    program(
+        "/nonexistent-folder-of-cf-test-program/program",
+        &"#".repeat(1 << 20),
+    );
 }

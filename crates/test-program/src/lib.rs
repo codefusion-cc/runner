@@ -29,12 +29,13 @@ pub fn program(path: impl AsRef<Path>, text: &str) -> PathBuf {
         .expect("/bin/sh starts");
     let fed = writer.stdin.take().expect("its input").write_all(text.as_bytes());
     let status = writer.wait().expect("/bin/sh ends");
-    fed.expect("/bin/sh reads the program");
+    // A shell that could not open the file ends before it read all: its status says why, the broken pipe does not.
     assert!(
         status.success(),
         "{} could not be written: {status}",
         path.display()
     );
+    fed.unwrap_or_else(|error| panic!("{} could not be written: {error}", path.display()));
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     path.to_path_buf()
