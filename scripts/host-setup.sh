@@ -261,13 +261,13 @@ release_stays() {
 # A failure says which file and why on standard error and leaves no file. Its status is its own, not `set -e`'s, which
 # a `&&` after it turns off.
 fetch() {
-  local url=$1 file=$2 tries=0 code status why
+  local url=$1 file=$2 tries=0 code status why final
   shift 2
   rm -f -- "$file"
   while :; do
     local from=(-o "$file")
     [[ ! -s $file ]] || from=(-C - -o "$file")
-    status=0
+    status=0 final=0
     code=$(
       trap - ERR
       curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time "${FETCH_STALL_S:-60}" "$@" "${from[@]}" \
@@ -278,18 +278,15 @@ fetch() {
       # The server sent the whole file for a range (curl keeps none of it): the next try takes it whole.
       rm -f -- "$file"
       why="the server sent no rest of the file"
-    elif ((status == 22)) && [[ ! $code =~ ^(408|429|5..)$ ]]; then
+    elif ((status == 22)); then
       # Only curl's 22 is the server's answer: after a redirect, %{http_code} is still the redirect's when the place it
       # leads to does not answer.
-      echo "host-setup: $step: no download of $file from $url: the server answered $code" >&2
-      rm -f -- "$file"
-      return 1
-    elif ((status == 22)); then
       why="the server answered $code"
+      [[ $code =~ ^(408|429|5..)$ ]] || final=1
     else
       why="curl failed with status $status"
     fi
-    if ((++tries >= ${FETCH_TRIES:-5})); then
+    if ((final || ++tries >= ${FETCH_TRIES:-5})); then
       echo "host-setup: $step: no download of $file from $url: $why" >&2
       rm -f -- "$file"
       return 1
