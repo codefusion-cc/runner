@@ -14,12 +14,37 @@ struct Api {
     _runtime: tokio::runtime::Runtime,
 }
 
-fn api(replies: Vec<Reply>) -> Api {
+/// `handler` served on a runtime of its own, which serves as long as it is kept.
+fn serve(handler: Handler) -> (Server, tokio::runtime::Runtime) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .expect("a runtime");
+    let server = runtime.block_on(Server::start(handler));
+    (server, runtime)
+}
+
+/// The output of `command`, run with its output kept; a wait the script should have cut short ends the test, not the
+/// suite.
+fn output_within_a_minute(command: &mut Command, what: &str) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("bash runs");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().expect("bash's status").is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("{what} still runs after a minute");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().expect("bash's output")
+}
+
+fn api(replies: Vec<Reply>) -> Api {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let replies = Arc::new(replies);
@@ -29,7 +54,7 @@ fn api(replies: Vec<Reply>) -> Api {
         let reply = replies[(seen.len() - 1).min(replies.len() - 1)].clone();
         Box::pin(async move { reply })
     });
-    let server = runtime.block_on(Server::start(handler));
+    let (server, runtime) = serve(handler);
     Api {
         server,
         requests,
@@ -53,21 +78,7 @@ fn github_get(url: &str, env: &[(&str, &str)]) -> Output {
     for (name, value) in env {
         command.env(name, value);
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("bash runs");
-    // A wait the script should have cut short ends the test, not the suite.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().expect("bash's status").is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("github_get still waits after a minute");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    child.wait_with_output().expect("bash's output")
+    output_within_a_minute(&mut command, "github_get")
 }
 
 fn rate_limited(status: u16) -> Reply {
@@ -1145,11 +1156,6 @@ fn content(file: &str) -> Vec<u8> {
 }
 
 fn release(ranges: bool, script: &[(&str, Vec<Download>)]) -> Release {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .expect("a runtime");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let script: Vec<(String, Vec<Download>)> = script
@@ -1170,7 +1176,7 @@ fn release(ranges: bool, script: &[(&str, Vec<Download>)]) -> Release {
         let reply = answer(&file, range.as_deref(), ranges, step);
         Box::pin(async move { reply })
     });
-    let server = runtime.block_on(Server::start(handler));
+    let (server, runtime) = serve(handler);
     Release {
         server,
         requests,
@@ -1257,21 +1263,8 @@ fn fetch_files(base: &str, env: &[(&str, &str)]) -> (Output, Duration, tempfile:
         command.env(name, value);
     }
     let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("bash runs");
-    let deadline = started + Duration::from_secs(60);
-    while child.try_wait().expect("bash's status").is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("fetch_files still runs after a minute");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let took = started.elapsed();
-    (child.wait_with_output().expect("bash's output"), took, folder)
+    let output = output_within_a_minute(&mut command, "fetch_files");
+    (output, started.elapsed(), folder)
 }
 
 /// No pause between tries, so a test takes no longer than its downloads.
