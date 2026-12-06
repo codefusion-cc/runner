@@ -1182,10 +1182,6 @@ fn a_megabyte_against_a_full_history_and_many_held_values_is_filtered_in_time() 
     assert_eq!(held.len(), 620);
     assert_eq!(out, ordinary, "nothing of it is held");
     assert!(took < FILTER_TIME_MAX, "{took:?}");
-    eprintln!(
-        "a megabyte of ordinary lines against {} held values: {took:?}",
-        held.len()
-    );
 }
 
 // ---- copies of held values ----

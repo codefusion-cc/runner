@@ -22,10 +22,10 @@ pub const UNIT: &str = "codefusion-runner.service";
 /// a minute as launchd's `ThrottleInterval` does, and `StartLimitIntervalSec=0` lets it try for as long as it takes.
 /// `Type=exec` makes `systemctl start` fail when the program cannot be run at all.
 /// `TimeoutStopSec` gives it the time to close its sessions at GitHub. `LimitCORE=0`, soft limit and hard: no process
-/// of the unit may dump core, which would put the secrets the Runner holds on disk. Each vm-host runs in a scope of its own, so
-/// `KillMode=mixed` ends only what the Runner itself left in the unit once it is gone, never a machine. The output
-/// goes to a file of the state folder, beside the Runner's own log, as on a Mac. Nothing in it confines the Runner:
-/// its vm-hosts make namespaces, cgroups and taps, and open `/dev/kvm`.
+/// of the unit may dump core, which would put the secrets the Runner holds on disk. Each vm-host runs in a scope of
+/// its own, so `KillMode=mixed` ends only what the Runner itself left in the unit once it is gone, never a machine.
+/// The output goes to a file of the state folder, beside the Runner's own log, as on a Mac. Nothing in it confines
+/// the Runner: its vm-hosts make namespaces, cgroups and taps, and open `/dev/kvm`.
 pub fn unit(program: &Path, config: &Path, state_dir: &Path, log: &Path) -> Result<String, String> {
     Ok(format!(
         "# Written by `codefusion-runner install`; `codefusion-runner uninstall` removes it.
