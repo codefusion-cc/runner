@@ -524,6 +524,165 @@ fn a_line_still_being_written_shows_no_start_of_a_held_value() {
     assert_eq!(out.log, "one\n2026 INFO  x Prob");
 }
 
+#[test]
+fn the_half_of_a_value_that_starts_with_a_space_goes_at_the_start_of_its_line() {
+    // Found by the property below on CI: 9 bytes, of which 7 are not spaces, cut after `é`. The second half, 5 bytes,
+    // starts with the value's own space.
+    let value = "a é 0^ 0";
+    let out = tail_of("a é\n 0^ 0", &held(&[value]), &lines(10));
+    assert_eq!(out.log, "a é\n[removed]");
+}
+
+#[test]
+fn a_half_with_a_space_or_tab_at_its_edge_goes_whatever_whitespace_its_line_has() {
+    let value = "a é 0^ 0";
+    for (text, expected) in [
+        // A CRLF line end.
+        ("a é\r\n 0^ 0", "a é\n[removed]"),
+        // The first half ends with the value's own space.
+        ("x a é \n0^ 0 y", "x [removed]\n0^ 0 y"),
+        // An indent before the second half, which starts with a space.
+        ("a é\n    0^ 0", "a é\n   [removed]"),
+    ] {
+        assert_eq!(
+            tail_of(text, &held(&[value]), &lines(10)).log,
+            expected,
+            "{text:?}"
+        );
+    }
+    let tabs = "a\té\t0^\t0";
+    assert_eq!(
+        tail_of("a\té\n\t0^\t0", &held(&[tabs]), &lines(10)).log,
+        "a\té\n[removed]"
+    );
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_in_json() {
+    // 10 bytes, 11 in JSON: the 7 at the line's end are the start of its JSON, not of the value.
+    let value = r#"abcde"fghi"#;
+    let out = tail_of(
+        "one\n2026 WARN  x body={\"note\":\"abcde\\\"",
+        &held(&[value]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\n2026 WARN  x body={\"note\":\"[removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_with_plus_for_its_spaces() {
+    let out = tail_of(
+        "one\nGET https://h.example/f?q=my+pass",
+        &held(&["my pass word!"]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\nGET https://h.example/f?q=[removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_url_encoded() {
+    // `p@ss/w`: 6 bytes of 12 once decoded.
+    let out = tail_of(
+        "one\nGET https://h.example/cb?state=p%40ss%2Fw",
+        &held(&["p@ss/w0rd+=!"]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\nGET https://h.example/cb?state=[removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_in_base64() {
+    let value = "Qx7Rt2Lp";
+    let encoded = STANDARD_NO_PAD.encode(value);
+    let out = tail_of(
+        &format!("one\nblob {}", &encoded[..7]),
+        &held(&[value]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\nblob [removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_cut_inside_a_character() {
+    // The read ended inside `é`: the byte it has of it becomes U+FFFD, and the 7 before it are the value's start.
+    let out = tail(
+        b"one\n2026 INFO  x token Probe!S\xc3",
+        true,
+        &held(&["Probe!S\u{e9}#42"]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\n2026 INFO  x token [removed]\u{fffd}");
+}
+
+/// Every byte of `value` as `%XX`.
+fn url_encoded(value: &str) -> String {
+    value.bytes().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "%{byte:02X}");
+        text
+    })
+}
+
+#[test]
+fn a_held_value_url_encoded_and_cut_inside_an_escape_loses_its_longer_piece() {
+    // 14 bytes, cut inside the escape of the eighth: 7 whole bytes before it, 6 after, neither 8.
+    let value = "Qx7Rt2LpZk9Wm3";
+    let encoded = url_encoded(value);
+    for (cut, expected) in [
+        (7 * 3 + 2, "x [removed]%7\n0[removed] y"),
+        (7 * 3 + 1, "x [removed]%\n70[removed] y"),
+    ] {
+        let text = format!("x {}\n{} y", &encoded[..cut], &encoded[cut..]);
+        assert_eq!(
+            tail_of(&text, &held(&[value]), &lines(10)).log,
+            expected,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_url_encoded_up_to_inside_an_escape() {
+    // `p@ss/w`, 6 bytes of 12 once decoded, then the first half of the escape of `0`.
+    let out = tail_of(
+        "one\nGET https://h.example/cb?state=p%40ss%2Fw%3",
+        &held(&["p@ss/w0rd+=!"]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\nGET https://h.example/cb?state=[removed]%3");
+}
+
+#[test]
+fn a_piece_beside_a_control_character_or_a_unicode_space_at_a_lines_edge_goes() {
+    // 12 bytes cut 7 and 5, then 6 and 6: what is beside each piece at the edge shows on the console as a blank or as
+    // U+FFFD, as whitespace and a character cut in two do.
+    let value = "abcdefghijkl";
+    for edge in [
+        "\u{b}", "\u{1b}", "\0", "\u{7f}", "\u{85}", "\u{a0}", "\u{2028}", "\u{3000}", "\u{fffd}",
+    ] {
+        let shown = if edge.chars().all(char::is_control) {
+            "\u{fffd}"
+        } else {
+            edge
+        };
+        let out = tail_of(&format!("x abcdefg{edge}\nhijkl y"), &held(&[value]), &lines(10));
+        assert_eq!(out.log, format!("x [removed]{shown}\nhijkl y"), "{edge:?}");
+        let out = tail_of(&format!("x abcdef\n{edge}ghijkl y"), &held(&[value]), &lines(10));
+        assert_eq!(out.log, format!("x [removed]\n{shown}[removed] y"), "{edge:?}");
+    }
+}
+
+#[test]
+fn a_value_cut_at_its_own_line_break_loses_its_longer_piece() {
+    // 9 bytes, the fifth a line break, with the next line indented or the line before ending in a space: no 8 of
+    // them are in a row, and fewer than 8 are not whitespace. The longer piece is the one with the line break.
+    let value = "a \u{e9}\n0^ 0";
+    let out = tail_of("x a \u{e9}\n  0^ 0 y", &held(&[value]), &lines(10));
+    assert_eq!(out.log, "x [removed]\n  0^ 0 y");
+    let value = "0^ 0\na \u{e9}";
+    let out = tail_of("x 0^ 0 \na \u{e9} y", &held(&[value]), &lines(10));
+    assert_eq!(out.log, "x 0^ 0 \n[removed] y");
+}
+
 // ---- the console asking ----
 
 #[test]
@@ -896,10 +1055,24 @@ proptest! {
             cut += 1;
         }
         prop_assume!(cut > 0 && cut < secret.len());
-        let text = format!("{before}{}\n{}{after}", &secret[..cut], &secret[cut..]);
+        let (first, second) = secret.split_at(cut);
+        let text = format!("{before}{first}\n{second}{after}");
         let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
         let joined = out.log.replace('\n', "");
         prop_assert!(!joined.contains(secret.as_str()), "{secret:?} in {:?}", out.log);
+        // A piece at a line's edge goes when it is at least half the value or 6 bytes long, and at least 4; one of 8
+        // or more goes wherever it is. The longer piece is always one of these.
+        let least = secret.len().div_ceil(2).clamp(4, 6);
+        let (one, two) = out.log.split_once('\n').expect("two lines");
+        // Nothing of the piece stays: what is left beside it is what was there before or after it, or part of that.
+        if first.len() >= least {
+            let left = one.strip_suffix(REMOVED);
+            prop_assert!(left.is_some_and(|left| before.starts_with(left)), "{first:?} of {secret:?} in {:?}", out.log);
+        }
+        if second.len() >= least {
+            let left = two.strip_prefix(REMOVED);
+            prop_assert!(left.is_some_and(|left| after.ends_with(left)), "{second:?} of {secret:?} in {:?}", out.log);
+        }
     }
 
     #[test]
@@ -1098,6 +1271,142 @@ proptest! {
         let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
         prop_assert_eq!(pieces_in(&out.log, &secret), Vec::<String>::new(), "{}", out.log);
     }
+
+    /// A short value of spaces, tabs and characters of several bytes, whose bytes that are not whitespace may be fewer
+    /// than 8 (so the text joined without whitespace does not find it), cut in two on a character: each piece at
+    /// least the edge minimum long goes from its line's edge, with whitespace beside the break, a CRLF, and the window
+    /// starting or ending on the piece. The general strategies above seldom make such a value.
+    #[test]
+    fn a_short_value_with_spaces_cut_in_two_loses_each_long_enough_piece(
+        secret in "[a0^é漢 \t]{8,14}",
+        cut in 1usize..64,
+        before in "[a-z ]{0,6}",
+        after in "[a-z ]{0,6}",
+        space_before in prop::sample::select(vec!["", " ", "\t", "  ", "\u{b}", "\u{a0}", "\u{2028}", "\u{fffd}", " \u{fffd}"]),
+        space_after in prop::sample::select(vec!["", " ", "\t", "  ", "\u{b}", "\u{a0}", "\u{2028}", "\u{fffd}", " \u{fffd}"]),
+        crlf in any::<bool>(),
+        whole in any::<bool>(),
+    ) {
+        // A cut on a character, neither at the start nor at the end.
+        let mut cut = 1 + cut % (secret.len() - 1);
+        while !secret.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            cut = secret.chars().next().map_or(1, char::len_utf8);
+        }
+        let (first, second) = secret.split_at(cut);
+        let line_end = if crlf { "\r\n" } else { "\n" };
+        // Not whole: the window starts inside the first line, which is dropped, and the second is its first.
+        let text = format!("{before}{first}{space_before}{line_end}{space_after}{second}{after}");
+        let out = tail(text.as_bytes(), whole, &Held::new([secret.clone()]), &lines(500));
+        let least = secret.len().div_ceil(2).clamp(4, 6);
+        let got: Vec<&str> = out.log.split('\n').collect();
+        prop_assert_eq!(got.len(), if whole { 2 } else { 1 }, "{:?}", out.log);
+        prop_assert!(!out.log.replace('\n', "").contains(secret.as_str()), "{secret:?} in {:?}", out.log);
+        // What the console shows as a blank or as U+FFFD at the edge.
+        let blank = |c: char| c.is_whitespace() || c == '\u{fffd}';
+        // Nothing of the piece stays: what is left beside it is what was there before or after it, or part of that.
+        if whole && first.len() >= least {
+            let left = got[0].trim_end_matches(blank).strip_suffix(REMOVED);
+            prop_assert!(left.is_some_and(|left| before.starts_with(left)), "{first:?} of {secret:?} in {:?}", out.log);
+        }
+        if second.len() >= least {
+            let left = got[got.len() - 1].trim_start_matches(blank).strip_prefix(REMOVED);
+            prop_assert!(left.is_some_and(|left| after.ends_with(left)), "{second:?} of {secret:?} in {:?}", out.log);
+        }
+    }
+
+    /// A held value with every byte as `%XX`, cut anywhere, inside an escape too, with a CRLF or not: each side's
+    /// whole bytes, when at least the edge minimum of the value, go from the edge of their line; what is left of an
+    /// escape cut in two (half a byte) may stay beside them.
+    #[test]
+    fn a_held_value_url_encoded_and_cut_anywhere_loses_each_long_enough_piece(
+        secret in "[a-zA-Z0-9!#$&()*+,./:;<=>?@^_{|}~ é漢-]{8,14}",
+        cut in 1usize..200,
+        crlf in any::<bool>(),
+    ) {
+        let encoded = url_encoded(&secret);
+        let cut = cut % (encoded.len() - 1) + 1;
+        let (first, second) = encoded.split_at(cut);
+        let line_end = if crlf { "\r\n" } else { "\n" };
+        let text = format!("x {first}{line_end}{second} y");
+        let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
+        let least = secret.len().div_ceil(2).clamp(4, 6);
+        let (one, two) = out.log.split_once('\n').expect("two lines");
+        let (left, right) = (&first[first.len() / 3 * 3..], &second[..second.len() % 3]);
+        // At most what is left of the cut escape stays beside each piece.
+        if first.len() / 3 >= least {
+            let stays = one.strip_prefix("x ").and_then(|one| one.strip_prefix(REMOVED));
+            prop_assert!(stays.is_some_and(|stays| left.ends_with(stays)), "{one:?} of {text:?}");
+        }
+        if second.len() / 3 >= least {
+            let stays = two.strip_suffix(" y").and_then(|two| two.strip_suffix(REMOVED));
+            prop_assert!(stays.is_some_and(|stays| right.starts_with(stays)), "{two:?} of {text:?}");
+        }
+    }
+
+    /// The start of a held value's form at a line's end (a line still being written), or its end at a line's start,
+    /// goes when it is at least the edge minimum of that form long: as written, JSON- and debug-escaped, every byte
+    /// URL-encoded (the minimum is then the value's, as decoded), and base64 at each alignment in both alphabets.
+    #[test]
+    fn a_piece_of_any_form_of_a_held_value_at_a_lines_edge_goes(
+        secret in "[a-zA-Z0-9!#$%&()*+,./:;<=>?@^_{|}~ é漢\t\"\\\\-]{8,20}",
+        form in 0usize..6,
+        length in 0usize..4,
+        skip in 0usize..3,
+        at_end in any::<bool>(),
+    ) {
+        let least = |n: usize| n.div_ceil(2).clamp(4, 6);
+        let pick = length;
+        let length = |n: usize| least(n) + pick % (n.min(8) - least(n));
+        let piece = match form {
+            0..=2 => {
+                let quoted = match form {
+                    0 => format!("\"{secret}\""),
+                    1 => serde_json::to_string(&secret).expect("json"),
+                    _ => format!("{secret:?}"),
+                };
+                let written = &quoted[1..quoted.len() - 1];
+                let n = written.len();
+                // Text is cut on a character: the lengths that do so.
+                let on_character: Vec<usize> = (least(n)..n.min(8))
+                    .filter(|&k| written.is_char_boundary(if at_end { k } else { n - k }))
+                    .collect();
+                // None: a piece of this form at a line's edge is 8 bytes or more, and goes wherever it is.
+                let Some(&k) = on_character.get(pick % on_character.len().max(1)) else {
+                    return Ok(());
+                };
+                if at_end { written[..k].to_string() } else { written[n - k..].to_string() }
+            }
+            3 => {
+                // Each byte is an escape of its own: the piece may cut a character.
+                let (n, k) = (secret.len(), length(secret.len()));
+                let bytes = if at_end { &secret.as_bytes()[..k] } else { &secret.as_bytes()[n - k..] };
+                bytes.iter().fold(String::new(), |mut s, b| {
+                    let _ = write!(s, "%{b:02X}");
+                    s
+                })
+            }
+            _ => {
+                let mut padded = vec![b'x'; skip];
+                padded.extend_from_slice(secret.as_bytes());
+                let encoded = if form == 4 { STANDARD_NO_PAD.encode(&padded) } else { URL_SAFE_NO_PAD.encode(&padded) };
+                // The characters made of the value's bits alone.
+                let (first, last) = ((8 * skip).div_ceil(6), 8 * padded.len() / 6);
+                let k = length(last - first);
+                if at_end { encoded[..first + k].to_string() } else { encoded[last - k..last].to_string() }
+            }
+        };
+        let text = if at_end { format!("one\nx {piece}") } else { format!("one\n{piece} y\nz") };
+        let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
+        let line = out.log.split('\n').nth(1).expect("its line");
+        if at_end {
+            prop_assert!(line.ends_with(REMOVED), "{piece:?} of {secret:?} in {:?}", out.log);
+        } else {
+            prop_assert!(line.starts_with(REMOVED), "{piece:?} of {secret:?} in {:?}", out.log);
+        }
+    }
 }
 
 // ---- time ----
@@ -1140,6 +1449,36 @@ fn a_megabyte_of_any_marker_over_and_over_is_filtered_in_time() {
     let started = std::time::Instant::now();
     filter(&text, &held);
     assert!(started.elapsed() < FILTER_TIME_MAX, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_megabyte_of_line_edges_is_filtered_in_time() {
+    // Each byte of a blank character or an escape cut in two at a line's edge is where a piece may start or end, and
+    // values held that start and end with them make every one of them a candidate; `%20` is a space once decoded.
+    let held = held(&[
+        "  ab é  cd  ",
+        "\u{fffd}\u{fffd}xy\u{fffd}\u{fffd}",
+        "    zzzz    ",
+        "%%\u{a0}\u{b}\n\u{2028}\n%%",
+    ]);
+    for unit in [
+        " ",
+        "\u{fffd}",
+        " \u{fffd}",
+        "\u{a0}",
+        " \n",
+        "%20",
+        "%2520",
+        "%A",
+        "%4\n1",
+        "  zzzz  \n",
+    ] {
+        let text = megabyte_of(unit);
+        let started = std::time::Instant::now();
+        filter(&text, &held);
+        let took = started.elapsed();
+        assert!(took < FILTER_TIME_MAX, "{unit:?}: {took:?}");
+    }
 }
 
 #[test]
