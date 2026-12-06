@@ -48,7 +48,7 @@ job ran.
 
 `Asking` is a phase of the lifecycle, so the removals come from one place: the sweep (`Service::sweep`) removes the
 registration of every slot that asks, and of every machine that ended while the registration stands (once the wait
-for GitHub's word, `RESULT_WAIT`, is over for one nobody heard of a job on). Three ways lead into `Asking`:
+for GitHub's word, `RESULT_WAIT`, is over for one nobody heard of a job on). Four ways lead into `Asking`:
 
 - **The idle limit.** A machine idle past `limits.idle` is not stopped on that belief, since its start may have gone
   with a session: it asks. With no answer for `limits.job` (GitHub away, no client for the repository), it is stopped
@@ -63,6 +63,13 @@ for GitHub's word, `RESULT_WAIT`, is over for one nobody heard of a job on). Thr
   the job says it is over, as for any machine whose messages went with a session. A host of a pool starts one only
   for the group of held jobs the console names it (`chase`); one it started for a group named no longer is retired
   by these rules, not at once.
+
+- **A restart that waits.** While an update or new settings wait for the machines to end
+  (`Machines::hold_for_restart`), every idle machine asks at once, and one still booting at the first tick it is up.
+  No job comes to a host that takes none, and the restart waits for nothing else. A 204 stops it, and its end, which
+  no word of a job can follow, settles without `RESULT_WAIT`. A 422 means a job came in that moment: it runs, and the
+  restart waits for it. When the wait gives up, a machine already asking keeps asking, and the others wait out their
+  idle limit again.
 
 A start heard while asking runs the job; a stop or an eviction ends the ask.
 
