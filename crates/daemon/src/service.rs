@@ -2233,7 +2233,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 let Some(state) = sets.iter().find(|state| state.name == set.name) else {
                     continue;
                 };
-                if !held::spare_due(&chasing, &held.own, now, set, waits) {
+                if !chasing.allows(&set.repo, &set.labels) || !held.own.due(now, &set.name, waits) {
                     continue;
                 }
                 // It carries all the set's labels, so GitHub could give it a job that asks for only some of them

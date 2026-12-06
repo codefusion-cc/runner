@@ -213,18 +213,6 @@ impl Chasing {
     }
 }
 
-/// Whether an Actions runner of its own is due now for the held jobs of `set`: they are the host's to chase, and
-/// [`OwnRunners::due`] says the scale set may get one.
-pub fn spare_due(
-    chasing: &Chasing,
-    own: &OwnRunners,
-    now: SystemTime,
-    set: &HeldSet,
-    stands: impl Fn(&str) -> bool,
-) -> bool {
-    chasing.allows(&set.repo, &set.labels) && own.due(now, &set.name, stands)
-}
-
 /// The console's last word on which held jobs this host chases, kept in memory only: a Runner that starts again
 /// chases every group until the console answers.
 #[derive(Debug, Default)]
@@ -857,63 +845,34 @@ mod tests {
             prop::sample::select(vec!["org/app", "Org/App", "org/shop", "ORG/SHOP"]).prop_map(String::from)
         }
 
-        fn held_set() -> impl Strategy<Value = HeldSet> {
-            (repo(), prop::collection::vec(label(), 1..4), 0u8..3).prop_map(|(repo, labels, name)| HeldSet {
-                name: format!("s{name}"),
-                repo,
-                labels,
-                jobs: 1,
-                oldest: 7,
-                queued: at(600),
-                room: Duration::from_secs(600),
-            })
-        }
-
-        /// Runner `r{k}` stands for each `k` in `standing`, and set `s{k}` last tried `tried[k]` seconds ago.
-        fn own_of(tried: &[Option<u64>]) -> OwnRunners {
-            let mut own = OwnRunners::default();
-            for (k, ago) in tried.iter().enumerate() {
-                if let Some(ago) = ago {
-                    own.tried(at(*ago), &format!("s{k}"), format!("r{k}"));
-                }
-            }
-            own
-        }
-
         proptest! {
             #[test]
-            fn every_group_is_the_old_rule(
-                set in held_set(),
-                tried in prop::collection::vec(prop::option::of(0u64..900), 3),
-                standing in prop::collection::vec(any::<bool>(), 3),
-            ) {
-                let own = own_of(&tried);
-                let stands = |runner: &str| standing.iter().enumerate().any(|(k, s)| *s && runner == format!("r{k}"));
-                prop_assert_eq!(
-                    spare_due(&Chasing::Every, &own, now(), &set, stands),
-                    own.due(now(), &set.name, stands)
-                );
+            fn every_group_or_none_whatever_the_group(repo in repo(), labels in prop::collection::vec(label(), 0..5)) {
+                prop_assert!(Chasing::Every.allows(&repo, &labels));
+                prop_assert!(!Chasing::Nothing.allows(&repo, &labels));
             }
 
             #[test]
-            fn named_for_a_group_never_another_and_for_nothing_none(
-                set in held_set(),
+            fn a_named_group_is_the_held_repository_in_any_case_and_its_labels_in_any_order_case_and_repeats(
+                held_repo in repo(),
+                held_labels in prop::collection::vec(label(), 1..4),
                 named_repo in repo(),
-                named_labels in prop::collection::vec(label(), 0..5),
-                tried in prop::collection::vec(prop::option::of(0u64..900), 3),
+                others in prop::collection::vec(label(), 0..5),
+                theirs: bool,
             ) {
-                let own = own_of(&tried);
-                let gone = |_: &str| false;
-                prop_assert!(!spare_due(&Chasing::Nothing, &own, now(), &set, gone));
-                let chasing = named(&named_repo, &named_labels.iter().map(String::as_str).collect::<Vec<_>>());
-                let same = named_repo.eq_ignore_ascii_case(&set.repo)
-                    && LabelSet::new(&named_labels) == LabelSet::new(&set.labels);
-                let due = spare_due(&chasing, &own, now(), &set, gone);
-                if same {
-                    prop_assert_eq!(due, own.due(now(), &set.name, gone));
+                // The held set's own labels, backwards and one upper-cased, or others.
+                let named_labels: Vec<String> = if theirs {
+                    held_labels.iter().rev().enumerate().map(|(k, l)| if k == 0 { l.to_uppercase() } else { l.clone() }).collect()
                 } else {
-                    prop_assert!(!due);
-                }
+                    others
+                };
+                let folded = |labels: &[String]| -> std::collections::BTreeSet<String> {
+                    labels.iter().map(|label| label.to_lowercase()).collect()
+                };
+                let same = named_repo.eq_ignore_ascii_case(&held_repo)
+                    && folded(&named_labels) == folded(&held_labels);
+                let chasing = named(&named_repo, &named_labels.iter().map(String::as_str).collect::<Vec<_>>());
+                prop_assert_eq!(chasing.allows(&held_repo, &held_labels), same);
             }
         }
     }
