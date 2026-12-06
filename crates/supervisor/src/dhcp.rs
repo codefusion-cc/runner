@@ -87,8 +87,9 @@ pub fn request(xid: u32, mac: [u8; 6], offer: &Lease) -> Vec<u8> {
 /// The most name servers taken from a lease, as a resolver uses; each one is an address the job may reach.
 pub const NAME_SERVERS: usize = 3;
 
-/// The smallest MTU a lease may give (RFC 2132, option 26); a smaller one is left out of the lease.
-pub const SMALLEST_MTU: u16 = 68;
+/// The smallest MTU taken from a lease (option 26): what every IPv4 host must take whole (RFC 791). RFC 2132 allows
+/// down to 68, at which a connection moves 28 bytes a packet; a smaller one is left out and the device keeps its own.
+pub const SMALLEST_MTU: u16 = 576;
 
 /// Reads a server's answer to the exchange `xid` of the device `mac`. `None` for anything else: another
 /// exchange, another device, a malformed packet.
@@ -130,11 +131,14 @@ pub fn parse(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
                     .collect()
             }
             54 => server = four(value),
+            // The first that names an MTU stands: a second option, or a broken one, takes nothing back.
             26 => {
-                mtu = <[u8; 2]>::try_from(value)
-                    .ok()
-                    .map(u16::from_be_bytes)
-                    .filter(|mtu| *mtu >= SMALLEST_MTU)
+                mtu = mtu.or_else(|| {
+                    <[u8; 2]>::try_from(value)
+                        .ok()
+                        .map(u16::from_be_bytes)
+                        .filter(|mtu| *mtu >= SMALLEST_MTU)
+                })
             }
             _ => {}
         }

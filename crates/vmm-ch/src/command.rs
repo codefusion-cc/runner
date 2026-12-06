@@ -19,9 +19,11 @@ pub const MAC: &str = "52:54:00:0c:f0:01";
 /// The MTU of the guest's link inside the namespace: pasta's own default, the largest frame a tap takes rounded
 /// down to whole 4 bytes. pasta and the monitor move each frame in userspace, so the same bytes in frames of this
 /// size cost them about a 40th of the wakeups 1500-byte frames do, which a busy host feels in every download.
-/// Nothing leaves the host at this size: pasta ends the guest's connections and opens its own. pasta gives it to the
-/// guest in its DHCP answer (option 26) and the supervisor sets it on the guest's device. A Mac's machines keep
-/// vmnet's 1500.
+/// No TCP leaves the host at this size: pasta ends the guest's connections and opens its own. A UDP datagram goes
+/// out as the guest made it, from a socket of pasta's on the host, so one larger than the path takes is split by the
+/// host or refused: a job that sizes UDP by its device's MTU (a WireGuard tunnel set up without one) has to name an
+/// MTU itself. pasta gives the link's to the guest in its DHCP answer (option 26) and the supervisor sets it on the
+/// guest's device. A Mac's machines keep vmnet's 1500.
 pub const MTU: u16 = 65520;
 /// pasta's device in the namespace.
 pub const PASTA_DEVICE: &str = "pasta0";

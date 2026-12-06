@@ -17,7 +17,7 @@
 //! It needs pasta (`apt install passt`), user namespaces, and `ip` and `unshare` for the stand-in alone.
 #![cfg(target_os = "linux")]
 
-use cf_vmm_ch::command::{GATEWAY, GUEST, MAC, PREFIX};
+use cf_vmm_ch::command::{GATEWAY, GUEST, MAC, MTU, PREFIX};
 use cf_vmm_ch::firewall::GUEST_DEVICE;
 use cf_vmm_ch::sandbox::guard;
 use std::collections::BTreeMap;
@@ -333,7 +333,10 @@ fn a_large_transfer_arrives_whole_in_frames_of_the_links_mtu() {
         }],
         true,
     );
-    assert_eq!(found["large"], "mtu=65520 data=intact frames=over-ethernet");
+    assert_eq!(
+        found["large"],
+        format!("mtu={MTU} data=intact frames=over-ethernet")
+    );
 }
 
 /// The bytes of the link test: no run of them repeats within a frame, so a frame lost, doubled or out of order shows.

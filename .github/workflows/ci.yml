@@ -321,6 +321,10 @@ jobs:
         run: |
           image=$(gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName,isDraft \
             --jq '[.[] | select(.isDraft | not) | .tagName | select(startswith("amd64-image-"))][0]')
+          if [ -z "$image" ] || [ "$image" = null ]; then
+            echo "::error::none of the newest 50 releases is an amd64 image"
+            exit 1
+          fi
           echo "image $image"
           gh release download "$image" -R "$GITHUB_REPOSITORY" -D target/it/release
       # Machines need a cgroup delegated to this user, which its own systemd gives a scope.

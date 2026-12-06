@@ -1342,6 +1342,10 @@ fn firewall(bench: &Bench) -> Fallible<Vec<String>> {
     });
     let (targets, reached_for) = host_targets(address.as_deref());
     let (download, download_sha256) = crate::cloud_hypervisor::a_large_download()?;
+    // pasta hands the guest what it has read from its own socket: bytes that trickle in from the internet come in
+    // frames of one segment each, whatever the link takes. So the download is tried up to three times where large
+    // frames are looked for, and the largest average counts. Each try has 30 s, 90 s in all as one had before.
+    let attempts = if cfg!(target_os = "linux") { "1 2 3" } else { "1" };
     let tries: String = targets
         .iter()
         .map(|target| format!("try {} {} {}\n", target.address, target.port, target.name))
@@ -1354,9 +1358,16 @@ try $gw 22 gateway-ssh; try $gw 445 gateway-files; try 10.1.2.3 80 private; try 
 echo github=$(curl -s -o /dev/null -w '%{{http_code}} curl=%{{exitcode}}' --max-time 15 https://github.com)
 echo mtu=$(cat /sys/class/net/eth0/mtu)
 received() {{ sed -n 's/^ *eth0://p' /proc/net/dev | awk '{{print $1, $2}}'; }}
+size=0
+for attempt in {attempts}; do
 set -- $(received); bytes=$1 frames=$2
-echo download=$(curl -sfL --max-time 90 {download} | sha256sum | cut -d' ' -f1)
-set -- $(received); echo frame-bytes=$(( ($1 - bytes) / ($2 - frames + 1) ))
+sum=$(curl -sfL --max-time 30 {download} | sha256sum | cut -d' ' -f1)
+set -- $(received); now=$(( ($1 - bytes) / ($2 - frames + 1) ))
+if [ "$now" -gt "$size" ]; then size=$now; fi
+if [ "$size" -gt 1514 ]; then break; fi
+done
+echo download=$sum
+echo frame-bytes=$size
 echo ip=$(command -v ip)
 sudo -n ip route add 10.0.0.0/8 via $gw 2>/dev/null; echo route=$?
 sudo -n ip link set lo down 2>/dev/null; echo link=$?
@@ -1424,7 +1435,8 @@ sudo -n mknod /tmp/disk b 254 0 2>/dev/null; echo mknod=$?"#,
     let frame_bytes: u64 = printed(&first.console, "frame-bytes")
         .and_then(|bytes| bytes.parse().ok())
         .unwrap_or(0);
-    // Ethernet's largest frame is 1514 bytes with its header: more on average means the link carried larger ones.
+    // Ethernet's largest frame is 1514 bytes with its header: more on average, in the best of the downloads, means
+    // the link carried larger ones.
     #[cfg(target_os = "linux")]
     expect(
         frame_bytes > 1514,
