@@ -41,7 +41,8 @@ pub fn program(path: impl AsRef<Path>, text: &str) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Threads that start short processes, one after another, until dropped: what other tests do meanwhile.
+/// Threads that start short processes, one after another, until dropped: what other tests do meanwhile. A thread
+/// that could not start one fails the test when they are dropped.
 pub struct Spawners {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -50,13 +51,20 @@ pub struct Spawners {
 impl Spawners {
     /// `threads` threads, each starting `/usr/bin/true` again as soon as the one before ended.
     pub fn start(threads: usize) -> Self {
+        Self::running("/usr/bin/true", threads)
+    }
+
+    fn running(program: &'static str, threads: usize) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let threads = (0..threads)
             .map(|_| {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let _ = Command::new("/usr/bin/true").status();
+                        // A start that fails would leave no load at all and a test that proves nothing.
+                        if let Err(error) = Command::new(program).status() {
+                            panic!("{program} does not start: {error}");
+                        }
                     }
                 })
             })
@@ -69,7 +77,11 @@ impl Drop for Spawners {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            if let Err(failed) = thread.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(failed);
+            }
         }
     }
 }
@@ -83,3 +95,16 @@ pub fn text_busy(started: &std::io::Result<Child>) -> bool {
 
 /// `ETXTBSY` on Linux and macOS alike.
 pub const ETXTBSY: i32 = 26;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "/nonexistent-program-of-cf-test-program")]
+    fn spawners_that_cannot_start_their_program_fail_the_test() {
+        let spawners = Spawners::running("/nonexistent-program-of-cf-test-program", 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(spawners);
+    }
+}
