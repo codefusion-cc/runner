@@ -615,7 +615,7 @@ const MACOS_WHY_MAX: usize = 300;
 
 /// `text` cut to `max` characters, with an ellipsis where it was cut: one long error must not make the console
 /// refuse the Mac's whole report.
-fn cut(text: String, max: usize) -> String {
+pub(crate) fn cut(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
     }
@@ -2965,7 +2965,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .lock()
             .expect("results")
             .iter()
-            .filter(|result| !(result.log.is_some() && std::mem::replace(&mut with_log, true)))
+            .filter(|result| result.log.is_none() || !std::mem::replace(&mut with_log, true))
             .take(cf_console_client::MAX_RESULTS)
             .cloned()
             .collect();
@@ -3065,14 +3065,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 continue;
             }
             tracing::info!(id = %command.id, kind = %command.kind, "a command of the console");
-            // An update says what came of it when it is over.
             if command.kind == log_tail::KIND
                 && let Some(path) = &shared.log_file
             {
-                let (ok, message, log) = self.log_tail(path.clone(), command.args.as_ref()).await;
+                let (ok, message, log) = log_tail::answer(path.clone(), command.args.as_ref()).await;
                 self.push_result_with(command.id, ok, message, log);
                 continue;
             }
+            // An update says what came of it when it is over.
             let Some((ok, message)) = self.command(&command).await else {
                 continue;
             };
@@ -3136,30 +3136,6 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             "test-run" => return self.test_run(command),
             kind => (false, format!("this Runner does not do `{kind}` yet")),
         })
-    }
-
-    /// The newest lines of the service's own log at `path`, filtered ([`log_tail`]): whether they came, what to tell the
-    /// owner, and the lines. Neither the arguments nor the lines are logged. A failure carries no lines.
-    async fn log_tail(
-        &self,
-        path: PathBuf,
-        args: Option<&serde_json::Value>,
-    ) -> (bool, String, Option<String>) {
-        let args = match log_tail::Args::from_args(args) {
-            Ok(args) => args,
-            Err(why) => return (false, why, None),
-        };
-        // Reading up to a megabyte and searching it is blocking work.
-        let read = tokio::task::spawn_blocking(move || {
-            let held = log_tail::held_now();
-            log_tail::run(&path, &held, &args)
-        })
-        .await;
-        match read {
-            Ok(Ok(tail)) => (true, tail.message(), Some(tail.log)),
-            Ok(Err(why)) => (false, why, None),
-            Err(_) => (false, "the log could not be read".into(), None),
-        }
     }
 
     /// The kinds of command this Runner does, for the console to offer no other. `pause` and `resume` are the

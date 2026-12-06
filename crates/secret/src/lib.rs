@@ -9,7 +9,7 @@
 //! host: a new kind of secret is collected the moment it is wrapped. A value is zeroed when its last [`Secret`] goes,
 //! and the record's copy when it leaves the record.
 
-mod core;
+mod dumps;
 mod file;
 mod held;
 #[cfg(any(test, feature = "watch"))]
@@ -19,7 +19,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-pub use core::no_core_dumps;
+pub use dumps::no_core_dumps;
 pub use file::{private_dir, replace_private, replace_private_as};
 pub use held::{HISTORY, HISTORY_BYTES, HISTORY_FOR, Remember, forget_held, held, keep_time_by};
 use zeroize::Zeroize;

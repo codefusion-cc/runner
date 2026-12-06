@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use cf_secret::Wiped;
 use serde_json::Value;
 
+use crate::service::cut;
+
 pub use filter::{HELD_MIN, Held, REMOVED, filter};
 
 /// The command's kind.
@@ -95,7 +97,7 @@ impl Tail {
             n => format!("{n} lines"),
         };
         if self.cut {
-            format!("{count}, the newest that fit in 64 KiB")
+            format!("{count}, the newest that fit in {} KiB", LOG_MAX / 1024)
         } else {
             count
         }
@@ -135,6 +137,22 @@ pub fn secret_env(
                 })
             })
     })
+}
+
+/// The answer to a `log-tail` with `args` of the log at `path`: whether the lines came, what to tell the owner, and
+/// the lines. Neither the arguments nor the lines are logged. A failure carries no lines.
+pub async fn answer(path: PathBuf, args: Option<&Value>) -> (bool, String, Option<String>) {
+    let args = match Args::from_args(args) {
+        Ok(args) => args,
+        Err(why) => return (false, why, None),
+    };
+    // Reading up to a megabyte and searching it is blocking work.
+    let read = tokio::task::spawn_blocking(move || run(&path, &held_now(), &args)).await;
+    match read {
+        Ok(Ok(tail)) => (true, tail.message(), Some(tail.log)),
+        Ok(Err(why)) => (false, why, None),
+        Err(_) => (false, "the log could not be read".into(), None),
+    }
 }
 
 /// Reads the end of the log at `path` and returns the lines asked for. Blocking: the daemon runs it off its executor.
@@ -208,7 +226,7 @@ pub fn tail(window: &[u8], whole: bool, held: &Held, args: &Args) -> Tail {
         Err(_) => filter(&lossy(window), held),
     };
     let mut lines: Vec<String> = split_lines(&filtered)
-        .map(|line| cut(&printable(line), LINE_MAX))
+        .map(|line| cut(printable(line), LINE_MAX))
         .filter(|line| {
             args.contains
                 .as_ref()
@@ -266,14 +284,4 @@ fn printable(line: &str) -> String {
             }
         })
         .collect()
-}
-
-/// `line` cut to `max` characters, the last of them an ellipsis where it was cut.
-fn cut(line: &str, max: usize) -> String {
-    if line.chars().count() <= max {
-        return line.to_string();
-    }
-    let mut cut: String = line.chars().take(max - 1).collect();
-    cut.push('\u{2026}');
-    cut
 }
