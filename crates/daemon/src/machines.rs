@@ -29,7 +29,8 @@ use crate::records::{Disagrees, Ending, GithubJob, RULES, Record, Store, TestRun
 use crate::roster::{JobInfo, Roster, Runner};
 use crate::test_run::{self, StartError, TestRun};
 use crate::traits::{
-    Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Refusal, RunnerSpec, SetKey, Slots, Ticket,
+    Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Reach, Refusal, RunnerSpec, SetKey, Slots,
+    Ticket,
 };
 use crate::vms::{Seen, Vms};
 use crate::{secs, time_of};
@@ -312,8 +313,21 @@ const TELL_AGAIN_AFTER: Millis = Millis::secs(5);
 /// writes a line a minute at most.
 const SAY_AGAIN_AFTER: Millis = Millis::mins(1);
 
-/// What [`Offer::short`] holds while a size is offered a place in line instead of a machine.
-const PLACE: &str = "place in line";
+/// How many polls of different answers a size has: one for each [`Reach`], since only a scale set of
+/// [`Reach::Alone`] is offered a place in line on a Mac without the console naming its size.
+const LANES: usize = 12;
+
+/// Where the polls of `size` by scale sets of `reach` are kept in [`Offer`].
+fn lane(size: Size, reach: Reach) -> usize {
+    size.index() + if reach.pool() { 6 } else { 0 }
+}
+
+/// Every lane of [`Offer`], with its size and reach.
+fn lanes() -> impl Iterator<Item = (Size, Reach)> {
+    [Reach::Alone, Reach::Pool]
+        .into_iter()
+        .flat_map(|reach| Size::EVERY.into_iter().map(move |size| (size, reach)))
+}
 
 /// What the polls in flight offer GitHub. A poll carries the room its scale set had when it began, for most of a
 /// minute, and GitHub assigns against that number without asking again. A slot that is gone meanwhile, taken by
@@ -326,15 +340,17 @@ const PLACE: &str = "place in line";
 /// by itself and hears what is true now changes nothing for the others.
 #[derive(Default)]
 struct Offer {
-    /// The sizes of which a listener heard that a machine fits, since every bell last rang.
-    room: [bool; 6],
-    /// The sizes of which a listener heard that none fits, since every bell last rang.
-    none: [bool; 6],
+    /// The sizes, by the reach of the scale sets that asked ([`lane`]), of which a listener heard that a machine fits
+    /// or a place in line is offered, since every bell last rang.
+    room: [bool; LANES],
+    /// The same, of which a listener heard that none fits.
+    none: [bool; LANES],
     /// When a look last told the listeners.
     told: Option<Millis>,
-    /// What the log last said keeps a machine of each size from starting on the open Mac, or [`PLACE`]; nothing
-    /// while one fits.
+    /// What the log last said keeps a machine of each size from starting on the open Mac; nothing while one fits.
     short: [Option<&'static str>; 6],
+    /// The sizes, by reach ([`lane`]), whose last poll offered a place in line, which the log said.
+    place: [bool; LANES],
     /// When the log last said so, which stays when a machine fits again: it is what [`SAY_AGAIN_AFTER`] counts
     /// from.
     said: [Option<Millis>; 6],
@@ -801,7 +817,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     }
 
     /// The size the console names this host to make room for ([`Making::name`]): a headless host makes room, and
-    /// offers a place in line, for none other. The polls in flight are told.
+    /// offers a place in line, for none other, and a Mac offers the scale sets a headless host serves too
+    /// ([`Reach::Pool`]) a place for none other. The polls in flight are told.
     pub fn make_room_for(&self, size: Option<Size>) {
         let mut inner = self.lock();
         if !inner.making.name(size) {
@@ -964,11 +981,11 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     /// slot can change), none of a size of which one fits or that has one. Whoever hears yes rings the bells
     /// ([`Machines::ring`]).
     fn owed(inner: &Inner<H>, now: Now, gone: bool) -> bool {
-        Size::EVERY.into_iter().any(|size| {
-            let at = size.index();
+        lanes().any(|(size, reach)| {
+            let at = lane(size, reach);
             let fits = match inner.budget.fits(now, size) {
                 Ok(()) => true,
-                Err(why) => inner.making.place(&inner.budget, now, size, why),
+                Err(why) => inner.making.place(&inner.budget, now, size, why, reach),
             };
             (inner.offer.room[at] && !fits) || (!gone && inner.offer.none[at] && fits)
         })
@@ -980,8 +997,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     fn ring(&self) {
         {
             let mut inner = self.lock();
-            inner.offer.room = [false; 6];
-            inner.offer.none = [false; 6];
+            inner.offer.room = [false; LANES];
+            inner.offer.none = [false; LANES];
         }
         (self.nudge)();
     }
@@ -2222,12 +2239,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     /// ([`cf_budget::Budget::fits_first`]), 1 or 0, which it shares with no other scale set's poll. Without jobs
     /// queued it offers what any scale set does: GitHub may hand it a job that asks for only some of its labels,
     /// which is not put first.
-    pub(crate) fn first_offer(&self, set: &SetKey, size: Size, kind: Option<Capped>) -> usize {
+    pub(crate) fn first_offer(&self, set: &SetKey, size: Size, kind: Option<Capped>, reach: Reach) -> usize {
         let mut inner = self.lock();
         inner.first_sets.insert(set.clone());
         if !inner.demand.get(set).copied().unwrap_or(true) {
             drop(inner);
-            return self.offer_room(set, size, kind);
+            return self.offer_room(set, size, kind, reach);
         }
         inner.standing.remove(set);
         inner.passed_over.remove(set);
@@ -2371,24 +2388,25 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         }
     }
 
-    fn open_slots(&self, size: Size) -> usize {
+    fn open_slots(&self, size: Size, reach: Reach) -> usize {
         let mut inner = self.lock();
         let now = inner.host.now();
         self.holds(&mut inner, now);
         let Inner { making, budget, .. } = &mut *inner;
-        let offered = making.offer(budget, now, size);
-        let at = size.index();
+        let offered = making.offer(budget, now, size, reach);
+        let (at, lane) = (size.index(), lane(size, reach));
         match offered {
             Offered::Free(free) => {
-                inner.offer.room[at] = true;
-                if inner.offer.short[at].take().is_some() {
+                inner.offer.room[lane] = true;
+                let placed = std::mem::replace(&mut inner.offer.place[lane], false);
+                if inner.offer.short[at].take().is_some() || placed {
                     tracing::info!(size = size.label(), "a machine of this size fits again");
                 }
                 return free as usize;
             }
             Offered::Place => {
-                inner.offer.room[at] = true;
-                if inner.offer.short[at].replace(PLACE) != Some(PLACE) {
+                inner.offer.room[lane] = true;
+                if !std::mem::replace(&mut inner.offer.place[lane], true) {
                     tracing::info!(
                         size = size.label(),
                         "no machine of this size fits now, but a job of it gets a place in line: the smaller ones \
@@ -2399,13 +2417,16 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
             }
             Offered::Nothing => {}
         }
-        inner.offer.none[at] = true;
+        inner.offer.none[lane] = true;
+        // A place in line that ends is said at once.
+        let placed = std::mem::replace(&mut inner.offer.place[lane], false);
         // A closed Mac said why when it closed. An open one that has no room for this size takes none of its jobs
         // and would say nothing: GitHub keeps them for another Mac, or until there is room here.
-        let may_say = inner.offer.said[at].is_none_or(|said| now.elapsed.since(said) >= SAY_AGAIN_AFTER);
+        let may_say =
+            placed || inner.offer.said[at].is_none_or(|said| now.elapsed.since(said) >= SAY_AGAIN_AFTER);
         if may_say
             && let Some(why) = Self::short(&inner, now, size)
-            && inner.offer.short[at] != Some(why)
+            && (placed || inner.offer.short[at] != Some(why))
         {
             inner.offer.short[at] = Some(why);
             inner.offer.said[at] = Some(now.elapsed);
@@ -2418,8 +2439,8 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         0
     }
 
-    fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>) -> usize {
-        let open = self.open_slots(size);
+    fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>, reach: Reach) -> usize {
+        let open = self.open_slots(size, reach);
         let mut inner = self.lock();
         if size.is_deploy() && !inner.deploy_sets.contains(set) {
             inner.deploy_sets.insert(set.clone());
@@ -2525,8 +2546,8 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         1
     }
 
-    fn offers_place(&self, size: Size) -> bool {
-        self.lock().offer.short[size.index()] == Some(PLACE)
+    fn offers_place(&self, size: Size, reach: Reach) -> bool {
+        self.lock().offer.place[lane(size, reach)]
     }
 
     fn makes_room_again(&self, size: Size) -> bool {

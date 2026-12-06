@@ -41,7 +41,7 @@ use crate::roster::{Roster, Runner};
 use crate::scaler::{Room, Scaler, ScalerConfig, Start, reconcile, start_runner};
 use crate::secs;
 use crate::test_run::{self, Admission, TestRun, Waited};
-use crate::traits::{Capped, Claim, EventKind, Hosts, Slots, Ticket};
+use crate::traits::{Capped, Claim, EventKind, Hosts, Reach, Slots, Ticket};
 use crate::update::{Pending, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, commit_from_args};
 use crate::vms::Vms;
 
@@ -4027,6 +4027,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                         machine: shared.config.machine.clone(),
                         size,
                         capped,
+                        reach: Reach::of(&LabelSet::new(&labels)),
                         first_labels: shared.config.policy.first_labels.clone(),
                     },
                     session.clone(),

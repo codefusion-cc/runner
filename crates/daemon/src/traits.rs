@@ -77,20 +77,22 @@ pub trait Slots: Send + Sync {
     /// whose Actions runner was never started.
     fn withdraw(&self, ticket: Ticket);
 
-    /// How many more slots of this size would open now; 0 while the machine takes no new jobs.
-    fn open_slots(&self, size: Size) -> usize;
+    /// How many more slots of this size would open now for a scale set of this `reach`, a place in line counting as
+    /// one; 0 while the machine takes no new jobs.
+    fn open_slots(&self, size: Size, reach: Reach) -> usize;
 
     /// Whether the poll scale set `set` is about to send may offer GitHub room for one more job of `size`: 1 or 0.
     /// The machine's scale sets share its room: a slot one poll in flight offers is offered by no other until that
     /// poll ends, so GitHub never assigns the machine more jobs than it can start. Scale sets with jobs queued go
-    /// before those without. A job of a capped kind (`kind`) is counted as one: a macOS machine with its vCPUs.
-    fn offer_room(&self, _set: &SetKey, size: Size, _kind: Option<Capped>) -> usize {
-        self.open_slots(size).min(1)
+    /// before those without. A job of a capped kind (`kind`) is counted as one: a macOS machine with its vCPUs. Only
+    /// a set of [`Reach::Alone`] is offered a place in line by a host that decides alone.
+    fn offer_room(&self, _set: &SetKey, size: Size, _kind: Option<Capped>, reach: Reach) -> usize {
+        self.open_slots(size, reach).min(1)
     }
 
-    /// Whether what this machine offers GitHub for `size` now is only a place in line: no machine of the size fits,
-    /// and a job of it waits for the smaller ones to end.
-    fn offers_place(&self, _size: Size) -> bool {
+    /// Whether what this machine offers GitHub for `size` now, to a scale set of this `reach`, is only a place in
+    /// line: no machine of the size fits, and a job of it waits for the smaller ones to end.
+    fn offers_place(&self, _size: Size, _reach: Reach) -> bool {
         false
     }
 
@@ -139,6 +141,43 @@ pub trait Slots: Send + Sync {
     /// How many more jobs of the kind may hold a slot now.
     fn capped_room(&self, _kind: Capped) -> usize {
         usize::MAX
+    }
+}
+
+/// Which hosts can run a scale set's jobs: what decides whether a host that decides alone (not headless) offers its
+/// size a place in line and keeps room made for its job once GitHub took the job back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reach {
+    /// Only hosts like this one: the set asks for a host label (`cf-macos` and the like), or its machines run macOS.
+    /// No other host takes its jobs, so a place in line here is what gets them run.
+    #[default]
+    Alone,
+    /// Any host of the pool: a headless host could run its jobs too. A place in line here would win a job from a host
+    /// with room now, so such a set is offered one only when the console names its size, as on a headless host.
+    Pool,
+}
+
+impl Reach {
+    /// The reach of a scale set of these labels: [`Reach::Alone`] when it asks for a host label. A macOS machine's
+    /// label, `cf-macos-gpu` ([`cf_workflows::MACOS_GPU_LABEL`]), is one.
+    pub fn of(set: &cf_workflows::LabelSet) -> Reach {
+        if set.host_labels().next().is_some() {
+            Reach::Alone
+        } else {
+            Reach::Pool
+        }
+    }
+
+    /// Whether a headless host could run the set's jobs too.
+    pub fn pool(self) -> bool {
+        self == Reach::Pool
+    }
+}
+
+impl From<bool> for Reach {
+    /// [`Reach::Pool`] for a job a headless host could run too ([`cf_budget::Turn::pool`]).
+    fn from(pool: bool) -> Reach {
+        if pool { Reach::Pool } else { Reach::Alone }
     }
 }
 
@@ -347,4 +386,35 @@ pub trait Events: Send + Sync {
     /// A job GitHub assigned to the scale set left it at `at` before an Actions runner here started it
     /// ([`crate::evidence`]). Nothing is decided on it: the report carries it.
     fn left_unstarted(&self, at: std::time::SystemTime, job: cf_console_client::LeftJob);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reach(labels: &[&str]) -> Reach {
+        Reach::of(&cf_workflows::LabelSet::new(labels))
+    }
+
+    #[test]
+    fn a_set_with_a_host_label_or_macos_machines_is_served_only_by_hosts_like_this_one() {
+        for labels in [
+            &["self-hosted", "cf-6g", "cf-macos"][..],
+            &["cf-2g", "cf-studio"],
+            &["cf-macos-gpu"],
+            &["cf-8g", "cf-macos-gpu", "cf-docker"],
+        ] {
+            assert_eq!(reach(labels), Reach::Alone, "{labels:?}");
+        }
+        for labels in [
+            &["self-hosted", "cf-6g"][..],
+            &["cf-2g"],
+            &["cf-docker"],
+            &["cf-4g", "cf-docker"],
+            &["cf-deploy"],
+            &["self-hosted"],
+        ] {
+            assert_eq!(reach(labels), Reach::Pool, "{labels:?}");
+        }
+    }
 }

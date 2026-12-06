@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use cf_budget::{Host, Size, Turn};
 
 use crate::machines::Machines;
-use crate::traits::{Capped, Claim, Refusal, SetKey, Slots, Ticket};
+use crate::traits::{Capped, Claim, Reach, Refusal, SetKey, Slots, Ticket};
 use crate::vms::Vms;
 
 /// Whether a scale set or a job of these labels goes first: they name one of `first_labels`. GitHub's labels ignore
@@ -105,20 +105,20 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Slots for First<H, V> {
         self.machines.withdraw(ticket);
     }
 
-    fn open_slots(&self, size: Size) -> usize {
-        self.machines.open_slots(size)
+    fn open_slots(&self, size: Size, reach: Reach) -> usize {
+        self.machines.open_slots(size, reach)
     }
 
-    fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>) -> usize {
+    fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>, reach: Reach) -> usize {
         let plain_waits = {
             let mut plain = self.plain();
             plain.retain(|&ticket| self.machines.waits(ticket));
             !plain.is_empty()
         };
         if plain_waits {
-            self.machines.offer_room(set, size, kind)
+            self.machines.offer_room(set, size, kind, reach)
         } else {
-            self.machines.first_offer(set, size, kind)
+            self.machines.first_offer(set, size, kind, reach)
         }
     }
 

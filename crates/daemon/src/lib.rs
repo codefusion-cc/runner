@@ -62,7 +62,7 @@ pub use service::{
     STALL_WARN_AFTER, Service, ServiceConfig, ServiceParts, SetState, iso, job_event,
 };
 pub use traits::{
-    Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Jobs, Refusal, Registry, RunnerSpec,
+    Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Jobs, Reach, Refusal, Registry, RunnerSpec,
     SetKey, Slots, Ticket,
 };
 pub use turns::turn_of;
