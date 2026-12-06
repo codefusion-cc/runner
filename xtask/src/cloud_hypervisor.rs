@@ -64,6 +64,14 @@ fn sources(pinned: &pins::CloudHypervisorPin) -> [Source; 2] {
     ]
 }
 
+/// A large file anyone can download whose SHA-256 is known: the project's release of this host's pinned build.
+/// `cargo xtask it` has a machine download it to see its network carry megabytes whole.
+pub fn a_large_download() -> Result<(String, &'static str)> {
+    let pinned = pinned(Arch::host()?)?;
+    let [_, project] = sources(pinned);
+    Ok((project.url, pinned.sha256))
+}
+
 /// The project's newest release, as GitHub's API says it.
 fn latest_release() -> Source {
     Source {

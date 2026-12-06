@@ -1340,6 +1340,7 @@ fn firewall(bench: &Bench) -> Fallible<Vec<String>> {
         address.is_some()
     });
     let (targets, reached_for) = host_targets(address.as_deref());
+    let (download, download_sha256) = crate::cloud_hypervisor::a_large_download()?;
     let tries: String = targets
         .iter()
         .map(|target| format!("try {} {} {}\n", target.address, target.port, target.name))
@@ -1350,6 +1351,11 @@ try() {{ timeout 3 bash -c "</dev/tcp/$1/$2" 2>/dev/null; echo "$3=$?"; }}
 try $gw 22 gateway-ssh; try $gw 445 gateway-files; try 10.1.2.3 80 private; try 169.254.169.254 80 metadata
 {tries}echo names=$(getent hosts github.com | wc -l)
 echo github=$(curl -s -o /dev/null -w '%{{http_code}} curl=%{{exitcode}}' --max-time 15 https://github.com)
+echo mtu=$(cat /sys/class/net/eth0/mtu)
+received() {{ sed -n 's/^ *eth0://p' /proc/net/dev | awk '{{print $1, $2}}'; }}
+set -- $(received); bytes=$1 frames=$2
+echo download=$(curl -sfL --max-time 90 {download} | sha256sum | cut -d' ' -f1)
+set -- $(received); echo frame-bytes=$(( ($1 - bytes) / ($2 - frames + 1) ))
 echo ip=$(command -v ip)
 sudo -n ip route add 10.0.0.0/8 via $gw 2>/dev/null; echo route=$?
 sudo -n ip link set lo down 2>/dev/null; echo link=$?
@@ -1397,6 +1403,32 @@ sudo -n mknod /tmp/disk b 254 0 2>/dev/null; echo mknod=$?"#,
         ],
     )?;
     shows(&other.console, &["github=200"])?;
+    // The guest's device took the host's MTU from its DHCP: pasta's 65520 on Linux, frames of which carried a
+    // download whole; a Mac's machines keep vmnet's 1500.
+    let wanted_mtu = if cfg!(target_os = "linux") {
+        "65520"
+    } else {
+        "1500"
+    };
+    let mtu = printed(&first.console, "mtu").unwrap_or("not printed");
+    expect(
+        mtu == wanted_mtu,
+        format!("the guest's MTU is {mtu}, not {wanted_mtu}"),
+    )?;
+    let downloaded = printed(&first.console, "download").unwrap_or("not printed");
+    expect(
+        downloaded == download_sha256,
+        format!("{download} arrived as {downloaded}, not {download_sha256}"),
+    )?;
+    let frame_bytes: u64 = printed(&first.console, "frame-bytes")
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or(0);
+    // Ethernet's largest frame is 1514 bytes with its header: more on average means the link carried larger ones.
+    #[cfg(target_os = "linux")]
+    expect(
+        frame_bytes > 1514,
+        format!("the download came in frames of {frame_bytes} bytes on average, none larger than Ethernet's"),
+    )?;
     expect(
         [
             "route=0",
@@ -1425,6 +1457,7 @@ sudo -n mknod /tmp/disk b 254 0 2>/dev/null; echo mknod=$?"#,
     expect(own != address, "the two machines share an address")?;
     Ok(vec![
         format!("two machines at once, at {own} and {address}, both reached github.com"),
+        format!("MTU {mtu}; {download} arrived whole, in frames of {frame_bytes} bytes on average"),
         format!(
             "dropped (timeout's 124): the gateway's ports 22 and 445, 10.1.2.3, 169.254.169.254, {reached_for}"
         ),

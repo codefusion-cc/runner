@@ -13,6 +13,9 @@ pub struct Lease {
     pub dns: Vec<[u8; 4]>,
     /// The server, which a request must name.
     pub server: [u8; 4],
+    /// The MTU the device is to take (option 26), when the server gives one the kernel can take: pasta gives the
+    /// one it runs with, larger than Ethernet's 1500 on a Linux host.
+    pub mtu: Option<u16>,
 }
 
 /// A server's answer.
@@ -45,8 +48,8 @@ fn header(xid: u32, mac: [u8; 6]) -> Vec<u8> {
 fn finish(mut packet: Vec<u8>, mac: [u8; 6]) -> Vec<u8> {
     packet.extend_from_slice(&[61, 7, 1]);
     packet.extend_from_slice(&mac);
-    // Ask for the mask, the gateway and the name servers.
-    packet.extend_from_slice(&[55, 3, 1, 3, 6, 255]);
+    // Ask for the mask, the gateway, the name servers and the MTU.
+    packet.extend_from_slice(&[55, 4, 1, 3, 6, 26, 255]);
     // Some servers drop packets shorter than BOOTP's 300 bytes.
     packet.resize(packet.len().max(300), 0);
     packet
@@ -84,6 +87,9 @@ pub fn request(xid: u32, mac: [u8; 6], offer: &Lease) -> Vec<u8> {
 /// The most name servers taken from a lease, as a resolver uses; each one is an address the job may reach.
 pub const NAME_SERVERS: usize = 3;
 
+/// The smallest MTU a lease may give (RFC 2132, option 26); a smaller one is left out of the lease.
+pub const SMALLEST_MTU: u16 = 68;
+
 /// Reads a server's answer to the exchange `xid` of the device `mac`. `None` for anything else: another
 /// exchange, another device, a malformed packet.
 pub fn parse(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
@@ -97,7 +103,8 @@ pub fn parse(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
     }
     let address: [u8; 4] = packet[16..20].try_into().ok()?;
     let four = |bytes: &[u8]| -> Option<[u8; 4]> { bytes.get(..4)?.try_into().ok() };
-    let (mut kind, mut netmask, mut gateway, mut dns, mut server) = (None, None, None, Vec::new(), None);
+    let (mut kind, mut netmask, mut gateway, mut dns, mut server, mut mtu) =
+        (None, None, None, Vec::new(), None, None);
     let mut options = &packet[OPTIONS_AT..];
     while let Some((&code, rest)) = options.split_first() {
         match code {
@@ -123,6 +130,12 @@ pub fn parse(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
                     .collect()
             }
             54 => server = four(value),
+            26 => {
+                mtu = <[u8; 2]>::try_from(value)
+                    .ok()
+                    .map(u16::from_be_bytes)
+                    .filter(|mtu| *mtu >= SMALLEST_MTU)
+            }
             _ => {}
         }
     }
@@ -133,6 +146,7 @@ pub fn parse(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<Reply> {
             gateway,
             dns: dns.clone(),
             server: server?,
+            mtu,
         })
     };
     match kind? {
