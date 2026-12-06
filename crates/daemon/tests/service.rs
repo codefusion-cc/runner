@@ -10345,6 +10345,8 @@ async fn without_an_answer_for_five_minutes_the_host_chases_every_group_again() 
     let log = support::Log::start();
     let rig = Rig::new(2).await;
     held_job(&rig).await;
+    // The answers are stamped with the test's time alone: the second short stays short however slow the Mac.
+    rig.clock.hold();
     chase(&rig, Some(Value::Null)).await;
     rig.console.reports_down(true);
     let rounds = rig.rounds();
