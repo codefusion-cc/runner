@@ -557,6 +557,63 @@ fn a_half_with_a_space_or_tab_at_its_edge_goes_whatever_whitespace_its_line_has(
     );
 }
 
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_in_json() {
+    // 10 bytes, 11 in JSON: the 7 at the line's end are the start of its JSON, not of the value.
+    let value = r#"abcde"fghi"#;
+    let out = tail_of(
+        "one\n2026 WARN  x body={\"note\":\"abcde\\\"",
+        &held(&[value]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\n2026 WARN  x body={\"note\":\"[removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_with_plus_for_its_spaces() {
+    let out = tail_of(
+        "one\nGET https://h.example/f?q=my+pass",
+        &held(&["my pass word!"]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\nGET https://h.example/f?q=[removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_url_encoded() {
+    // `p@ss/w`: 6 bytes of 12 once decoded.
+    let out = tail_of(
+        "one\nGET https://h.example/cb?state=p%40ss%2Fw",
+        &held(&["p@ss/w0rd+=!"]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\nGET https://h.example/cb?state=[removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_in_base64() {
+    let value = "Qx7Rt2Lp";
+    let encoded = STANDARD_NO_PAD.encode(value);
+    let out = tail_of(
+        &format!("one\nblob {}", &encoded[..7]),
+        &held(&[value]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\nblob [removed]");
+}
+
+#[test]
+fn a_line_still_being_written_shows_no_start_of_a_held_value_cut_inside_a_character() {
+    // The read ended inside `é`: the byte it has of it becomes U+FFFD, and the 7 before it are the value's start.
+    let out = tail(
+        b"one\n2026 INFO  x token Probe!S\xc3",
+        true,
+        &held(&["Probe!S\u{e9}#42"]),
+        &lines(10),
+    );
+    assert_eq!(out.log, "one\n2026 INFO  x token [removed]\u{fffd}");
+}
+
 // ---- the console asking ----
 
 #[test]
@@ -1180,6 +1237,62 @@ proptest! {
             prop_assert!(line.trim_start_matches([' ', '\t']).starts_with(REMOVED), "{second:?} of {secret:?} in {:?}", out.log);
         }
     }
+
+    /// The start of a held value's form at a line's end (a line still being written), or its end at a line's start,
+    /// goes when it is at least the edge minimum of that form long: as written, JSON- and debug-escaped, every byte
+    /// URL-encoded (the minimum is then the value's, as decoded), and base64 at each alignment in both alphabets.
+    #[test]
+    fn a_piece_of_any_form_of_a_held_value_at_a_lines_edge_goes(
+        secret in "[a-zA-Z0-9!#$%&()*+,./:;<=>?@^_{|}~ é漢\t\"\\\\-]{8,20}",
+        form in 0usize..6,
+        length in 0usize..4,
+        skip in 0usize..3,
+        at_end in any::<bool>(),
+    ) {
+        let least = |n: usize| n.div_ceil(2).clamp(4, 6);
+        let length = |n: usize| least(n) + length % (n.min(8) - least(n));
+        let piece = match form {
+            0..=2 => {
+                let quoted = match form {
+                    0 => format!("\"{secret}\""),
+                    1 => serde_json::to_string(&secret).expect("json"),
+                    _ => format!("{secret:?}"),
+                };
+                let written = &quoted[1..quoted.len() - 1];
+                let (n, k) = (written.len(), length(written.len()));
+                let at = if at_end { k } else { n - k };
+                prop_assume!(written.is_char_boundary(at));
+                if at_end { written[..k].to_string() } else { written[n - k..].to_string() }
+            }
+            3 => {
+                let (n, k) = (secret.len(), length(secret.len()));
+                let at = if at_end { k } else { n - k };
+                prop_assume!(secret.is_char_boundary(at));
+                let bytes = if at_end { &secret.as_bytes()[..k] } else { &secret.as_bytes()[n - k..] };
+                bytes.iter().fold(String::new(), |mut s, b| {
+                    let _ = write!(s, "%{b:02X}");
+                    s
+                })
+            }
+            _ => {
+                let mut padded = vec![b'x'; skip];
+                padded.extend_from_slice(secret.as_bytes());
+                let encoded = if form == 4 { STANDARD_NO_PAD.encode(&padded) } else { URL_SAFE_NO_PAD.encode(&padded) };
+                // The characters made of the value's bits alone.
+                let (first, last) = ((8 * skip).div_ceil(6), 8 * padded.len() / 6);
+                let k = length(last - first);
+                if at_end { encoded[..first + k].to_string() } else { encoded[last - k..last].to_string() }
+            }
+        };
+        let text = if at_end { format!("one\nx {piece}") } else { format!("one\n{piece} y\nz") };
+        let out = tail(text.as_bytes(), true, &Held::new([secret.clone()]), &lines(500));
+        let line = out.log.split('\n').nth(1).expect("its line");
+        if at_end {
+            prop_assert!(line.ends_with(REMOVED), "{piece:?} of {secret:?} in {:?}", out.log);
+        } else {
+            prop_assert!(line.starts_with(REMOVED), "{piece:?} of {secret:?} in {:?}", out.log);
+        }
+    }
 }
 
 // ---- time ----
@@ -1222,6 +1335,24 @@ fn a_megabyte_of_any_marker_over_and_over_is_filtered_in_time() {
     let started = std::time::Instant::now();
     filter(&text, &held);
     assert!(started.elapsed() < FILTER_TIME_MAX, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_megabyte_of_line_edges_is_filtered_in_time() {
+    // Each byte of whitespace or U+FFFD at a line's edge is where a piece may start or end, and values held that start
+    // and end with spaces make every one of them a candidate; `%20` is a space once decoded.
+    let held = held(&[
+        "  ab é  cd  ",
+        "\u{fffd}\u{fffd}xy\u{fffd}\u{fffd}",
+        "    zzzz    ",
+    ]);
+    for unit in [" ", "\u{fffd}", " \n", "%20", "%2520", "  zzzz  \n"] {
+        let text = megabyte_of(unit);
+        let started = std::time::Instant::now();
+        filter(&text, &held);
+        let took = started.elapsed();
+        assert!(took < FILTER_TIME_MAX, "{unit:?}: {took:?}");
+    }
 }
 
 #[test]

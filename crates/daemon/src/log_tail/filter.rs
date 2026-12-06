@@ -14,8 +14,13 @@
 //!   lines (held values only: shapes would join words);
 //! - the text with every `%XX` decoded, up to three times over, for a secret in a URL or in a URL inside a URL.
 //!
-//! Shapes ([`super::shapes`]) are looked for in the first and the third. At the start and end of each line, a piece
-//! of a held value of 4 to 7 bytes (6 or 7 for a value of 12 or more) is removed too.
+//! Shapes ([`super::shapes`]) are looked for in the first and the third. In those two, at each line's edge, a piece
+//! of 4 to 7 bytes of any of a held value's forms goes too when it is at least half the form or 6 bytes long: the
+//! start of a form at a line's end, its end at a line's start. Whitespace and U+FFFD (a character the window cut in
+//! two) at the edge are skipped over to find it, and a space or tab at the piece's own edge is part of it. So a value
+//! cut in two over lines always loses its longer piece, and a line still being written shows no such start of one. A
+//! shorter piece stays: a value with fewer than 8 bytes that are not whitespace, cut over three lines or more, can
+//! leave all its pieces.
 //!
 //! Every copy of a held value made here is zeroed when it is dropped ([`cf_secret::Wiped`]), and so is every copy of
 //! the text: it holds what the filter removes.
@@ -35,7 +40,7 @@ pub const BASE64_UP_TO: usize = 64;
 pub const RUN_MIN: usize = 40;
 /// How many times over `%XX` is decoded.
 const DECODE_ROUNDS: usize = 3;
-/// The fewest bytes of a piece of a held value looked for at a line's edge.
+/// The fewest bytes of a piece of a held value's form looked for at a line's edge.
 const EDGE_MIN: usize = 4;
 /// A piece of a held value, as the 8 bytes it is.
 const PIECE: usize = 8;
@@ -255,9 +260,9 @@ impl View {
     }
 }
 
-/// Pieces of 4 to 7 bytes of held values at the edges of lines: the start of a value at a line's end, its end at a
-/// line's start. Longer ones are [`Pieces`] wherever they are. Each piece is kept as its length and its bytes in one
-/// word.
+/// Pieces of 4 to 7 bytes of the forms of held values at the edges of lines: the start of a form at a line's end,
+/// its end at a line's start. Longer ones are [`Pieces`] wherever they are. Each piece is kept as its length and its
+/// bytes in one word.
 struct Edges {
     starts: Wiped<Vec<u64>>,
     ends: Wiped<Vec<u64>>,
@@ -270,39 +275,77 @@ fn packed(piece: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
+/// Whether `at` is where a character of `bytes`, UTF-8, starts or ends: not on a continuation byte.
+fn on_character(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at).is_none_or(|b| (*b as i8) >= -0x40)
+}
+
+/// What a character cut in two, at the end of the window, becomes.
+const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+
+/// How many bytes at the start of `line` are whitespace or U+FFFD.
+fn edge_start(line: &[u8]) -> usize {
+    let mut at = 0;
+    loop {
+        if line.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        } else if line[at..].starts_with(REPLACEMENT) {
+            at += REPLACEMENT.len();
+        } else {
+            return at;
+        }
+    }
+}
+
+/// How many bytes at the end of `line` are whitespace or U+FFFD.
+fn edge_end(line: &[u8]) -> usize {
+    let mut at = line.len();
+    loop {
+        if at > 0 && line[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        } else if line[..at].ends_with(REPLACEMENT) {
+            at -= REPLACEMENT.len();
+        } else {
+            return line.len() - at;
+        }
+    }
+}
+
 impl Edges {
-    fn new(held: &Held) -> Edges {
-        let mut starts = Wiped::new(Vec::with_capacity(held.values.len() * (PIECE - EDGE_MIN)));
-        let mut ends = Wiped::new(Vec::with_capacity(held.values.len() * (PIECE - EDGE_MIN)));
-        for value in &held.values {
-            let bytes = value.as_bytes();
-            let n = bytes.len();
-            // The longer half of any cut is at least half the value: never shorter than that, never shorter than 4, and
-            // at most 6 for a value of 12 or more, so a piece of a common word is not taken for one.
+    fn new(forms: &[Wiped<Vec<u8>>]) -> Edges {
+        let mut starts = Wiped::new(Vec::with_capacity(forms.len() * (PIECE - EDGE_MIN)));
+        let mut ends = Wiped::new(Vec::with_capacity(forms.len() * (PIECE - EDGE_MIN)));
+        for form in forms {
+            let n = form.len();
+            // The longer half of any cut is at least half the form: never shorter than that, never shorter than 4, and
+            // at most 6 for a form of 12 bytes or more, so a piece of a common word is not taken for one.
             let least = n.div_ceil(2).clamp(EDGE_MIN, 6);
             for k in least..n.min(PIECE) {
-                if value.is_char_boundary(k) {
-                    starts.push(packed(&bytes[..k]));
+                if on_character(form, k) {
+                    starts.push(packed(&form[..k]));
                 }
-                if value.is_char_boundary(n - k) {
-                    ends.push(packed(&bytes[n - k..]));
+                if on_character(form, n - k) {
+                    ends.push(packed(&form[n - k..]));
                 }
             }
         }
         starts.sort_unstable();
+        starts.dedup();
         ends.sort_unstable();
+        ends.dedup();
         Edges { starts, ends }
     }
 
-    /// A line's edge is its first or last byte, or any byte of the whitespace there (an indent, a trailing space, the
-    /// `\r` of a CRLF): a piece may itself start or end with a space, so the whitespace is not trimmed away first.
+    /// A line's edge is its first or last byte, or any byte of the whitespace or U+FFFD there (an indent, a trailing
+    /// space, the `\r` of a CRLF, a character the window cut in two): a piece may itself start or end with a space, so
+    /// these are not trimmed away first.
     fn find(&self, text: &[u8], found: &mut Vec<(usize, usize)>) {
         if self.starts.is_empty() && self.ends.is_empty() {
             return;
         }
         for (line_start, line) in lines(text) {
-            let lead = line.len() - line.trim_ascii_start().len();
-            let trail = line.len() - line.trim_ascii_end().len();
+            let lead = edge_start(line);
+            let trail = edge_end(line);
             // The start of a value at the end of the line, the longest first.
             for b in line.len() - trail..=line.len() {
                 if let Some(k) = (EDGE_MIN..=b.min(PIECE - 1))
@@ -344,6 +387,8 @@ pub fn filter(text: &str, held: &Held) -> String {
 
     let pieces = Pieces::of(forms.iter().map(|form| form.as_slice()));
     pieces.find(bytes, &mut found);
+    let edges = Edges::new(&forms);
+    edges.find(bytes, &mut found);
     found.extend(super::shapes::find(bytes));
 
     let joined = View::joined(bytes);
@@ -362,13 +407,13 @@ pub fn filter(text: &str, held: &Held) -> String {
         };
         let mut in_decoded = Vec::new();
         pieces.find(&view.bytes, &mut in_decoded);
+        edges.find(&view.bytes, &mut in_decoded);
         in_decoded.extend(super::shapes::find(&view.bytes));
         let next = View::decoded(&view.bytes, Some(&view));
         view.back(in_decoded, &mut found);
         decoded = next;
     }
 
-    Edges::new(held).find(bytes, &mut found);
     replace(text, found)
 }
 
