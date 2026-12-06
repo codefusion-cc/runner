@@ -3672,7 +3672,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 format!("{running} runs already: there is nothing newer")
             }));
         }
-        // Whether the machines could go on through the restart is only said for now: every update still waits.
+        // Every update waits for the machines to end, whether or not the build shares the contract (logged).
         tracing::info!(from = %running, to = %built, shares_contract, "an update is built; no new job until the machines that stand are gone");
         self.drained(&format!("updating to {built}"), began)
             .await

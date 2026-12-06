@@ -112,7 +112,9 @@ impl Contract {
     }
 
     /// The contract in what `version --contract` printed, or `None` unless each number is there exactly once, as
-    /// [`Contract::said`] writes it. The first line is the version's and is not read here.
+    /// [`Contract::said`] writes it, and no other line is there but empty ones. The first line is the version's and
+    /// is not read here. A line not known is refused rather than passed over: a number a later build adds to the
+    /// contract then reads as "not the same" here, and nobody has to remember to raise one of these two with it.
     pub fn read(printed: &str) -> Option<Contract> {
         let (mut vm_host, mut records) = (None, None);
         for line in printed.lines().skip(1) {
@@ -121,8 +123,10 @@ impl Contract {
                 (&mut vm_host, number)
             } else if let Some(number) = line.strip_prefix(Contract::RECORDS) {
                 (&mut records, number)
-            } else {
+            } else if line.is_empty() {
                 continue;
+            } else {
+                return None;
             };
             if slot.is_some() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -815,6 +819,9 @@ mod tests {
             format!("x\nvm-host contract\nrecord rules {r}"),
             format!("x\nvm-host contract 4294967296\nrecord rules {r}"),
             format!("x\nvm-host  contract {v}\nrecord rules {r}"),
+            // A line this build does not know, as a third number a later build adds, is not the same contract.
+            format!("x\nvm-host contract {v}\nrecord rules {r}\nguest contract 1"),
+            format!("x\nvm-host contract {v}\nnotice: something\nrecord rules {r}"),
         ] {
             assert_eq!(Contract::read(&printed), None, "{printed:?}");
         }
@@ -847,8 +854,11 @@ mod tests {
                 printed.push_str(&format!("record rules {n}\n"));
             }
             let built = Built { version: String::new(), contract: Contract::read(&printed) };
-            let junk_says = junk.lines().any(|l| l.starts_with("vm-host contract ") || l.starts_with("record rules "));
-            if !junk_says {
+            let junk_says = junk.starts_with("vm-host contract ") || junk.starts_with("record rules ");
+            if !junk.is_empty() && !junk_says {
+                // A line it does not know: never the same contract.
+                prop_assert_eq!(built.contract, None);
+            } else if junk.is_empty() {
                 prop_assert_eq!(
                     built.shares_contract(),
                     vm_host == Some(Contract::OURS.vm_host) && records == Some(Contract::OURS.records)

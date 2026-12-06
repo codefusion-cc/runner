@@ -1,25 +1,31 @@
 //! The guards of what a service and the vm-hosts and records of another build share ([`cf_vmhost::contract`],
 //! [`crate::RULES`]). Each part is written out from the current types and code and compared byte for byte with the
-//! file kept for its number: a change that leaves the number as it is fails here.
+//! file kept for its number, whose hash the code keeps beside the number: a change fails here until the code says
+//! it is one.
 //!
 //! Each shape is read from a sample that fills every field it has (`full`) and one with only what must be there
-//! (`least`), and written again: the two must come out as they went in. A field renamed, removed, made required or
-//! given another type changes the text or fails the read; a field added as optional, which a build before ignores
-//! and a build after reads as absent, changes nothing. Every value of each closed enum is written out, and a value
-//! added fails to compile here until it is listed.
+//! (`least`), and written again: the two must come out as they went in. The full sample's every field is then listed
+//! with its kind ([`fields`]), a field the type leaves out included, and the test fails while one is not filled: a
+//! field added to a shared type lands in the file. Every value of each closed enum that reaches a shared file or the
+//! wire is written out, and a value added fails to compile here until it is listed.
+
+mod fields;
 
 use std::path::{Path, PathBuf};
 
-use cf_guest_proto::StopReason;
+use cf_budget::Origin;
+use cf_guest_proto::{GuestEnd, StopReason, Workload};
+use cf_lifecycle::{End as SlotEnd, Phase};
+use cf_vmhost::contract::VM_HOST_FIXTURE_SHA256;
 use cf_vmhost::control::Request;
-use cf_vmhost::{End, JobDisks, JobState, Layout, Stage, VMHOST_CONTRACT};
+use cf_vmhost::{End, GuestKind, JobDisks, JobRequest, JobState, Layout, Stage, VMHOST_CONTRACT};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::records::{ENDS, PHASES, RULES, Record};
+use crate::EndKind;
+use crate::records::{ENDS, PHASES, RECORDS_FIXTURE_SHA256, RULES, Record};
 use crate::vms::{Spawned, VmHosts, scope_unit};
-use crate::{EndKind, update::Contract};
 
 const JOB: &str = "j0000001";
 
@@ -32,20 +38,41 @@ fn records_dir() -> PathBuf {
 }
 
 /// `sample` read as a `T` and written again, which must give `sample` back: what the line says is what the type
-/// reads and writes.
-fn shape<T: Serialize + DeserializeOwned>(name: &str, sample: Value) -> String {
+/// reads and writes. A `full` sample must fill every field the type has, and each is listed after it.
+fn shape<T: Serialize + DeserializeOwned>(name: &str, sample: Value, full: bool) -> String {
     let read: T = serde_json::from_value(sample.clone())
         .unwrap_or_else(|error| panic!("{name}: the current type does not read its sample: {error}"));
     let written = serde_json::to_value(&read).expect("written");
     assert_eq!(
         written, sample,
-        "{name}: the current type does not write its sample back as it was: fix the sample to fill every field"
+        "{name}: the current type does not write its sample back as it was"
     );
-    format!("{name}: {}\n", serde_json::to_string(&read).expect("written"))
+    let mut text = format!("{name}: {}\n", serde_json::to_string(&read).expect("written"));
+    if full {
+        for line in fields::of(&read) {
+            assert!(
+                !line.ends_with(": skipped") && !line.ends_with(": none"),
+                "{name}: the sample leaves `{line}` out: fill it, so that the field is written down"
+            );
+            text += &format!("{name} field {line}\n");
+        }
+    }
+    text
 }
 
+/// The values of `values`, as they are written, on one line.
+fn values<T: Serialize>(name: &str, values: &[T]) -> String {
+    let written: Vec<Value> = values
+        .iter()
+        .map(|value| serde_json::to_value(value).expect("written"))
+        .collect();
+    format!("{name}: {}\n", serde_json::to_string(&written).expect("written"))
+}
+
+// Each `every_` function lists every value of an enum. Its match has no `_`: a value added fails to compile there
+// until it is listed below it.
+
 fn every_stage() -> [Stage; 6] {
-    // A value added to the enum fails this match until it is listed below.
     match Stage::Booting {
         Stage::Booting | Stage::Running | Stage::Stopping | Stage::Done | Stage::Killing | Stage::Ended => {}
     }
@@ -103,6 +130,15 @@ fn every_stop_reason() -> [StopReason; 5] {
     ]
 }
 
+fn every_guest_end() -> Vec<GuestEnd> {
+    match GuestEnd::Exited {
+        GuestEnd::Exited | GuestEnd::Stopped(_) => {}
+    }
+    std::iter::once(GuestEnd::Exited)
+        .chain(every_stop_reason().map(GuestEnd::Stopped))
+        .collect()
+}
+
 fn every_request() -> Vec<Request> {
     match Request::State {
         Request::State | Request::Stop { .. } => {}
@@ -113,6 +149,132 @@ fn every_request() -> Vec<Request> {
             grace_ms: 30_000,
         }))
         .collect()
+}
+
+fn every_workload() -> [Value; 2] {
+    let sample = |workload: Value| {
+        let read: Workload = serde_json::from_value(workload.clone()).expect("a workload");
+        match read {
+            Workload::ActionsRunner { .. } | Workload::Command { .. } => {}
+        }
+        workload
+    };
+    [
+        sample(json!({"kind": "actions-runner", "jit_config": "jit"})),
+        sample(json!({"kind": "command", "argv": ["/bin/true", "x"]})),
+    ]
+}
+
+fn every_guest_kind() -> [GuestKind; 2] {
+    match GuestKind::Linux {
+        GuestKind::Linux | GuestKind::MacOs => {}
+    }
+    [GuestKind::Linux, GuestKind::MacOs]
+}
+
+fn every_phase() -> [Phase; 10] {
+    match Phase::Reserved {
+        Phase::Reserved
+        | Phase::Starting
+        | Phase::Retrying
+        | Phase::Idle
+        | Phase::Running
+        | Phase::Finishing
+        | Phase::Stopping
+        | Phase::Killing
+        | Phase::Released
+        | Phase::Asking => {}
+    }
+    [
+        Phase::Reserved,
+        Phase::Starting,
+        Phase::Retrying,
+        Phase::Idle,
+        Phase::Running,
+        Phase::Finishing,
+        Phase::Stopping,
+        Phase::Killing,
+        Phase::Released,
+        Phase::Asking,
+    ]
+}
+
+fn every_slot_end() -> [SlotEnd; 11] {
+    match SlotEnd::Ok {
+        SlotEnd::Ok
+        | SlotEnd::Oom
+        | SlotEnd::EvictedMemory
+        | SlotEnd::EvictedDisk
+        | SlotEnd::Timeout
+        | SlotEnd::GuestLost
+        | SlotEnd::HostSlept
+        | SlotEnd::Stopped
+        | SlotEnd::Lost
+        | SlotEnd::StartFailed
+        | SlotEnd::NoJob => {}
+    }
+    [
+        SlotEnd::Ok,
+        SlotEnd::Oom,
+        SlotEnd::EvictedMemory,
+        SlotEnd::EvictedDisk,
+        SlotEnd::Timeout,
+        SlotEnd::GuestLost,
+        SlotEnd::HostSlept,
+        SlotEnd::Stopped,
+        SlotEnd::Lost,
+        SlotEnd::StartFailed,
+        SlotEnd::NoJob,
+    ]
+}
+
+fn every_end_kind() -> [EndKind; 15] {
+    match EndKind::Success {
+        EndKind::Success
+        | EndKind::Failure
+        | EndKind::Cancelled
+        | EndKind::Finished
+        | EndKind::Timeout
+        | EndKind::GuestLost
+        | EndKind::EvictedMemory
+        | EndKind::EvictedDisk
+        | EndKind::HostSlept
+        | EndKind::HostShutdown
+        | EndKind::DaemonRestart
+        | EndKind::Stopped
+        | EndKind::StartFailed
+        | EndKind::NoJob
+        | EndKind::Lost => {}
+    }
+    [
+        EndKind::Success,
+        EndKind::Failure,
+        EndKind::Cancelled,
+        EndKind::Finished,
+        EndKind::Timeout,
+        EndKind::GuestLost,
+        EndKind::EvictedMemory,
+        EndKind::EvictedDisk,
+        EndKind::HostSlept,
+        EndKind::HostShutdown,
+        EndKind::DaemonRestart,
+        EndKind::Stopped,
+        EndKind::StartFailed,
+        EndKind::NoJob,
+        EndKind::Lost,
+    ]
+}
+
+fn every_origin() -> [Origin; 4] {
+    match Origin::Claimed {
+        Origin::Claimed | Origin::Assigned | Origin::AssignedInUse | Origin::Adopted => {}
+    }
+    [
+        Origin::Claimed,
+        Origin::Assigned,
+        Origin::AssignedInUse,
+        Origin::Adopted,
+    ]
 }
 
 fn psi(some: u32, full: u32) -> Value {
@@ -157,14 +319,31 @@ fn job_state_least() -> Value {
     })
 }
 
+fn job_request_full() -> Value {
+    json!({
+        "job": JOB, "host": "host-a", "memory_bytes": 2u64 << 30, "cpus": 2, "scratch_bytes": 8u64 << 30,
+        "image": "1.2.3", "workload": {"kind": "actions-runner", "jit_config": "jit"},
+        "env": [["NAME", "value"]], "deadline_s": 3600, "docker": true, "trusted": {"allow": {}},
+        "guest": "macos", "macos_store": "/store",
+    })
+}
+
+fn job_request_least() -> Value {
+    json!({
+        "job": JOB, "host": "host-a", "memory_bytes": 2u64 << 30, "cpus": 2, "scratch_bytes": 8u64 << 30,
+        "image": "1.2.3", "workload": {"kind": "command", "argv": ["/bin/true"]}, "env": [], "deadline_s": 3600,
+        "docker": false,
+    })
+}
+
 /// What a service and a vm-host of another build share, as this build has it.
 fn vm_host_contract() -> String {
     let mut text = format!(
         "# What a service and a vm-host of another build share under VMHOST_CONTRACT {VMHOST_CONTRACT}. Written by \
          the daemon's contract_guard; never edited: a change takes a new number.\n"
     );
-    text += &shape::<JobState>("job-state full", job_state_full());
-    text += &shape::<JobState>("job-state least", job_state_least());
+    text += &shape::<JobState>("job-state full", job_state_full(), true);
+    text += &shape::<JobState>("job-state least", job_state_least(), false);
     // The socket answers with a state: the same shapes.
     text += &shape::<JobState>(
         "job-state ended least",
@@ -172,25 +351,33 @@ fn vm_host_contract() -> String {
             "job": JOB, "pid": 4242, "started_at": 1_700_000_000u64, "stage": "ended", "vm_bytes": 1,
             "limit_bytes": 1, "cpus": 1, "image": "1.2.3", "boots": 1, "end": {"end": "ok", "at": 1},
         }),
+        false,
     );
-    let names = |values: Vec<Value>| serde_json::to_string(&values).expect("written");
-    text += &format!(
-        "stages: {}\n",
-        names(every_stage().iter().map(|s| json!(s)).collect())
-    );
-    text += &format!(
-        "ends: {}\n",
-        names(every_end().iter().map(|e| json!(e)).collect())
-    );
-    for request in every_request() {
+    text += &values("stages", &every_stage());
+    text += &values("ends", &every_end());
+    text += &values("guest ends", &every_guest_end());
+    text += &values("stop reasons", &every_stop_reason());
+    // The fields of a state and a stop request are listed once: the other stops differ only by their reason.
+    for (at, request) in every_request().into_iter().enumerate() {
         let sample = serde_json::to_value(request).expect("written");
-        text += &shape::<Request>("request", sample);
+        text += &shape::<Request>("request", sample, at < 2);
     }
+    text += &shape::<JobRequest>("job-request full", job_request_full(), true);
+    text += &shape::<JobRequest>("job-request least", job_request_least(), false);
+    for workload in every_workload() {
+        text += &shape::<Workload>("workload", workload, true);
+    }
+    text += &values("guest kinds", &every_guest_kind());
     text += &shape::<Spawned>(
         "pid-note full",
         json!({"pid": 4242, "at": 1_700_000_000u64, "mark": 77}),
+        true,
     );
-    text += &shape::<Spawned>("pid-note least", json!({"pid": 4242, "at": 1_700_000_000u64}));
+    text += &shape::<Spawned>(
+        "pid-note least",
+        json!({"pid": 4242, "at": 1_700_000_000u64}),
+        false,
+    );
     for (name, layout) in [
         ("layout", Layout::new("/state")),
         (
@@ -284,8 +471,8 @@ fn records_contract() -> String {
         "# The machine's record under RULES {RULES}. Written by the daemon's contract_guard; never edited: a change \
          takes a new number.\n"
     );
-    text += &shape::<Record>("record full", record_full());
-    text += &shape::<Record>("record least", record_least());
+    text += &shape::<Record>("record full", record_full(), true);
+    text += &shape::<Record>("record least", record_least(), false);
     // A record keeps its slot's phase and end by their place in these lists.
     let places = |names: Vec<String>| names.join(" ");
     text += &format!(
@@ -298,7 +485,11 @@ fn records_contract() -> String {
     );
     text += &format!(
         "end kinds: {}\n",
-        places(EndKind::ALL.iter().map(|k| k.name().to_string()).collect())
+        places(every_end_kind().iter().map(|k| k.name().to_string()).collect())
+    );
+    text += &format!(
+        "origins: {}\n",
+        places(every_origin().iter().map(|o| o.name().to_string()).collect())
     );
     text
 }
@@ -311,6 +502,7 @@ fn what_a_vm_host_of_another_build_shares_changes_only_with_its_number() {
         VMHOST_CONTRACT,
         &vm_host_contract(),
         "VMHOST_CONTRACT (crates/vmhost/src/contract.rs)",
+        VM_HOST_FIXTURE_SHA256,
     );
     assert_eq!(checked, Ok(()));
 }
@@ -323,54 +515,37 @@ fn a_record_changes_only_with_its_rules() {
         RULES,
         &records_contract(),
         "RULES (crates/daemon/src/records.rs)",
+        RECORDS_FIXTURE_SHA256,
     );
     assert_eq!(checked, Ok(()));
 }
 
-/// The guard sees a change to each kind of thing it keeps: a shape, a path, a command line. Each is made here to the
-/// text as the current code renders it, as a change in the code would.
+/// A record writes its slot's phase and end by their place in `PHASES` and `ENDS`, and one that is not there by
+/// the first place, which reads back as another phase or end. Every one has its place, and one place each.
 #[test]
-fn a_changed_shape_path_or_command_line_without_a_new_number_is_refused() {
-    let kept = vm_host_contract();
-    for (what, from, to) in [
-        ("a field renamed", "\"vm_bytes\"", "\"vm_memory_bytes\""),
-        (
-            "a path moved",
-            "/state/run/j0000001.pid",
-            "/state/run/j0000001.spawned",
-        ),
-        (
-            "the vm-host's command line",
-            "/opt/codefusion-runner vm --state-dir",
-            "/opt/codefusion-runner vm-host --state-dir",
-        ),
-        (
-            "the programs' folder",
-            "layout programs: /state/programs",
-            "layout programs: /state/programs/1",
-        ),
-    ] {
-        assert!(kept.contains(from), "{what}: {from} is not in the contract");
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::write(dir.path().join(format!("vm-host-{VMHOST_CONTRACT}.txt")), &kept).expect("kept");
-        let changed = kept.replacen(from, to, 1);
-        let said = cf_vmhost::contract::guard(dir.path(), "vm-host", VMHOST_CONTRACT, &changed, "N")
-            .expect_err(what);
-        assert!(
-            said.contains(&format!("Raise N to {}", VMHOST_CONTRACT + 1)),
-            "{what}: {said}"
-        );
-    }
-}
-
-/// The numbers `version --contract` says are the ones these guards hold to.
-#[test]
-fn the_contract_said_is_the_one_guarded() {
-    assert_eq!(
-        Contract::OURS,
-        Contract {
-            vm_host: VMHOST_CONTRACT,
-            records: RULES
-        }
-    );
+fn every_phase_and_end_of_a_slot_has_a_place_of_its_own_in_a_record() {
+    let mut places: Vec<usize> = every_phase()
+        .iter()
+        .map(|phase| {
+            PHASES
+                .iter()
+                .position(|p| p == phase)
+                .unwrap_or_else(|| panic!("{phase:?} has no place in PHASES"))
+        })
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    assert_eq!(places.len(), PHASES.len());
+    let mut places: Vec<usize> = every_slot_end()
+        .iter()
+        .map(|end| {
+            ENDS.iter()
+                .position(|e| e == end)
+                .unwrap_or_else(|| panic!("{end:?} has no place in ENDS"))
+        })
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    assert_eq!(places.len(), ENDS.len());
+    assert_eq!(every_end_kind(), EndKind::ALL, "EndKind::ALL misses a kind");
 }

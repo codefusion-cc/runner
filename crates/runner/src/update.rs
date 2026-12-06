@@ -384,16 +384,29 @@ impl Installer {
     /// a copy of it: the copy is the one installed. Answers the version it says, with its contract
     /// (`version --contract`); a program from before the contract fails that, and is asked its version alone.
     pub fn offer(&self, program: &Path, short: &str, what: &str) -> Result<Built, String> {
-        let asked = |args: &[&str]| run_at_most(Command::new(program).args(args), GIT_LIMIT);
+        self.offer_within(program, short, what, GIT_LIMIT)
+    }
+
+    /// [`Installer::offer`], each question to the program for at most `limit`.
+    fn offer_within(
+        &self,
+        program: &Path,
+        short: &str,
+        what: &str,
+        limit: Duration,
+    ) -> Result<Built, String> {
+        let asked = |args: &[&str]| run_within(Command::new(program).args(args), limit);
+        let refused = |failed: Failed| format!("{what} does not run on this host: {}", failed.said());
+        // A build before the contract answers `version --contract` with its usage, at once; only that is asked again.
         let (printed, contract) = match asked(&["version", Contract::OPTION]) {
             Ok(printed) => {
                 let contract = Contract::read(&printed);
                 (printed, contract)
             }
-            Err(_) => (
-                asked(&["version"]).map_err(|error| format!("{what} does not run on this host: {error}"))?,
-                None,
-            ),
+            Err(Failed::Said(said)) if said.starts_with(USAGE_SAID) => {
+                (asked(&["version"]).map_err(refused)?, None)
+            }
+            Err(failed) => return Err(refused(failed)),
         };
         let first = printed.lines().next().unwrap_or_default().trim();
         let version = first
@@ -569,6 +582,30 @@ fn git(checkout: &Path, args: &[&str]) -> Result<String, String> {
 /// program may be one written a moment before (a new program asked its version): see
 /// [`cf_daemon::update::start_new_program`].
 pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<String, String> {
+    run_within(command, limit).map_err(Failed::said)
+}
+
+/// What a build before `version --contract` writes first when asked it: its usage, after its name.
+const USAGE_SAID: &str = "codefusion-runner: usage: ";
+
+/// How a command run by [`run_within`] failed.
+enum Failed {
+    /// It ended by itself, unsuccessfully, saying this (or its exit status when it said nothing).
+    Said(String),
+    /// It did not start, or ran out of time and was ended.
+    NotEnded(String),
+}
+
+impl Failed {
+    fn said(self) -> String {
+        match self {
+            Failed::Said(said) | Failed::NotEnded(said) => said,
+        }
+    }
+}
+
+/// [`run_at_most`], telling a command that ended unsuccessfully from one that did not end by itself.
+fn run_within(command: &mut Command, limit: Duration) -> Result<String, Failed> {
     let mut child = cf_daemon::update::start_new_program(
         command
             .stdin(Stdio::null())
@@ -576,7 +613,7 @@ pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<Stri
             .stderr(Stdio::piped())
             .process_group(0),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| Failed::NotEnded(error.to_string()))?;
     // Read while it runs: a child that writes more than a pipe holds would wait for its reader.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
@@ -599,16 +636,19 @@ pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<Stri
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
-    let status = wait_at_most(&mut child, limit).map_err(|error| error.to_string())?;
+    let status = wait_at_most(&mut child, limit).map_err(|error| Failed::NotEnded(error.to_string()))?;
     let (stdout, stderr) = (
         stdout.join().unwrap_or_default(),
         stderr.join().unwrap_or_default(),
     );
     match status {
         Some(status) if status.success() => Ok(stdout.trim().to_string()),
-        Some(status) if stderr.trim().is_empty() => Err(status.to_string()),
-        Some(_) => Err(cut(stderr.trim(), 300)),
-        None => Err(format!("took longer than {} and was ended", spoken(limit))),
+        Some(status) if stderr.trim().is_empty() => Err(Failed::Said(status.to_string())),
+        Some(_) => Err(Failed::Said(cut(stderr.trim(), 300))),
+        None => Err(Failed::NotEnded(format!(
+            "took longer than {} and was ended",
+            spoken(limit)
+        ))),
     }
 }
 
@@ -719,8 +759,8 @@ mod tests {
             ),
             (
                 format!(
-                    "[ $# -gt 1 ] && {{ echo 'usage: codefusion-runner' >&2; exit 1; }}\necho codefusion-runner \
-                     0.1.0+{SHORT}"
+                    "[ $# -gt 1 ] && {{ echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }}\necho \
+                     codefusion-runner 0.1.0+{SHORT}"
                 ),
                 None,
             ),
@@ -747,15 +787,46 @@ mod tests {
         }
     }
 
-    /// A program that fails both ways is not offered, and says why as before.
+    /// A program that fails `version --contract` other than with the usage, or fails `version` after it, is not
+    /// offered, and says why as before.
     #[test]
     fn a_program_that_fails_its_version_either_way_is_not_offered() {
+        for script in [
+            "echo broken >&2; exit 3",
+            "[ $# -gt 1 ] && { echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }\necho broken >&2; \
+             exit 3",
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (installer, program) = offering(dir.path(), script);
+            let said = installer
+                .offer(&program, SHORT, "the program")
+                .expect_err("refused");
+            assert_eq!(said, "the program does not run on this host: broken", "{script}");
+            assert!(!installer.next().exists());
+        }
+    }
+
+    /// A program that does not answer `version --contract` in time is not asked again: it is not one of a build
+    /// before the contract, which answers at once with its usage, and a second wait would double the first.
+    #[test]
+    fn a_program_that_does_not_answer_in_time_is_asked_once() {
         let dir = tempfile::tempdir().expect("dir");
-        let (installer, program) = offering(dir.path(), "echo broken >&2; exit 3");
+        let asked = dir.path().join("asked");
+        let (installer, program) = offering(
+            dir.path(),
+            &format!("echo \"$*\" >> '{}'\nexec sleep 5", asked.display()),
+        );
         let said = installer
-            .offer(&program, SHORT, "the program")
+            .offer_within(&program, SHORT, "the program", Duration::from_secs(1))
             .expect_err("refused");
-        assert_eq!(said, "the program does not run on this host: broken");
+        assert_eq!(
+            said,
+            "the program does not run on this host: took longer than 1 second and was ended"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&asked).expect("asked"),
+            "version --contract\n"
+        );
         assert!(!installer.next().exists());
     }
 

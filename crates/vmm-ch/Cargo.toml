@@ -21,7 +21,7 @@ sha2.workspace = true
 [dev-dependencies]
 cf-supervisor = { path = "../supervisor" }
 cf-test-program = { path = "../test-program" }
-cf-vmhost = { path = "../vmhost" }
+cf-vmhost = { path = "../vmhost", features = ["guard"] }
 proptest.workspace = true
 tempfile.workspace = true
 

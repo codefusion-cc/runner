@@ -1,16 +1,189 @@
 # What a service and a vm-host of another build share under VMHOST_CONTRACT 1. Written by the daemon's contract_guard; never edited: a change takes a new number.
 job-state full: {"job":"j0000001","pid":4242,"started_at":1700000000,"stage":"running","vm_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"image":"1.2.3","boots":2,"boot_ms":900,"usage":{"memory_bytes":1,"memory_peak_bytes":2,"cpu_usec":3,"disk_bytes":4,"pids":5,"memory_file_bytes":6,"pressure":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"memory_peak_no_cache_bytes":7},"resident_bytes":13,"scratch_bytes":14,"cpu_load":150,"pressure_peak":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"host_cpu":{"some":7,"full":8},"host_cpu_at":15,"host_cpu_peak":{"some":9,"full":10},"disk_read_bytes":16,"disk_written_bytes":17,"oom":{"process":{"pid":10,"name":"cc1","memory_bytes":9},"limit_bytes":11,"largest":[{"pid":10,"name":"cc1","memory_bytes":9},{"pid":12,"name":"cc1","memory_bytes":9}]},"end":{"end":"failed","message":"it failed","summary":{"end":{"kind":"stopped","reason":"timeout"},"exit_code":1,"signal":9,"usage":{"memory_bytes":1,"memory_peak_bytes":2,"cpu_usec":3,"disk_bytes":4,"pids":5,"memory_file_bytes":6,"pressure":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"memory_peak_no_cache_bytes":7},"disk_peak_bytes":18,"oom":{"process":{"pid":10,"name":"cc1","memory_bytes":9},"limit_bytes":11,"largest":[{"pid":10,"name":"cc1","memory_bytes":9},{"pid":12,"name":"cc1","memory_bytes":9}]},"wall_ms":19},"at":1700000100}}
+job-state full field .: struct JobState
+job-state full field .job: str
+job-state full field .pid: u32
+job-state full field .started_at: u64
+job-state full field .stage: Stage::running
+job-state full field .vm_bytes: u64
+job-state full field .limit_bytes: u64
+job-state full field .cpus: u32
+job-state full field .image: str
+job-state full field .boots: u32
+job-state full field .boot_ms: optional
+job-state full field .boot_ms: u64
+job-state full field .usage: optional
+job-state full field .usage: struct Usage
+job-state full field .usage.memory_bytes: u64
+job-state full field .usage.memory_peak_bytes: u64
+job-state full field .usage.cpu_usec: u64
+job-state full field .usage.disk_bytes: u64
+job-state full field .usage.pids: u32
+job-state full field .usage.memory_file_bytes: u64
+job-state full field .usage.pressure: optional
+job-state full field .usage.pressure: struct Pressure
+job-state full field .usage.pressure.memory: struct Psi
+job-state full field .usage.pressure.memory.some: u32
+job-state full field .usage.pressure.memory.full: u32
+job-state full field .usage.pressure.cpu: struct Psi
+job-state full field .usage.pressure.cpu.some: u32
+job-state full field .usage.pressure.cpu.full: u32
+job-state full field .usage.pressure.io: struct Psi
+job-state full field .usage.pressure.io.some: u32
+job-state full field .usage.pressure.io.full: u32
+job-state full field .usage.memory_peak_no_cache_bytes: optional
+job-state full field .usage.memory_peak_no_cache_bytes: u64
+job-state full field .resident_bytes: optional
+job-state full field .resident_bytes: u64
+job-state full field .scratch_bytes: optional
+job-state full field .scratch_bytes: u64
+job-state full field .cpu_load: optional
+job-state full field .cpu_load: u32
+job-state full field .pressure_peak: optional
+job-state full field .pressure_peak: struct Pressure
+job-state full field .pressure_peak.memory: struct Psi
+job-state full field .pressure_peak.memory.some: u32
+job-state full field .pressure_peak.memory.full: u32
+job-state full field .pressure_peak.cpu: struct Psi
+job-state full field .pressure_peak.cpu.some: u32
+job-state full field .pressure_peak.cpu.full: u32
+job-state full field .pressure_peak.io: struct Psi
+job-state full field .pressure_peak.io.some: u32
+job-state full field .pressure_peak.io.full: u32
+job-state full field .host_cpu: optional
+job-state full field .host_cpu: struct Psi
+job-state full field .host_cpu.some: u32
+job-state full field .host_cpu.full: u32
+job-state full field .host_cpu_at: optional
+job-state full field .host_cpu_at: u64
+job-state full field .host_cpu_peak: optional
+job-state full field .host_cpu_peak: struct Psi
+job-state full field .host_cpu_peak.some: u32
+job-state full field .host_cpu_peak.full: u32
+job-state full field .disk_read_bytes: optional
+job-state full field .disk_read_bytes: u64
+job-state full field .disk_written_bytes: optional
+job-state full field .disk_written_bytes: u64
+job-state full field .oom: optional
+job-state full field .oom: struct OomEvent
+job-state full field .oom.process: struct Process
+job-state full field .oom.process.pid: u32
+job-state full field .oom.process.name: str
+job-state full field .oom.process.memory_bytes: u64
+job-state full field .oom.limit_bytes: u64
+job-state full field .oom.largest: seq
+job-state full field .oom.largest[]: struct Process
+job-state full field .oom.largest[].pid: u32
+job-state full field .oom.largest[].name: str
+job-state full field .oom.largest[].memory_bytes: u64
+job-state full field .end: optional
+job-state full field .end: struct Ended
+job-state full field .end.end: End::failed
+job-state full field .end.message: optional
+job-state full field .end.message: str
+job-state full field .end.summary: optional
+job-state full field .end.summary: struct Summary
+job-state full field .end.summary.end: struct GuestEnd
+job-state full field .end.summary.end.kind: GuestEnd::stopped
+job-state full field .end.summary.end.reason: StopReason::timeout
+job-state full field .end.summary.exit_code: optional
+job-state full field .end.summary.exit_code: i32
+job-state full field .end.summary.signal: optional
+job-state full field .end.summary.signal: i32
+job-state full field .end.summary.usage: struct Usage
+job-state full field .end.summary.usage.memory_bytes: u64
+job-state full field .end.summary.usage.memory_peak_bytes: u64
+job-state full field .end.summary.usage.cpu_usec: u64
+job-state full field .end.summary.usage.disk_bytes: u64
+job-state full field .end.summary.usage.pids: u32
+job-state full field .end.summary.usage.memory_file_bytes: u64
+job-state full field .end.summary.usage.pressure: optional
+job-state full field .end.summary.usage.pressure: struct Pressure
+job-state full field .end.summary.usage.pressure.memory: struct Psi
+job-state full field .end.summary.usage.pressure.memory.some: u32
+job-state full field .end.summary.usage.pressure.memory.full: u32
+job-state full field .end.summary.usage.pressure.cpu: struct Psi
+job-state full field .end.summary.usage.pressure.cpu.some: u32
+job-state full field .end.summary.usage.pressure.cpu.full: u32
+job-state full field .end.summary.usage.pressure.io: struct Psi
+job-state full field .end.summary.usage.pressure.io.some: u32
+job-state full field .end.summary.usage.pressure.io.full: u32
+job-state full field .end.summary.usage.memory_peak_no_cache_bytes: optional
+job-state full field .end.summary.usage.memory_peak_no_cache_bytes: u64
+job-state full field .end.summary.disk_peak_bytes: u64
+job-state full field .end.summary.oom: optional
+job-state full field .end.summary.oom: struct OomEvent
+job-state full field .end.summary.oom.process: struct Process
+job-state full field .end.summary.oom.process.pid: u32
+job-state full field .end.summary.oom.process.name: str
+job-state full field .end.summary.oom.process.memory_bytes: u64
+job-state full field .end.summary.oom.limit_bytes: u64
+job-state full field .end.summary.oom.largest: seq
+job-state full field .end.summary.oom.largest[]: struct Process
+job-state full field .end.summary.oom.largest[].pid: u32
+job-state full field .end.summary.oom.largest[].name: str
+job-state full field .end.summary.oom.largest[].memory_bytes: u64
+job-state full field .end.summary.wall_ms: u64
+job-state full field .end.at: u64
 job-state least: {"job":"j0000001","pid":4242,"started_at":1700000000,"stage":"booting","vm_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"image":"1.2.3","boots":1}
 job-state ended least: {"job":"j0000001","pid":4242,"started_at":1700000000,"stage":"ended","vm_bytes":1,"limit_bytes":1,"cpus":1,"image":"1.2.3","boots":1,"end":{"end":"ok","at":1}}
 stages: ["booting","running","stopping","done","killing","ended"]
 ends: ["ok","oom","evicted-memory","evicted-disk","timeout","guest-lost","host-slept","failed","cancelled","boot-failed"]
+guest ends: [{"kind":"exited"},{"kind":"stopped","reason":"cancelled"},{"kind":"stopped","reason":"timeout"},{"kind":"stopped","reason":"evicted-memory"},{"kind":"stopped","reason":"evicted-disk"},{"kind":"stopped","reason":"host-slept"}]
+stop reasons: ["cancelled","timeout","evicted-memory","evicted-disk","host-slept"]
 request: {"cmd":"state"}
+request field .: struct Request
+request field .cmd: str
 request: {"cmd":"stop","reason":"cancelled","grace_ms":30000}
+request field .: struct Request
+request field .cmd: str
+request field .reason: StopReason::cancelled
+request field .grace_ms: u64
 request: {"cmd":"stop","reason":"timeout","grace_ms":30000}
 request: {"cmd":"stop","reason":"evicted-memory","grace_ms":30000}
 request: {"cmd":"stop","reason":"evicted-disk","grace_ms":30000}
 request: {"cmd":"stop","reason":"host-slept","grace_ms":30000}
+job-request full: {"job":"j0000001","host":"host-a","memory_bytes":2147483648,"cpus":2,"scratch_bytes":8589934592,"image":"1.2.3","workload":{"kind":"actions-runner","jit_config":"jit"},"env":[["NAME","value"]],"deadline_s":3600,"docker":true,"trusted":{"allow":{}},"guest":"macos","macos_store":"/store"}
+job-request full field .: struct JobRequest
+job-request full field .job: str
+job-request full field .host: str
+job-request full field .memory_bytes: u64
+job-request full field .cpus: u32
+job-request full field .scratch_bytes: u64
+job-request full field .image: str
+job-request full field .workload: struct Workload
+job-request full field .workload.kind: str
+job-request full field .workload.jit_config: str
+job-request full field .env: seq
+job-request full field .env[]: tuple of 2
+job-request full field .env[].0: str
+job-request full field .env[].1: str
+job-request full field .deadline_s: u64
+job-request full field .docker: bool
+job-request full field .trusted: optional
+job-request full field .trusted: map
+job-request full field .trusted{key}: str
+job-request full field .trusted{}: map
+job-request full field .guest: GuestKind::macos
+job-request full field .macos_store: optional
+job-request full field .macos_store: str
+job-request least: {"job":"j0000001","host":"host-a","memory_bytes":2147483648,"cpus":2,"scratch_bytes":8589934592,"image":"1.2.3","workload":{"kind":"command","argv":["/bin/true"]},"env":[],"deadline_s":3600,"docker":false}
+workload: {"kind":"actions-runner","jit_config":"jit"}
+workload field .: struct Workload
+workload field .kind: str
+workload field .jit_config: str
+workload: {"kind":"command","argv":["/bin/true","x"]}
+workload field .: struct Workload
+workload field .kind: str
+workload field .argv: seq
+workload field .argv[]: str
+guest kinds: ["linux","macos"]
 pid-note full: {"pid":4242,"at":1700000000,"mark":77}
+pid-note full field .: struct Spawned
+pid-note full field .pid: u32
+pid-note full field .at: u64
+pid-note full field .mark: optional
+pid-note full field .mark: u64
 pid-note least: {"pid":4242,"at":1700000000}
 layout run: /state/run
 layout state: /state/run/j0000001.json

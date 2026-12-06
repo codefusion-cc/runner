@@ -557,14 +557,17 @@ and a service of the build after (or the other way round, when a new build is ta
 wrote. What is in so far changes nothing a host does:
 
 - `VMHOST_CONTRACT` (`crates/vmhost/src/contract.rs`) numbers what a service and a vm-host of another build share:
-  the state file, the control socket, the `.pid` note, the folders, the command lines and the programs a vm-host
-  starts. The record's `RULES` numbers the record.
+  the state file, the control socket, the job request on its standard input, the `.pid` note, the folders, the
+  command lines and the programs a vm-host starts. The record's `RULES` numbers the record. A field added that the
+  other side may ignore keeps a number; any other change raises it.
 - `codefusion-runner version --contract` prints both numbers after the version's line. An update reads them from the
   new program and logs whether they are this build's (`shares_contract`). A build from before answers with its usage,
-  which counts as "not the same".
-- Guards: tests write each shared shape, path and command line out and compare it byte for byte with
-  `crates/vmhost/contract/<part>-<number>.txt` and `crates/daemon/contract/records-<rules>.txt`. A change fails them
-  until its number is raised; `CF_CONTRACT_WRITE=1` then writes the new file. Never edit a kept file.
+  which counts as "not the same", and so does any line the reader does not know.
+- Guards: tests write each shared shape with every field, every value of each closed enum, each path and command
+  line out and compare it byte for byte with `crates/vmhost/contract/<part>-<number>.txt` and
+  `crates/daemon/contract/records-<rules>.txt`, whose SHA-256 the code keeps beside the number. A change fails them
+  until its number is raised; `CF_CONTRACT_WRITE=1` then writes the new file, and its hash goes beside the number.
+  Never edit a kept file.
 
 Still missing before an update may restart at once: the switch itself (an argument of `update-to` the console sends
 per machine, and the command's name in what the Runner says it takes); the short wait for promised jobs and booting
