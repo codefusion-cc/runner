@@ -178,9 +178,9 @@ pub enum Chasing {
     Every,
     /// None: the console chooses and names this host for none.
     Nothing,
-    /// Only the jobs of this repository, lowercased, and label set.
+    /// Only the jobs of this repository and label set.
     Only {
-        /// `owner/name`, lowercased: GitHub's names are the same in any case.
+        /// `owner/name`, its ASCII lowercased: GitHub's names are the same in any case.
         repo: String,
         /// The labels, folded as every label set is.
         labels: LabelSet,
@@ -194,7 +194,7 @@ impl Chasing {
             None | Some(Chase::Unreadable(_)) => Chasing::Every,
             Some(Chase::Nothing) => Chasing::Nothing,
             Some(Chase::Group(group)) => Chasing::Only {
-                repo: group.repo.to_lowercase(),
+                repo: group.repo.to_ascii_lowercase(),
                 labels: LabelSet::new(&group.labels),
             },
         }
@@ -743,6 +743,13 @@ mod tests {
         assert!(!chase.allows("org/app", &labels(&["cf-2g"])), "one fewer");
         assert!(!chase.allows("org/shop", &held), "another repository");
         assert!(!chase.allows("org/app-x", &held), "a longer name");
+        // Folded as GitHub's names are compared everywhere here: ASCII letters only.
+        let chase = named("Org/Äpp", &["cf-2g"]);
+        assert!(chase.allows("Org/Äpp", &labels(&["cf-2g"])), "the same name");
+        assert!(
+            chase.allows("ORG/Äpp", &labels(&["cf-2g"])),
+            "another case of its ASCII"
+        );
     }
 
     #[test]
