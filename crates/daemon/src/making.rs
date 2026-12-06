@@ -6,9 +6,10 @@
 //! other size starts until it does: the budget holds them back ([`cf_budget::Budget::make_room`]) and puts it first
 //! in line. Its scale set keeps offering a place in line while GitHub has taken the job back, so that GitHub hands
 //! it here again. A size whose polls have found no room for long is offered that place before any of its jobs is
-//! assigned, since none would be otherwise. Both only for a scale set no headless host serves (see below). Room is made for one size at a time, for as long as a job that waits
-//! holds the host at most ([`cf_budget::Settings::hold_wait`], 2 minutes unless set): room made longer left memory
-//! idle while jobs of other sizes waited. A size passed that way for [`PASSED_LIMIT`], whichever of its jobs waited,
+//! assigned, since none would be otherwise. Both only for a scale set no headless host serves (see below). Room is
+//! made for one size at a time, for as long as a job that waits holds the host at most
+//! ([`cf_budget::Settings::hold_wait`], 2 minutes unless set): room made longer left memory idle while jobs of other
+//! sizes waited. A size passed that way for [`PASSED_LIMIT`], whichever of its jobs waited,
 //! has room made again until one starts, for [`MAKE_ROOM_LIMIT`] at most, so that no size starves. A size the empty
 //! Mac cannot run is never offered a place.
 //!
