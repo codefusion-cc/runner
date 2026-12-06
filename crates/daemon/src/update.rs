@@ -411,7 +411,8 @@ mod tests {
 
     /// A new program written by this process, as a download or a copy is, and started at once while other threads
     /// start processes (the service starts vm-hosts while an update is fetched): it starts. Without the starts made
-    /// again, Linux refuses some of them with "Text file busy".
+    /// again, Linux refuses some of them with "Text file busy". Linux only: macOS never refuses them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_program_written_here_a_moment_ago_starts_while_other_threads_start_processes() {
         use std::os::unix::fs::PermissionsExt as _;

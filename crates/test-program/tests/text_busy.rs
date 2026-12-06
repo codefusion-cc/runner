@@ -2,14 +2,17 @@
 //! the test start meanwhile. Written with `std::fs::write` instead, Linux refuses some of these starts with "Text
 //! file busy" (main's CI, 2026-12-05); macOS never does.
 
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use cf_test_program::{Spawners, program, text_busy};
+use cf_test_program::program;
 
-const ROUNDS: usize = 200;
-
+/// Linux only: macOS never refuses these starts, and there the rounds would only take time.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_program_put_in_place_starts_while_other_threads_start_processes() {
+    use cf_test_program::{Spawners, text_busy};
+    use std::process::Stdio;
+    const ROUNDS: usize = 200;
     let folder = tempfile::tempdir().expect("a folder");
     let _others = Spawners::start(3);
     let mut refused = Vec::new();
