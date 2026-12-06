@@ -344,13 +344,22 @@ const BUSY_PAUSE: Duration = Duration::from_millis(10);
 /// that doubles from 10 ms, at most [`BUSY_STARTS`] times in all (0.3 s of pauses); any other error is answered at
 /// once.
 pub fn start_new_program(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-    let mut pause = BUSY_PAUSE;
+    again_while_busy(|| command.spawn(), std::thread::sleep)
+}
+
+/// `start` made again while it is "Text file busy", with `pause` between: [`start_new_program`] with its starts and
+/// its pauses seen.
+fn again_while_busy<T>(
+    mut start: impl FnMut() -> std::io::Result<T>,
+    mut pause: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    let mut wait = BUSY_PAUSE;
     let mut tries = 1;
     loop {
-        match command.spawn() {
+        match start() {
             Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && tries < BUSY_STARTS => {
-                std::thread::sleep(pause);
-                pause *= 2;
+                pause(wait);
+                wait *= 2;
                 tries += 1;
             }
             started => return started,
@@ -423,66 +432,133 @@ mod tests {
         }
     }
 
+    /// The pauses between the starts of a program that stays busy: 10 ms, doubled each time, 0.31 s in all.
+    fn busy_pauses() -> Vec<Duration> {
+        [10, 20, 40, 80, 160].map(Duration::from_millis).to_vec()
+    }
+
+    /// A start that is busy some times is made again after each, and one busy every time gives up after the last.
+    #[test]
+    fn a_busy_start_is_made_again_with_pauses_that_double_and_at_most_six_times() {
+        let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        for busy_times in 0..=BUSY_STARTS {
+            let (mut starts, mut pauses) = (0, Vec::new());
+            let started = again_while_busy(
+                || {
+                    starts += 1;
+                    if starts <= busy_times {
+                        Err(busy())
+                    } else {
+                        Ok(starts)
+                    }
+                },
+                |pause| pauses.push(pause),
+            );
+            if busy_times < BUSY_STARTS {
+                assert_eq!(started.ok(), Some(busy_times + 1), "busy {busy_times} times");
+            } else {
+                assert_eq!(
+                    started.expect_err("busy every time").raw_os_error(),
+                    Some(libc::ETXTBSY)
+                );
+            }
+            assert_eq!(
+                starts,
+                (busy_times + 1).min(BUSY_STARTS),
+                "busy {busy_times} times"
+            );
+            assert_eq!(pauses, busy_pauses()[..pauses.len()], "busy {busy_times} times");
+            assert_eq!(pauses.len() as u32, starts - 1, "busy {busy_times} times");
+        }
+    }
+
     /// A program that cannot start for another reason is answered at once, not tried again.
     #[test]
     fn a_program_that_is_missing_or_not_runnable_is_an_error_at_once() {
         let folder = tempfile::tempdir().expect("a folder");
-        let began = std::time::Instant::now();
-        let missing = start_new_program(&mut std::process::Command::new(folder.path().join("missing")));
-        assert_eq!(missing.expect_err("missing").kind(), std::io::ErrorKind::NotFound);
         let text = folder.path().join("text");
         std::fs::write(&text, "#!/bin/sh\n").expect("written");
-        let refused = start_new_program(&mut std::process::Command::new(&text));
-        assert_eq!(
-            refused.expect_err("not runnable").kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert!(
-            began.elapsed() < Duration::from_millis(300),
-            "{:?}",
-            began.elapsed()
-        );
+        for (path, kind) in [
+            (folder.path().join("missing"), std::io::ErrorKind::NotFound),
+            (text, std::io::ErrorKind::PermissionDenied),
+        ] {
+            let (mut starts, mut pauses) = (0, Vec::new());
+            let mut command = std::process::Command::new(&path);
+            let started = again_while_busy(
+                || {
+                    starts += 1;
+                    command.spawn()
+                },
+                |pause| pauses.push(pause),
+            );
+            assert_eq!(
+                started.expect_err("not started").kind(),
+                kind,
+                "{}",
+                path.display()
+            );
+            assert_eq!((starts, pauses), (1, Vec::new()), "{}", path.display());
+        }
     }
 
-    /// The race made sure: the program is held open for writing (here by this process itself) until 50 ms have
-    /// passed. Linux only: macOS starts a program held open for writing.
+    /// The race made sure: the program is held open for writing (here by this process itself) until the first pause,
+    /// and the same command, its output piped, starts once it is closed. Held open for good, it is refused after the
+    /// last start. Linux only: macOS starts a program held open for writing.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_program_held_open_for_writing_a_moment_starts_once_it_is_closed() {
+    fn a_program_held_open_for_writing_starts_once_it_is_closed() {
         use std::os::unix::fs::PermissionsExt as _;
         let folder = tempfile::tempdir().expect("a folder");
         let path = folder.path().join("program");
-        let mut held = std::fs::File::create(&path).expect("created");
-        std::io::Write::write_all(&mut held, b"#!/bin/sh\nexit 7\n").expect("written");
+        let mut held = Some(std::fs::File::create(&path).expect("created"));
+        std::io::Write::write_all(
+            held.as_mut().expect("held"),
+            b"#!/bin/sh\necho said >&2\nexit 7\n",
+        )
+        .expect("written");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("runnable");
-        let refused = std::process::Command::new(&path).spawn();
-        assert!(cf_test_program::text_busy(&refused), "{refused:?}");
-        let closing = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            drop(held);
-        });
-        let status = start_new_program(&mut std::process::Command::new(&path))
+        let mut command = std::process::Command::new(&path);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let mut starts = 0;
+        let started = again_while_busy(
+            || {
+                starts += 1;
+                command.spawn()
+            },
+            |pause| {
+                // A process another test thread started may hold it a moment longer: the pauses wait that out.
+                held = None;
+                std::thread::sleep(pause);
+            },
+        );
+        let output = started
             .expect("it starts once closed")
-            .wait()
+            .wait_with_output()
             .expect("it ends");
-        assert_eq!(status.code(), Some(7));
-        closing.join().expect("closed");
+        assert!(starts >= 2, "the first start was refused: {starts}");
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stderr, b"said\n");
 
-        // Held open for good, it is refused after the last try, within the pauses and the starts.
-        let held = std::fs::OpenOptions::new()
+        let _held = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .expect("open");
-        let began = std::time::Instant::now();
-        let refused = start_new_program(&mut std::process::Command::new(&path));
-        assert!(cf_test_program::text_busy(&refused), "{refused:?}");
-        assert!(
-            began.elapsed() >= Duration::from_millis(310),
-            "{:?}",
-            began.elapsed()
+        let (mut starts, mut pauses) = (0, Vec::new());
+        let refused = again_while_busy(
+            || {
+                starts += 1;
+                std::process::Command::new(&path).spawn()
+            },
+            |pause| pauses.push(pause),
         );
-        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
-        drop(held);
+        assert!(cf_test_program::text_busy(&refused), "{refused:?}");
+        assert_eq!((starts, pauses), (BUSY_STARTS, busy_pauses()));
+        assert!(cf_test_program::text_busy(&start_new_program(
+            &mut std::process::Command::new(&path)
+        )));
     }
 
     fn pending(from: &str, to: &str, starts: u32) -> Pending {
