@@ -19,7 +19,9 @@ use cf_console_client::{
     WaitingJob,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
-use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
+use cf_scaleset::{
+    Backoff, MessageSession, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise,
+};
 use cf_workflows::{LabelSet, TRUSTED_LABEL, self_hosted_with};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -3878,13 +3880,37 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
     };
     let (first, longest, healthy) = shared.config.backoff;
     let session_stop = stop.clone();
+    // A session whose close failed (the console's limit, a network gone) is still open at GitHub, which opens no other
+    // for the scale set until it drops that one by itself: it is closed before the next one opens.
+    let unclosed: Arc<Mutex<Option<MessageSession>>> = Arc::default();
     supervise(
         stop,
         Backoff::new(first, longest, healthy),
         || {
             let (shared, client, state, bell) = (shared.clone(), client.clone(), state.clone(), bell.clone());
             let (name, labels, repo, stop) = (name.clone(), labels.clone(), repo.clone(), session_stop.clone());
+            let unclosed = unclosed.clone();
             async move {
+                let leftover = unclosed.lock().expect("unclosed").take();
+                if let Some(old) = leftover {
+                    match old.close().await {
+                        Ok(()) | Err(cf_scaleset::Error::SessionLost(_)) => {
+                            tracing::info!(set = %name, "the session that could not be closed before is closed");
+                        }
+                        // GitHub would refuse the next session while this one is open: closing it is tried again
+                        // after the wait.
+                        Err(error) if error.is_transient() => {
+                            *unclosed.lock().expect("unclosed") = Some(old);
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            tracing::info!(
+                                set = %name, %error,
+                                "the session of before could not be closed; it expires by itself"
+                            );
+                        }
+                    }
+                }
                 let set = client.ensure_scale_set(&name, &labels).await?;
                 state.lock().expect("set").id = set.id;
                 tracing::info!(
@@ -3965,7 +3991,11 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                 match session.close().await {
                     Ok(()) => tracing::info!(set = %name, "the session is closed"),
                     Err(error) => {
-                        tracing::info!(set = %name, %error, "the session could not be closed; it expires by itself");
+                        tracing::info!(
+                            set = %name, %error,
+                            "the session could not be closed; that is tried again before the next one opens"
+                        );
+                        *unclosed.lock().expect("unclosed") = Some(session);
                     }
                 }
                 listened
