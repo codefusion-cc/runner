@@ -1394,7 +1394,7 @@ enum Step {
 }
 
 fn step() -> impl Strategy<Value = Step> {
-    let size = prop::sample::select(vec![Size::G2, Size::G4, Size::G6]);
+    let size = prop::sample::select(vec![Size::G2, Size::G4, Size::G6, Size::G8]);
     prop_oneof![
         4 => (1u64..240).prop_map(Step::Pass),
         3 => size.clone().prop_map(Step::Assign),
@@ -1522,6 +1522,12 @@ proptest! {
         runtime().block_on(async {
             let mut pool = Driven::new(gcp_settings(), Reach::Pool);
             let mut alone = Driven::new(gcp_settings(), Reach::Alone);
+            // Two cf-4g machines running, so that larger jobs wait and room is made for them.
+            for driven in [&mut pool, &mut alone] {
+                for _ in 0..2 {
+                    driven.w.running_sized(Size::G4).await;
+                }
+            }
             for (at, step) in steps.iter().enumerate() {
                 let (seen_pool, seen_alone) = (pool.apply(step).await, alone.apply(step).await);
                 prop_assert_eq!(seen_pool, seen_alone, "step {}: {:?}", at, step);
@@ -1544,6 +1550,13 @@ proptest! {
                     named = *size;
                 }
                 let seen = mac.apply(step).await;
+                // Once GitHub took every job back, a Mac holds no size back to win one again.
+                if mac.waiting.is_empty() && named.is_none() {
+                    prop_assert!(
+                        !seen.rooms.contains(&Some("making-room")),
+                        "step {}: {:?}: {:?}", at, step, seen.rooms
+                    );
+                }
                 for (size, (offered, place)) in Size::ALL.into_iter().zip(seen.offers) {
                     if place {
                         prop_assert_eq!(named, Some(size), "step {}: {:?}", at, step);
