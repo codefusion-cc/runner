@@ -995,11 +995,14 @@ proptest! {
         // or more goes wherever it is. The longer piece is always one of these.
         let least = secret.len().div_ceil(2).clamp(4, 6);
         let (one, two) = out.log.split_once('\n').expect("two lines");
+        // Nothing of the piece stays: what is left beside it is what was there before or after it, or part of that.
         if first.len() >= least {
-            prop_assert!(!one.ends_with(first), "{first:?} of {secret:?} in {:?}", out.log);
+            let left = one.strip_suffix(REMOVED);
+            prop_assert!(left.is_some_and(|left| before.starts_with(left)), "{first:?} of {secret:?} in {:?}", out.log);
         }
         if second.len() >= least {
-            prop_assert!(!two.starts_with(second), "{second:?} of {secret:?} in {:?}", out.log);
+            let left = two.strip_prefix(REMOVED);
+            prop_assert!(left.is_some_and(|left| after.ends_with(left)), "{second:?} of {secret:?} in {:?}", out.log);
         }
     }
 
@@ -1215,11 +1218,14 @@ proptest! {
         crlf in any::<bool>(),
         whole in any::<bool>(),
     ) {
-        let mut cut = cut % secret.len();
+        // A cut on a character, neither at the start nor at the end.
+        let mut cut = 1 + cut % (secret.len() - 1);
         while !secret.is_char_boundary(cut) {
             cut -= 1;
         }
-        prop_assume!(cut > 0);
+        if cut == 0 {
+            cut = secret.chars().next().map_or(1, char::len_utf8);
+        }
         let (first, second) = secret.split_at(cut);
         let line_end = if crlf { "\r\n" } else { "\n" };
         // Not whole: the window starts inside the first line, which is dropped, and the second is its first.
@@ -1229,12 +1235,15 @@ proptest! {
         let got: Vec<&str> = out.log.split('\n').collect();
         prop_assert_eq!(got.len(), if whole { 2 } else { 1 }, "{:?}", out.log);
         prop_assert!(!out.log.replace('\n', "").contains(secret.as_str()), "{secret:?} in {:?}", out.log);
+        let blank = [' ', '\t'];
+        // Nothing of the piece stays: what is left beside it is what was there before or after it, or part of that.
         if whole && first.len() >= least {
-            prop_assert!(got[0].trim_end_matches([' ', '\t']).ends_with(REMOVED), "{first:?} of {secret:?} in {:?}", out.log);
+            let left = got[0].trim_end_matches(blank).strip_suffix(REMOVED);
+            prop_assert!(left.is_some_and(|left| before.starts_with(left)), "{first:?} of {secret:?} in {:?}", out.log);
         }
         if second.len() >= least {
-            let line = got[got.len() - 1];
-            prop_assert!(line.trim_start_matches([' ', '\t']).starts_with(REMOVED), "{second:?} of {secret:?} in {:?}", out.log);
+            let left = got[got.len() - 1].trim_start_matches(blank).strip_prefix(REMOVED);
+            prop_assert!(left.is_some_and(|left| after.ends_with(left)), "{second:?} of {secret:?} in {:?}", out.log);
         }
     }
 
@@ -1250,7 +1259,8 @@ proptest! {
         at_end in any::<bool>(),
     ) {
         let least = |n: usize| n.div_ceil(2).clamp(4, 6);
-        let length = |n: usize| least(n) + length % (n.min(8) - least(n));
+        let pick = length;
+        let length = |n: usize| least(n) + pick % (n.min(8) - least(n));
         let piece = match form {
             0..=2 => {
                 let quoted = match form {
@@ -1259,9 +1269,15 @@ proptest! {
                     _ => format!("{secret:?}"),
                 };
                 let written = &quoted[1..quoted.len() - 1];
-                let (n, k) = (written.len(), length(written.len()));
-                let at = if at_end { k } else { n - k };
-                prop_assume!(written.is_char_boundary(at));
+                let n = written.len();
+                // Text is cut on a character: the lengths that do so.
+                let on_character: Vec<usize> = (least(n)..n.min(8))
+                    .filter(|&k| written.is_char_boundary(if at_end { k } else { n - k }))
+                    .collect();
+                // None: a piece of this form at a line's edge is 8 bytes or more, and goes wherever it is.
+                let Some(&k) = on_character.get(pick % on_character.len().max(1)) else {
+                    return Ok(());
+                };
                 if at_end { written[..k].to_string() } else { written[n - k..].to_string() }
             }
             3 => {
