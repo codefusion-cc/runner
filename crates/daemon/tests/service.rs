@@ -9691,11 +9691,14 @@ async fn log_tail_answers_the_newest_lines_without_the_runners_secrets_and_logs_
     let probe = rig
         .console
         .queue_command("log-tail", Some(json!({"lines": 3, "contains": "PROBE-7f3a"})));
+    // What the Runner keeps for the console between reports, read after each: it goes once the console has it.
+    let mut results = String::new();
     {
         // The Runner logs to that log while it does the commands, as the service does.
         let _logged = tracing::subscriber::set_default(cf_daemon::Lines::new(&log, cf_daemon::ROLL_AT));
         for _ in 0..4 {
             rig.service.report().await;
+            results += &std::fs::read_to_string(rig.folder.path().join("results.json")).unwrap_or_default();
         }
     }
     let heard = &results_of(&rig.console, &tail)[0];
@@ -9719,6 +9722,21 @@ async fn log_tail_answers_the_newest_lines_without_the_runners_secrets_and_logs_
     // The log grew by what the Runner says of the commands, and by nothing of what they asked or answered.
     let after = std::fs::read_to_string(&log).expect("log");
     let grown = after.strip_prefix(&written).expect("the log was only added to");
+    // What it says of them is there: a log that got none of the Runner's lines would show nothing it should not.
+    for id in [&tail, &probe] {
+        assert!(
+            grown.contains(&format!("a command of the console id={id} kind=log-tail\n")),
+            "{grown}"
+        );
+    }
+    assert!(
+        grown.contains(&format!("a result for the console id={tail} ok=true 3 lines\n")),
+        "{grown}"
+    );
+    assert!(
+        grown.contains(&format!("a result for the console id={probe} ok=true 0 lines\n")),
+        "{grown}"
+    );
     for never in [
         "PROBE-7f3a",
         "10:00:0",
@@ -9726,6 +9744,40 @@ async fn log_tail_answers_the_newest_lines_without_the_runners_secrets_and_logs_
         cf_daemon::log_tail::REMOVED,
     ] {
         assert!(!grown.contains(never), "{never:?} in {grown}");
+    }
+    // Neither held value, nor a half of one, reaches anything the Runner says or keeps: the reports, the results it
+    // keeps for the console, the status it writes for the owner, its log, a panic's message.
+    let status =
+        std::fs::read_to_string(cf_daemon::holds::status_file(rig.folder.path())).expect("status.json");
+    let reports = serde_json::to_string(&rig.console.reports()).expect("reports");
+    assert!(
+        reports.contains("[removed] by mistake"),
+        "the answer went in a report"
+    );
+    assert!(results.contains("[removed] by mistake"), "the answer was kept");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::hint::black_box(Err::<(), _>(rig.token.clone())).expect("the token");
+    }))
+    .expect_err("a panic");
+    let panicked = panicked.downcast_ref::<String>().expect("a message").clone();
+    assert_eq!(panicked, "the token: Secret(..)");
+    for (said, text) in [
+        ("a report", &reports),
+        ("results.json", &results),
+        ("status.json", &status),
+        ("the log", &after),
+        ("a panic", &panicked),
+    ] {
+        for value in [token.as_str(), jit.as_str(), t1, t2, j1, j2] {
+            let seen = text.matches(value).count();
+            // The halves are in the lines written before, as the test wrote them, and only there.
+            let before = if said == "the log" {
+                written.matches(value).count()
+            } else {
+                0
+            };
+            assert_eq!(seen, before, "{said} has {value}");
+        }
     }
 }
 
