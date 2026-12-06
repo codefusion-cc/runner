@@ -109,6 +109,9 @@ build {
       "sudo chmod 600 /etc/kcpassword && sudo chown root:wheel /etc/kcpassword",
       "sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser runner",
       "sudo -u runner defaults -currentHost write com.apple.screensaver idleTime 0",
+      # No App Nap: a windowless browser in the job must not have its timers and frames throttled.
+      "sudo -u runner -H defaults write NSGlobalDomain NSAppSleepDisabled -bool YES",
+      "sudo -u runner -H defaults read NSGlobalDomain NSAppSleepDisabled | grep -qx 1",
       "echo 'runner ALL=(root) NOPASSWD: /sbin/shutdown -h now' > /tmp/runner-shutdown",
       "sudo install -m 0440 -o root -g wheel /tmp/runner-shutdown /etc/sudoers.d/runner-shutdown && rm /tmp/runner-shutdown",
       # Stage 1 left its own file 0644, which sudo takes but visudo -c refuses; it is removed at the end.
