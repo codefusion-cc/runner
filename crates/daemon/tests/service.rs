@@ -1432,6 +1432,52 @@ async fn a_scale_set_no_workflow_asks_for_any_more_is_closed_and_deleted() {
     assert_eq!(rig.github.scale_sets().len(), 0, "deleted at GitHub");
 }
 
+// A listener that fails while the console refuses every session call for its limit cannot close its session: GitHub
+// keeps it, and refuses another for the scale set while it does. The session is closed before the next one opens, so
+// the scale set is served again once the console takes calls, not once GitHub drops the old session by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_whose_close_the_console_refused_is_closed_before_the_next_opens() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let set = rig.github.scale_sets()[0].id;
+    let opens = format!("POST /svc/_apis/runtime/runnerscalesets/{set}/sessions");
+    let closes = format!("DELETE /svc/_apis/runtime/runnerscalesets/{set}/sessions/");
+    assert_eq!(rig.github.count(&opens), 1);
+    rig.console.scaleset_answer(Some(
+        Reply::status_json(
+            429,
+            &json!({"error": "Too many calls in five minutes", "code": "rate_limited"}),
+        )
+        .with_header("retry-after", "3"),
+    ));
+    // The token runs out: the refresh is refused, the listener fails, and so does its close.
+    rig.github.expire_session_token(set);
+    until("the listener to fail", || {
+        rig.service.sets().iter().any(|s| s.error.is_some())
+    })
+    .await;
+    assert!(
+        rig.github.scale_sets()[0].has_session,
+        "the session is still open at GitHub"
+    );
+    // The tries after the console's wait meet the same refusal; nothing reaches GitHub meanwhile.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(rig.github.count(&closes), 0);
+    assert_eq!(rig.github.count(&opens), 1);
+    rig.console.scaleset_answer(None);
+    rig.job_running().await;
+    assert_eq!(rig.github.count(&closes), 1, "the old session was closed");
+    assert_eq!(
+        rig.github.count(&opens),
+        2,
+        "and the next opened at the first try"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_repositories_that_ask_for_the_same_labels_each_get_their_jobs() {
     const OTHER: &str = "org/other";
