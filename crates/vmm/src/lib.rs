@@ -163,8 +163,8 @@ pub trait Vm: Send + Sync {
     }
 
     /// What the machine read from and wrote to the host's disks since it started: its disk images, through the
-    /// page cache, the sum of `/proc/<pid>/io` over its cgroup on Linux. `None` once it ended, and where the host
-    /// keeps no such account, as on a Mac.
+    /// page cache, the sum of `/proc/<pid>/io` over its cgroup on Linux. `None` once it ended, when its monitor's
+    /// own cannot be read, and where the host keeps no such account, as on a Mac.
     fn disk_io(&self) -> Option<DiskIo> {
         None
     }

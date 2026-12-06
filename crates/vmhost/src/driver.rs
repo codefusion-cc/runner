@@ -461,11 +461,13 @@ fn run_in(
                     host_cpu_peak = host_cpu
                         .map(|now| host_cpu_peak.map_or(now, |peak| peak.max(now)))
                         .or(host_cpu_peak);
-                    host_io_peak = vm
-                        .as_ref()
-                        .and_then(|_| vmm.host_io_pressure())
-                        .map(|now| host_io_peak.map_or(now, |peak| peak.max(now)))
-                        .or(host_io_peak);
+                    // The host's disk wait counts while the job's machine is up, as its CPU wait does: not at the
+                    // publish after a stop, nor once the machine ended by itself.
+                    if vm.as_ref().is_some_and(|vm| vm.wait(Duration::ZERO).is_none())
+                        && let Some(now) = vmm.host_io_pressure()
+                    {
+                        host_io_peak = Some(host_io_peak.map_or(now, |peak| peak.max(now)));
+                    }
                     if let Some(vm) = &vm {
                         disk.look(vm.as_ref());
                     }

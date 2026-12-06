@@ -1425,6 +1425,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             ran_job,
             disk_read_bytes = ended.and_then(|e| e.disk_read_bytes),
             disk_written_bytes = ended.and_then(|e| e.disk_written_bytes),
+            host_io_peak = ?ended.and_then(|e| e.host_io_peak),
             "machine gone"
         );
         self.roster.remove(&runner);

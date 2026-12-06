@@ -247,6 +247,7 @@ async fn a_jobs_load_and_stalls_show_while_it_runs_and_its_worst_stalls_at_its_e
     pass(&w.m, 1);
     // The counts at the end are the job's, not the first look's.
     w.parts.vms.disk(&job, 5 * GIB, 3 * GIB);
+    w.parts.vms.host_io(&job, psi(9900, 6150));
     w.parts.vms.end(&job, End::Ok);
     w.github(EventKind::Completed, &runner, "succeeded");
     pass(&w.m, 2);
@@ -278,7 +279,7 @@ async fn a_jobs_load_and_stalls_show_while_it_runs_and_its_worst_stalls_at_its_e
     assert_eq!(gone.len(), 1, "{gone:?}");
     assert!(
         gone[0].ends_with(&format!(
-            "disk_read_bytes={} disk_written_bytes={}",
+            "disk_read_bytes={} disk_written_bytes={} host_io_peak=Some(Psi {{ some: 9900, full: 6150 }})",
             5 * GIB,
             3 * GIB
         )),

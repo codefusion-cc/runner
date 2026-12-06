@@ -71,20 +71,35 @@ pub fn resident(current: u64, stat: &str) -> u64 {
     current.saturating_sub(file.saturating_sub(shared))
 }
 
-/// What a machine read from and wrote to the disks: the sum of the `/proc/<pid>/io` of its processes that could be
-/// read. The monitor's are what count; pasta's are not this user's to read, and it touches no disk. `None` when not
-/// one of them could be read.
-pub fn disk_io(files: impl IntoIterator<Item = impl AsRef<str>>) -> Option<cf_vmm::DiskIo> {
-    files
-        .into_iter()
-        .filter_map(|text| {
-            let text = text.as_ref();
-            Some(cf_vmm::DiskIo {
-                read_bytes: counter(text, "read_bytes:")?,
-                written_bytes: counter(text, "write_bytes:")?,
-            })
+/// What a machine read from and wrote to the disks: its monitor's `/proc/<pid>/io`, which carries the disk images'
+/// bytes, and those of its other processes that could be read (the sandbox's few KB; pasta's are not this user's to
+/// read, and it touches no disk). `None` when the monitor's own could not be read: the rest alone would read as a
+/// machine that touched almost nothing.
+pub fn disk_io(
+    monitor: Option<&str>,
+    others: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Option<cf_vmm::DiskIo> {
+    let of = |text: &str| {
+        Some(cf_vmm::DiskIo {
+            read_bytes: counter(text, "read_bytes:")?,
+            written_bytes: counter(text, "write_bytes:")?,
         })
-        .reduce(cf_vmm::DiskIo::plus)
+    };
+    let monitor = of(monitor?)?;
+    Some(
+        others
+            .into_iter()
+            .filter_map(|text| of(text.as_ref()))
+            .fold(monitor, cf_vmm::DiskIo::plus),
+    )
+}
+
+/// The name the kernel keeps for a process that runs `program`, as its `/proc/<pid>/comm` says it without the line's
+/// end: the file's name, cut to 15 bytes.
+pub fn comm_of(program: &std::path::Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = program.file_name().map_or(&[][..], |name| name.as_bytes());
+    name[..name.len().min(15)].to_vec()
 }
 
 /// The controllers a cgroup's children must have for machines: memory and pids always, cpuset where the delegation
@@ -505,14 +520,22 @@ mod linux {
             cf_host_linux::parse::psi(&fs::read_to_string(self.path.join("cpu.pressure")).ok()?).ok()
         }
 
-        /// What its processes read from and wrote to the disks ([`super::disk_io`]).
-        pub fn disk_io(&self) -> Option<cf_vmm::DiskIo> {
+        /// What its processes read from and wrote to the disks ([`super::disk_io`]), the one named `monitor`
+        /// ([`super::comm_of`]) its monitor.
+        pub fn disk_io(&self, monitor: &[u8]) -> Option<cf_vmm::DiskIo> {
             let pids = fs::read_to_string(self.path.join("cgroup.procs")).ok()?;
-            super::disk_io(
-                pids.lines().filter_map(|pid| {
-                    fs::read_to_string(Path::new("/proc").join(pid.trim()).join("io")).ok()
-                }),
-            )
+            let (mut monitors, mut others) = (None, Vec::new());
+            for pid in pids.lines() {
+                let proc = Path::new("/proc").join(pid.trim());
+                let io = fs::read_to_string(proc.join("io")).ok();
+                let comm = fs::read(proc.join("comm")).unwrap_or_default();
+                if monitors.is_none() && comm.strip_suffix(b"\n").unwrap_or(&comm) == monitor {
+                    monitors = Some(io);
+                } else {
+                    others.extend(io);
+                }
+            }
+            super::disk_io(monitors.flatten().as_deref(), others)
         }
 
         /// The most memory it held since it was made, `memory.peak` (kernel 5.19 and later).
@@ -573,16 +596,16 @@ mod tests {
     #[test]
     fn a_machines_disk_bytes_are_its_processes_storage_bytes_added_up() {
         let monitor = proc_io(289_129_984, 4_573_347_840);
-        let helper = proc_io(4096, 0);
+        let sandbox = proc_io(4096, 0);
         assert_eq!(
-            disk_io([monitor.as_str(), helper.as_str()]),
+            disk_io(Some(monitor.as_str()), [sandbox.as_str()]),
             Some(DiskIo {
                 read_bytes: 289_129_984 + 4096,
                 written_bytes: 4_573_347_840,
             })
         );
         assert_eq!(
-            disk_io([monitor.as_str()]),
+            disk_io(Some(monitor.as_str()), [""; 0]),
             Some(DiskIo {
                 read_bytes: 289_129_984,
                 written_bytes: 4_573_347_840,
@@ -592,8 +615,9 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_cannot_be_read_counts_nothing_and_none_read_is_none() {
+    fn a_monitor_that_cannot_be_read_is_none_and_a_helper_that_cannot_counts_nothing() {
         let monitor = proc_io(1 << 30, 2 << 30);
+        let sandbox = proc_io(8192, 4096);
         let expected = Some(DiskIo {
             read_bytes: 1 << 30,
             written_bytes: 2 << 30,
@@ -605,19 +629,42 @@ mod tests {
             "read_bytes: -1\nwrite_bytes: 2\n",
             "read_bytes 5\nwrite_bytes 6\n",
         ] {
-            assert_eq!(disk_io([broken, monitor.as_str()]), expected, "{broken:?}");
-            assert_eq!(disk_io([broken]), None, "{broken:?}");
+            assert_eq!(disk_io(Some(monitor.as_str()), [broken]), expected, "{broken:?}");
+            assert_eq!(
+                disk_io(Some(broken), [sandbox.as_str()]),
+                None,
+                "{broken:?}: the sandbox's few KB are not the machine's bytes"
+            );
         }
-        assert_eq!(disk_io([""; 0]), None);
+        assert_eq!(
+            disk_io(None, [sandbox.as_str()]),
+            None,
+            "a monitor this user may not read, or none in the cgroup, is no count, not the sandbox's"
+        );
         let full = format!("read_bytes: {}\nwrite_bytes: {}\n", u64::MAX, u64::MAX);
         assert_eq!(
-            disk_io([full.as_str(), monitor.as_str()]),
+            disk_io(Some(full.as_str()), [monitor.as_str()]),
             Some(DiskIo {
                 read_bytes: u64::MAX,
                 written_bytes: u64::MAX,
             }),
             "a sum past what a number holds stays at the most"
         );
+    }
+
+    #[test]
+    fn a_monitor_is_known_by_its_programs_name_as_the_kernel_cuts_it() {
+        use std::path::Path;
+        assert_eq!(comm_of(Path::new("/opt/ch/cloud-hypervisor")), b"cloud-hyperviso");
+        assert_eq!(
+            comm_of(Path::new("/opt/ch/cloud-hypervisor-static")),
+            b"cloud-hyperviso"
+        );
+        assert_eq!(comm_of(Path::new("/opt/ch/ch")), b"ch");
+        assert_eq!(comm_of(Path::new("/opt/ch/123456789012345")), b"123456789012345");
+        assert_eq!(comm_of(Path::new("/")), b"");
+        // A cut inside a character, as the kernel makes it.
+        assert_eq!(comm_of(Path::new("/opt/ééééééééé")), &"éééééééé".as_bytes()[..15]);
     }
 
     #[test]

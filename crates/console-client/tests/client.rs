@@ -1107,6 +1107,85 @@ fn the_disk_figures_are_left_out_when_unknown_and_a_report_without_them_reads_as
     assert_eq!(sent["diskWrittenBytes"], json!(u64::MAX));
     let read: cf_console_client::MachineInfo = serde_json::from_value(sent).expect("read");
     assert_eq!(read, full);
+
+    // A runner's job on a host that keeps no such account.
+    let usage = cf_console_client::RunnerUsage {
+        cpu_percent: 3.0,
+        memory_bytes: 1 << 30,
+        file_bytes: None,
+        stalls: None,
+        host_cpu: None,
+        disk_read_bytes: None,
+        disk_written_bytes: None,
+    };
+    let sent = serde_json::to_value(&usage).expect("json");
+    for key in ["diskReadBytes", "diskWrittenBytes"] {
+        assert!(sent.get(key).is_none(), "{key}: {sent}");
+    }
+    let read: cf_console_client::RunnerUsage = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, usage);
+}
+
+// The disk figures at the most their types hold reach the console, which takes them: it reads none of them yet and
+// drops them, so no bound of its own applies. Once it reads one, its bound for bytes (2^53) does, and this test is
+// where to say so.
+#[tokio::test]
+async fn the_disk_figures_at_the_most_they_hold_are_taken() {
+    let w = world().await;
+    let most = cf_console_client::Share {
+        some: u32::MAX,
+        full: u32::MAX,
+    };
+    let mut report = report("mac-a");
+    report.status.host.as_mut().expect("a host").io_pressure = Some(most);
+    report.status.runners.push(cf_console_client::RunnerStatus {
+        name: "mac-a-j1".into(),
+        scale_set: 4,
+        state: "busy".into(),
+        started: "2026-10-10T08:00:00Z".into(),
+        job: None,
+        usage: Some(cf_console_client::RunnerUsage {
+            cpu_percent: 1.0,
+            memory_bytes: 1 << 30,
+            file_bytes: None,
+            stalls: None,
+            host_cpu: None,
+            disk_read_bytes: Some(u64::MAX),
+            disk_written_bytes: Some(u64::MAX),
+        }),
+        size: None,
+        counted_bytes: None,
+    });
+    let mut job = event(1);
+    let machine = job.machine.as_mut().expect("a machine");
+    machine.host_io_peak = Some(most);
+    machine.disk_read_bytes = Some(u64::MAX);
+    machine.disk_written_bytes = Some(u64::MAX);
+    report.jobs.push(job);
+    w.client.report(&report).await.expect("the console took it");
+    let sent = &w.fake.reports()[0];
+    assert_eq!(
+        sent["status"]["host"]["ioPressure"],
+        json!({"some": u32::MAX, "full": u32::MAX})
+    );
+    let usage = &sent["status"]["runners"][0]["usage"];
+    assert_eq!(
+        (&usage["diskReadBytes"], &usage["diskWrittenBytes"]),
+        (&json!(u64::MAX), &json!(u64::MAX))
+    );
+    let machine = &sent["jobs"][0]["machine"];
+    assert_eq!(
+        (
+            &machine["hostIoPeak"],
+            &machine["diskReadBytes"],
+            &machine["diskWrittenBytes"]
+        ),
+        (
+            &json!({"some": u32::MAX, "full": u32::MAX}),
+            &json!(u64::MAX),
+            &json!(u64::MAX)
+        )
+    );
 }
 
 // added: the hold in force travels as whole seconds at the top of the status, 0 included, and a report without it, a

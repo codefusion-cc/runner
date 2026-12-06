@@ -103,13 +103,17 @@ mod linux {
                     let vm = vmm
                         .start(&spec(&initramfs, "disk-io"))
                         .map_err(|e| e.to_string())?;
-                    // Every process of the machine's cgroup, the monitor in its own user namespace among them, is read
-                    // as the vm-host reads it: one this user cannot read is named with its error, never counted as 0.
+                    // The monitor of the machine's cgroup, in its own user namespace, is read as the vm-host reads it:
+                    // one this user cannot read is named with its error, never counted as 0. The others count only
+                    // where they can be read.
                     let pids = fs::read_to_string(machine_group()?.join("cgroup.procs"))
                         .map_err(|e| e.to_string())?;
                     let mut monitor_read = false;
                     for pid in pids.lines() {
                         let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                        if comm.trim() != "cloud-hyperviso" {
+                            continue;
+                        }
                         let io = fs::read_to_string(format!("/proc/{pid}/io")).map_err(|error| {
                             format!(
                                 "/proc/{pid}/io of {:?}: {error} (errno {:?})",
@@ -124,7 +128,7 @@ mod linux {
                                 comm.trim()
                             ),
                         )?;
-                        monitor_read |= comm.trim() == "cloud-hyperviso";
+                        monitor_read = true;
                     }
                     expect(
                         monitor_read,
