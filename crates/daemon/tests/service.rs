@@ -9898,3 +9898,33 @@ async fn a_runner_without_its_log_answers_log_tail_as_any_kind_it_does_not_do() 
         "{commands}"
     );
 }
+
+/// The lines of a `log-tail` wait for the console as any result does: through a report that fails and a Runner that
+/// starts again, they arrive once, as they were read, and the command is not done again on a log that changed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_tails_lines_arrive_once_after_a_failed_report_and_a_restart() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    write_log(rig.folder.path(), "the line read\n");
+    let id = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    rig.service.report().await;
+    rig.console.down(true);
+    rig.service.report().await;
+    assert!(results_of(&rig.console, &id).is_empty(), "the console was down");
+    // What the next Runner would read, were the command done again.
+    write_log(rig.folder.path(), "a line written since\n");
+    rig.console.down(false);
+    rig.restart().await;
+    until("the result at the console", || {
+        !results_of(&rig.console, &id).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let heard = results_of(&rig.console, &id);
+    assert_eq!(heard.len(), 1, "once: {heard:?}");
+    assert_eq!(
+        (&heard[0]["ok"], &heard[0]["message"], &heard[0]["log"]),
+        (&json!(true), &json!("1 line"), &json!("the line read"))
+    );
+}
