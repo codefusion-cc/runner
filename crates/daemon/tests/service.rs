@@ -8826,8 +8826,17 @@ async fn a_macos_store_that_holds_a_later_looks_sweep_is_no_longer_offered() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    release();
+    // One open is not enough: it finds no reader while the look has not reached the FIFO yet, and a reader macOS
+    // has not woken before the open is closed again waits on.
+    for _ in 0..600 {
+        if held.is_finished() {
+            break;
+        }
+        release();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(withdrawn, "a store that holds the sweep is still offered");
+    assert!(held.is_finished(), "the look did not end once the store let go");
     held.join().expect("the look");
     std::fs::remove_dir_all(&left).expect("the left job");
     rig.later(Duration::from_secs(31));
