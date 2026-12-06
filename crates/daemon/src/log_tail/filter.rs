@@ -16,11 +16,11 @@
 //!
 //! Shapes ([`super::shapes`]) are looked for in the first and the third. In those two, at each line's edge, a piece
 //! of 4 to 7 bytes of any of a held value's forms goes too when it is at least half the form or 6 bytes long: the
-//! start of a form at a line's end, its end at a line's start. Whitespace and U+FFFD (a character the window cut in
-//! two) at the edge are skipped over to find it, and a space or tab at the piece's own edge is part of it. So a value
-//! cut in two over lines always loses its longer piece, and a line still being written shows no such start of one. A
-//! shorter piece stays: a value with fewer than 8 bytes that are not whitespace, cut over three lines or more, can
-//! leave all its pieces.
+//! start of a form at a line's end, its end at a line's start. What the console shows there as a blank or as U+FFFD
+//! (whitespace, a control character, U+FFFD itself: a character the window cut in two) is skipped over to find it,
+//! and a space or tab at the piece's own edge is part of it. So a value cut in two over lines always loses its longer
+//! piece, and a line still being written shows no such start of one. A shorter piece stays: a value with fewer than 8
+//! bytes that are not whitespace, cut over three lines or more, can leave all its pieces.
 //!
 //! Every copy of a held value made here is zeroed when it is dropped ([`cf_secret::Wiped`]), and so is every copy of
 //! the text: it holds what the filter removes.
@@ -280,33 +280,52 @@ fn on_character(bytes: &[u8], at: usize) -> bool {
     bytes.get(at).is_none_or(|b| (*b as i8) >= -0x40)
 }
 
-/// What a character cut in two, at the end of the window, becomes.
-const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+/// Whether `c` shows on the console as a blank or as U+FFFD: whitespace, a control character (each but a tab is
+/// shown as U+FFFD) or U+FFFD itself, what a character the window cut in two becomes.
+fn blank(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || c == '\u{fffd}'
+}
 
-/// How many bytes at the start of `line` are whitespace or U+FFFD.
+/// Whether `bytes` are one character, UTF-8, that is [`blank`].
+fn one_blank(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|one| {
+        let mut chars = one.chars();
+        chars.next().is_some_and(blank) && chars.next().is_none()
+    })
+}
+
+/// How many bytes the [`blank`] character that ends at `at` in `line` has; 0 when none does.
+fn blank_before(line: &[u8], at: usize) -> usize {
+    (1..=at.min(4))
+        .find(|&width| one_blank(&line[at - width..at]))
+        .unwrap_or(0)
+}
+
+/// How many bytes the [`blank`] character that starts at `at` in `line` has; 0 when none does.
+fn blank_after(line: &[u8], at: usize) -> usize {
+    (1..=(line.len() - at).min(4))
+        .find(|&width| one_blank(&line[at..at + width]))
+        .unwrap_or(0)
+}
+
+/// How many bytes at the start of `line` are [`blank`] characters.
 fn edge_start(line: &[u8]) -> usize {
     let mut at = 0;
     loop {
-        if line.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        } else if line[at..].starts_with(REPLACEMENT) {
-            at += REPLACEMENT.len();
-        } else {
-            return at;
+        match blank_after(line, at) {
+            0 => return at,
+            width => at += width,
         }
     }
 }
 
-/// How many bytes at the end of `line` are whitespace or U+FFFD.
+/// How many bytes at the end of `line` are [`blank`] characters.
 fn edge_end(line: &[u8]) -> usize {
     let mut at = line.len();
     loop {
-        if at > 0 && line[at - 1].is_ascii_whitespace() {
-            at -= 1;
-        } else if line[..at].ends_with(REPLACEMENT) {
-            at -= REPLACEMENT.len();
-        } else {
-            return line.len() - at;
+        match blank_before(line, at) {
+            0 => return line.len() - at,
+            width => at -= width,
         }
     }
 }
@@ -336,9 +355,9 @@ impl Edges {
         Edges { starts, ends }
     }
 
-    /// A line's edge is its first or last byte, or any byte of the whitespace or U+FFFD there (an indent, a trailing
-    /// space, the `\r` of a CRLF, a character the window cut in two): a piece may itself start or end with a space, so
-    /// these are not trimmed away first.
+    /// A line's edge is its first or last byte, or any byte of the [`blank`] characters there (an indent, a trailing
+    /// space, the `\r` of a CRLF, a character the window cut in two, a control character): a piece may itself start or
+    /// end with a space, so these are not trimmed away first.
     fn find(&self, text: &[u8], found: &mut Vec<(usize, usize)>) {
         if self.starts.is_empty() && self.ends.is_empty() {
             return;

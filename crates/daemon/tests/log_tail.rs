@@ -614,6 +614,26 @@ fn a_line_still_being_written_shows_no_start_of_a_held_value_cut_inside_a_charac
     assert_eq!(out.log, "one\n2026 INFO  x token [removed]\u{fffd}");
 }
 
+#[test]
+fn a_piece_beside_a_control_character_or_a_unicode_space_at_a_lines_edge_goes() {
+    // 12 bytes cut 7 and 5, then 6 and 6: what is beside each piece at the edge shows on the console as a blank or as
+    // U+FFFD, as whitespace and a character cut in two do.
+    let value = "abcdefghijkl";
+    for edge in [
+        "\u{b}", "\u{1b}", "\0", "\u{7f}", "\u{85}", "\u{a0}", "\u{2028}", "\u{3000}", "\u{fffd}",
+    ] {
+        let shown = if edge.chars().all(char::is_control) {
+            "\u{fffd}"
+        } else {
+            edge
+        };
+        let out = tail_of(&format!("x abcdefg{edge}\nhijkl y"), &held(&[value]), &lines(10));
+        assert_eq!(out.log, format!("x [removed]{shown}\nhijkl y"), "{edge:?}");
+        let out = tail_of(&format!("x abcdef\n{edge}ghijkl y"), &held(&[value]), &lines(10));
+        assert_eq!(out.log, format!("x [removed]\n{shown}[removed] y"), "{edge:?}");
+    }
+}
+
 // ---- the console asking ----
 
 #[test]
@@ -1213,8 +1233,8 @@ proptest! {
         cut in 1usize..64,
         before in "[a-z ]{0,6}",
         after in "[a-z ]{0,6}",
-        space_before in prop::sample::select(vec!["", " ", "\t", "  "]),
-        space_after in prop::sample::select(vec!["", " ", "\t", "  "]),
+        space_before in prop::sample::select(vec!["", " ", "\t", "  ", "\u{b}", "\u{a0}", "\u{2028}", "\u{fffd}", " \u{fffd}"]),
+        space_after in prop::sample::select(vec!["", " ", "\t", "  ", "\u{b}", "\u{a0}", "\u{2028}", "\u{fffd}", " \u{fffd}"]),
         crlf in any::<bool>(),
         whole in any::<bool>(),
     ) {
@@ -1235,7 +1255,8 @@ proptest! {
         let got: Vec<&str> = out.log.split('\n').collect();
         prop_assert_eq!(got.len(), if whole { 2 } else { 1 }, "{:?}", out.log);
         prop_assert!(!out.log.replace('\n', "").contains(secret.as_str()), "{secret:?} in {:?}", out.log);
-        let blank = [' ', '\t'];
+        // What the console shows as a blank or as U+FFFD at the edge.
+        let blank = |c: char| c.is_whitespace() || c == '\u{fffd}';
         // Nothing of the piece stays: what is left beside it is what was there before or after it, or part of that.
         if whole && first.len() >= least {
             let left = got[0].trim_end_matches(blank).strip_suffix(REMOVED);
@@ -1355,14 +1376,24 @@ fn a_megabyte_of_any_marker_over_and_over_is_filtered_in_time() {
 
 #[test]
 fn a_megabyte_of_line_edges_is_filtered_in_time() {
-    // Each byte of whitespace or U+FFFD at a line's edge is where a piece may start or end, and values held that start
-    // and end with spaces make every one of them a candidate; `%20` is a space once decoded.
+    // Each byte of a blank character at a line's edge is where a piece may start or end, and values held that start
+    // and end with them make every one of them a candidate; `%20` is a space once decoded.
     let held = held(&[
         "  ab é  cd  ",
         "\u{fffd}\u{fffd}xy\u{fffd}\u{fffd}",
         "    zzzz    ",
+        "\u{a0}\u{b}\n\u{2028}\n",
     ]);
-    for unit in [" ", "\u{fffd}", " \n", "%20", "%2520", "  zzzz  \n"] {
+    for unit in [
+        " ",
+        "\u{fffd}",
+        " \u{fffd}",
+        "\u{a0}",
+        " \n",
+        "%20",
+        "%2520",
+        "  zzzz  \n",
+    ] {
         let text = megabyte_of(unit);
         let started = std::time::Instant::now();
         filter(&text, &held);
