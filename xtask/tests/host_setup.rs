@@ -1107,3 +1107,347 @@ fn the_gate_takes_only_a_whole_commit() {
     }
     assert_eq!(api.requests().len(), 0);
 }
+
+/// What a release's download server does with one request for a file.
+#[derive(Clone, Copy, Debug)]
+enum Download {
+    /// The file, or the range asked for when the server takes ranges.
+    Serve,
+    /// What `Serve` would send, cut by a reset after this many bytes of its body.
+    Reset(usize),
+    /// What `Serve` would send, stopped after this many bytes of its body with the connection left open.
+    Stall(usize),
+    /// This status and no file.
+    Status(u16),
+}
+
+/// A request for a file of a release: the file and the `Range` it asked for.
+type Asked = (String, Option<String>);
+
+/// A release's downloads, as GitHub's storage serves them: every file in `FILES`, each request for a file answered by
+/// the next of its `script` (the last one again once they run out; `Serve` for a file not in it). With `ranges`, a
+/// `Range: bytes=N-` gets the rest of the file from N (a 206), or a 416 when N is past its end; without, the whole file.
+struct Release {
+    server: Server,
+    requests: Arc<Mutex<Vec<Asked>>>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+const FILES: [&str; 3] = ["Image", "rootfs.erofs.000", "rootfs.erofs.001"];
+const LENGTH: usize = 300_000;
+
+/// The bytes of `file`: each file its own.
+fn content(file: &str) -> Vec<u8> {
+    let seed = file.len() + file.bytes().map(usize::from).sum::<usize>();
+    (0..LENGTH).map(|i| ((i * 7 + seed) % 251) as u8).collect()
+}
+
+fn release(ranges: bool, script: &[(&str, Vec<Download>)]) -> Release {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let script: Vec<(String, Vec<Download>)> = script
+        .iter()
+        .map(|(file, steps)| (file.to_string(), steps.clone()))
+        .collect();
+    let handler: Handler = Arc::new(move |request: Request| {
+        let file = request.path.trim_start_matches('/').to_string();
+        let range = request.header("range").map(str::to_string);
+        let mut seen = seen.lock().unwrap();
+        let nth = seen.iter().filter(|(path, _)| *path == file).count();
+        seen.push((file.clone(), range.clone()));
+        let step = script
+            .iter()
+            .find(|(name, _)| *name == file)
+            .map(|(_, steps)| steps[nth.min(steps.len() - 1)])
+            .unwrap_or(Download::Serve);
+        let reply = answer(&file, range.as_deref(), ranges, step);
+        Box::pin(async move { reply })
+    });
+    let server = runtime.block_on(Server::start(handler));
+    Release {
+        server,
+        requests,
+        _runtime: runtime,
+    }
+}
+
+fn answer(file: &str, range: Option<&str>, ranges: bool, step: Download) -> Reply {
+    if !FILES.contains(&file) {
+        return Reply::empty(404);
+    }
+    let whole = content(file);
+    let from = range
+        .filter(|_| ranges)
+        .and_then(|range| range.strip_prefix("bytes="))
+        .and_then(|range| range.strip_suffix('-'))
+        .map(|from| from.parse::<usize>().expect("a range from a byte"));
+    let (status, headers, body) = match from {
+        Some(from) if from >= whole.len() => {
+            return Reply::empty(416).with_header("content-range", &format!("bytes */{LENGTH}"));
+        }
+        Some(from) => (
+            206,
+            vec![(
+                "content-range".to_string(),
+                format!("bytes {from}-{}/{LENGTH}", LENGTH - 1),
+            )],
+            whole[from..].to_vec(),
+        ),
+        None => (200, vec![], whole),
+    };
+    match step {
+        Download::Serve => Reply::Response {
+            status,
+            headers,
+            body,
+        },
+        Download::Reset(sent) => Reply::Reset {
+            status,
+            headers,
+            body,
+            sent,
+        },
+        Download::Stall(sent) => Reply::Stalled { body, sent },
+        Download::Status(status) => Reply::empty(status),
+    }
+}
+
+impl Release {
+    fn requests(&self) -> Vec<Asked> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// The `Range` each request for `file` asked for, in turn.
+    fn ranges(&self, file: &str) -> Vec<Option<String>> {
+        self.requests()
+            .into_iter()
+            .filter(|(path, _)| path == file)
+            .map(|(_, range)| range)
+            .collect()
+    }
+}
+
+/// `fetch_files` of the script, sourced, in a new folder: `FILES` of the release at `base`, with `env`, followed by
+/// `&& echo install` as the script follows it by `&& … image install` (which, as any `&&` list does, turns `set -e`
+/// off inside it). Its output, how long it took, and the folder.
+fn fetch_files(base: &str, env: &[(&str, &str)]) -> (Output, Duration, tempfile::TempDir) {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/host-setup.sh");
+    let folder = tempfile::tempdir().expect("a folder");
+    let mut command = Command::new("bash");
+    command
+        .args([
+            "-c",
+            "source \"$1\" && cd \"$2\" && shift 2 && fetch_files \"$@\" && echo install",
+            "bash",
+            script,
+            folder.path().to_str().unwrap(),
+            base,
+        ])
+        .args(FILES)
+        .env_remove("GITHUB_TOKEN");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let started = Instant::now();
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("bash runs");
+    let deadline = started + Duration::from_secs(60);
+    while child.try_wait().expect("bash's status").is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("fetch_files still runs after a minute");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let took = started.elapsed();
+    (child.wait_with_output().expect("bash's output"), took, folder)
+}
+
+/// No pause between tries, so a test takes no longer than its downloads.
+const NO_PAUSE: (&str, &str) = ("FETCH_PAUSE_S", "0");
+
+fn files_in(folder: &tempfile::TempDir) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+fn assert_all_whole(folder: &tempfile::TempDir) {
+    assert_eq!(files_in(folder), FILES);
+    for file in FILES {
+        let got = std::fs::read(folder.path().join(file)).unwrap();
+        assert!(got == content(file), "{file}: {} bytes, not the file", got.len());
+    }
+}
+
+/// The incident of 2026-12-06: `curl: (56) Recv failure: Connection reset by peer` part-way through a file of an image
+/// release. The download goes on from the byte it stopped at, and every file ends whole.
+#[test]
+fn a_download_reset_part_way_goes_on_from_where_it_stopped() {
+    let release = release(
+        true,
+        &[(
+            "rootfs.erofs.000",
+            vec![Download::Reset(100_000), Download::Serve],
+        )],
+    );
+    let (out, _, folder) = fetch_files(&release.server.url(), &[NO_PAUSE]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "install\n");
+    assert_all_whole(&folder);
+    assert_eq!(
+        release.ranges("rootfs.erofs.000"),
+        [None, Some("bytes=100000-".to_string())]
+    );
+    assert_eq!(release.ranges("rootfs.erofs.001"), [None]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("rootfs.erofs.000: curl failed with status 56, trying again in 0s"),
+        "{said}"
+    );
+}
+
+/// Two resets in a row: three pieces.
+#[test]
+fn a_download_reset_twice_ends_whole_from_three_pieces() {
+    let release = release(
+        true,
+        &[(
+            "Image",
+            vec![Download::Reset(50_000), Download::Reset(70_000), Download::Serve],
+        )],
+    );
+    let (out, _, folder) = fetch_files(&release.server.url(), &[NO_PAUSE]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "install\n");
+    assert_all_whole(&folder);
+    assert_eq!(
+        release.ranges("Image"),
+        [
+            None,
+            Some("bytes=50000-".to_string()),
+            Some("bytes=120000-".to_string())
+        ]
+    );
+}
+
+/// A download reset on every try stops there: it names the file, leaves no short file of it, and fetches no file after
+/// it (whose status the loop of before ended with, so `image install` ran on a short file).
+#[test]
+fn a_download_reset_on_every_try_stops_there_and_names_the_file() {
+    // A few bytes each time, so three tries do not add up to the file.
+    let release = release(true, &[("rootfs.erofs.000", vec![Download::Reset(1000)])]);
+    let (out, _, folder) = fetch_files(&release.server.url(), &[NO_PAUSE, ("FETCH_TRIES", "3")]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "no install");
+    assert_eq!(release.ranges("rootfs.erofs.000").len(), 3);
+    assert_eq!(release.ranges("rootfs.erofs.001"), Vec::<Option<String>>::new());
+    assert_eq!(files_in(&folder), ["Image"], "no short file");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(&format!(
+            "no download of rootfs.erofs.000 from {}/rootfs.erofs.000: curl failed with status 56",
+            release.server.url()
+        )),
+        "{said}"
+    );
+}
+
+/// A server error is asked again, a pause after it, and the file comes whole.
+#[test]
+fn a_server_error_is_asked_again_after_a_pause() {
+    let release = release(
+        true,
+        &[("rootfs.erofs.000", vec![Download::Status(503), Download::Serve])],
+    );
+    let (out, took, folder) = fetch_files(&release.server.url(), &[("FETCH_PAUSE_S", "1")]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "install\n");
+    assert_all_whole(&folder);
+    assert_eq!(release.ranges("rootfs.erofs.000"), [None, None]);
+    assert!(took >= Duration::from_secs(1), "it paused");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("rootfs.erofs.000: the server answered 503, trying again in 1s"),
+        "{said}"
+    );
+}
+
+/// A missing file fails at once, with the default pauses: no tries that hide it for minutes.
+#[test]
+fn a_missing_file_fails_at_once() {
+    let release = release(true, &[("rootfs.erofs.000", vec![Download::Status(404)])]);
+    let (out, took, folder) = fetch_files(&release.server.url(), &[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "no install");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert_eq!(release.ranges("rootfs.erofs.000").len(), 1);
+    assert_eq!(release.ranges("rootfs.erofs.001").len(), 0);
+    assert_eq!(files_in(&folder), ["Image"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("no download of rootfs.erofs.000 from"), "{said}");
+    assert!(said.contains(": the server answered 404"), "{said}");
+}
+
+/// The last file failing fails it too.
+#[test]
+fn the_last_file_failing_fails_it() {
+    let release = release(true, &[("rootfs.erofs.001", vec![Download::Status(404)])]);
+    let (out, _, folder) = fetch_files(&release.server.url(), &[NO_PAUSE]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "no install");
+    assert_eq!(files_in(&folder), ["Image", "rootfs.erofs.000"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no download of rootfs.erofs.001"));
+}
+
+/// A server that sends the whole file for a range: what came before is not kept, and the file starts over, never a
+/// whole file after a piece of it.
+#[test]
+fn a_server_without_ranges_starts_the_file_over() {
+    let release = release(
+        false,
+        &[(
+            "rootfs.erofs.000",
+            vec![Download::Reset(100_000), Download::Serve],
+        )],
+    );
+    let (out, _, folder) = fetch_files(&release.server.url(), &[NO_PAUSE]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "install\n");
+    assert_all_whole(&folder);
+    assert_eq!(
+        release.ranges("rootfs.erofs.000"),
+        [None, Some("bytes=100000-".to_string()), None]
+    );
+}
+
+/// A download that stops sending is given up after `FETCH_STALL_S` and goes on from where it stopped.
+#[test]
+fn a_stalled_download_is_given_up_and_goes_on() {
+    let release = release(
+        true,
+        &[(
+            "rootfs.erofs.000",
+            vec![Download::Stall(100_000), Download::Serve],
+        )],
+    );
+    let (out, _, folder) = fetch_files(&release.server.url(), &[NO_PAUSE, ("FETCH_STALL_S", "2")]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "install\n");
+    assert_all_whole(&folder);
+    assert_eq!(
+        release.ranges("rootfs.erofs.000"),
+        [None, Some("bytes=100000-".to_string())]
+    );
+}
