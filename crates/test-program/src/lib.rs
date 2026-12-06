@@ -60,10 +60,15 @@ impl Spawners {
             .map(|_| {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
+                    // At least one start, even when dropped before this thread ran: a program that cannot start
+                    // fails the test however soon it ends.
+                    loop {
                         // A start that fails would leave no load at all and a test that proves nothing.
                         if let Err(error) = Command::new(program).status() {
                             panic!("{program} does not start: {error}");
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
                     }
                 })
@@ -103,8 +108,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "/nonexistent-program-of-cf-test-program")]
     fn spawners_that_cannot_start_their_program_fail_the_test() {
-        let spawners = Spawners::running("/nonexistent-program-of-cf-test-program", 1);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        drop(spawners);
+        drop(Spawners::running("/nonexistent-program-of-cf-test-program", 1));
     }
 }
