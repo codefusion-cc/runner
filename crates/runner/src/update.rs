@@ -397,16 +397,16 @@ impl Installer {
     ) -> Result<Built, String> {
         let asked = |args: &[&str]| run_within(Command::new(program).args(args), limit);
         let refused = |failed: Failed| format!("{what} does not run on this host: {}", failed.said());
-        // A build before the contract answers `version --contract` with its usage, at once; only that is asked again.
+        // A build before the contract fails `version --contract` with its usage, at once. Any program that fails it
+        // is asked `version` alone and has no contract, so its update waits for the machines as it always did; only
+        // one that did not end is not asked again, which would double the wait.
         let (printed, contract) = match asked(&["version", Contract::OPTION]) {
             Ok(printed) => {
                 let contract = Contract::read(&printed);
                 (printed, contract)
             }
-            Err(Failed::Said(said)) if said.lines().any(|line| line.starts_with(USAGE_SAID)) => {
-                (asked(&["version"]).map_err(refused)?, None)
-            }
-            Err(failed) => return Err(refused(failed)),
+            Err(Failed::Said(_)) => (asked(&["version"]).map_err(refused)?, None),
+            Err(failed @ Failed::NotEnded(_)) => return Err(refused(failed)),
         };
         let first = printed.lines().next().unwrap_or_default().trim();
         let version = first
@@ -585,10 +585,6 @@ pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<Stri
     run_within(command, limit).map_err(Failed::said)
 }
 
-/// How a line starts in which a build before `version --contract` answers it: its usage, after its name. A warning
-/// of its own may come before that line.
-const USAGE_SAID: &str = "codefusion-runner: usage: ";
-
 /// How a command run by [`run_within`] failed.
 enum Failed {
     /// It ended by itself, unsuccessfully, saying this (or its exit status when it said nothing).
@@ -765,6 +761,15 @@ mod tests {
                 ),
                 None,
             ),
+            // A program that fails `version --contract` some other way but says its version: asked again, no
+            // contract, so its update waits for the machines as before the contract.
+            (
+                format!(
+                    "[ $# -gt 1 ] && {{ echo 'something else went wrong' >&2; exit 2; }}\necho codefusion-runner \
+                     0.1.0+{SHORT}"
+                ),
+                None,
+            ),
             // The same build on a host where it warns before anything else it says.
             (
                 format!(
@@ -797,12 +802,12 @@ mod tests {
         }
     }
 
-    /// A program that fails `version --contract` other than with the usage, or fails `version` after it, is not
-    /// offered, and says why as before.
+    /// A program that fails `version --contract` and then `version` is not offered, and says why with what the
+    /// second said.
     #[test]
     fn a_program_that_fails_its_version_either_way_is_not_offered() {
         for script in [
-            "echo broken >&2; exit 3",
+            "[ $# -gt 1 ] && { echo first >&2; exit 3; }\necho broken >&2; exit 3",
             "[ $# -gt 1 ] && { echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }\necho broken >&2; \
              exit 3",
         ] {
@@ -816,8 +821,8 @@ mod tests {
         }
     }
 
-    /// A program that does not answer `version --contract` in time is not asked again: it is not one of a build
-    /// before the contract, which answers at once with its usage, and a second wait would double the first.
+    /// A program that does not answer `version --contract` in time is not asked again: a build before the contract
+    /// answers it at once with its usage, and a second wait would double the first.
     #[test]
     fn a_program_that_does_not_answer_in_time_is_asked_once() {
         let dir = tempfile::tempdir().expect("dir");

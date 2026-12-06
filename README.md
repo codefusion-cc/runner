@@ -561,13 +561,14 @@ wrote. What is in so far changes nothing a host does:
   command lines and the programs a vm-host starts. The record's `RULES` numbers the record. A field added that the
   other side may ignore keeps a number; any other change raises it.
 - `codefusion-runner version --contract` prints both numbers after the version's line. An update reads them from the
-  new program and logs whether they are this build's (`shares_contract`). A build from before answers with its usage,
-  which counts as "not the same", and so does any line the reader does not know.
-- Guards: tests write each shared shape with every field, every value of each closed enum, each path and command
-  line out and compare it byte for byte with `crates/vmhost/contract/<part>-<number>.txt` and
-  `crates/daemon/contract/records-<rules>.txt`, whose SHA-256 the code keeps beside the number. A change fails them
-  until its number is raised; `CF_CONTRACT_WRITE=1` then writes the new file, and its hash goes beside the number.
-  Never edit a kept file.
+  new program and logs whether they are this build's (`shares_contract`). A program that fails that (a build from
+  before answers with its usage) is asked its plain version and counts as "not the same", and so does one that says
+  a line the reader does not know.
+- Guards: tests write each shared shape with every field and whether it may be left out, every value of each closed
+  enum, each path and command line out and compare it with `crates/vmhost/contract/<part>-<number>.txt` and
+  `crates/daemon/contract/records-<rules>.txt`, whose SHA-256 the code keeps beside the number. A change that only
+  adds a field that may be left out keeps the number: `CF_CONTRACT_WRITE=1` writes the file over, and the new hash
+  goes beside the number. Any other change fails until the number is raised. Never edit a kept file.
 
 Still missing before an update may restart at once: the switch itself (an argument of `update-to` the console sends
 per machine, and the command's name in what the Runner says it takes); the short wait for promised jobs and booting

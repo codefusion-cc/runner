@@ -1,97 +1,74 @@
-# The machine's record under RULES 2. Written by the daemon's contract_guard; never edited: a change takes a new number.
-record full: {"job":"j0000001","runner":"host-a-j0000001","runner_id":1,"scale_set_id":7,"repo":"org/app","size":"cf-2g","docker":true,"macos":true,"memory_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"origin":"claimed","slot":{"phase":4,"starts":1,"end":7,"oom":true,"ran_job":true,"up":true,"completed":true},"created_at":1,"boot":"boot-1","unregistered":true,"github":{"repo":"org/app","job":"build","workflow":"ci.yml","run_id":42,"event":"push","queued_at":2,"started_at":3,"result":"succeeded","completed_at":4,"inferred":true},"start_reported":true,"ended":{"kind":"success","at":5,"boot_ms":6,"memory_peak_bytes":7,"memory_peak_no_cache_bytes":8,"disk_peak_bytes":9,"cpu_usec":10,"wall_ms":11,"pressure_peak":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"host_cpu_peak":{"some":7,"full":8},"disk_read_bytes":12,"disk_written_bytes":13,"message":"done"},"end_reported":true,"oom":true,"rules":2,"test_run":{"label":"cf-2g","started_at":14},"probe":true}
-record full field .: struct Record
-record full field .job: str
-record full field .runner: str
-record full field .runner_id: optional
-record full field .runner_id: i64
-record full field .scale_set_id: i64
-record full field .repo: str
-record full field .size: optional
-record full field .size: str
-record full field .docker: bool
-record full field .macos: bool
-record full field .memory_bytes: u64
-record full field .limit_bytes: u64
-record full field .cpus: u32
-record full field .origin: str
-record full field .slot: optional
-record full field .slot: struct SavedSlot
-record full field .slot.phase: u8
-record full field .slot.starts: u32
-record full field .slot.end: optional
-record full field .slot.end: u8
-record full field .slot.oom: bool
-record full field .slot.ran_job: bool
-record full field .slot.up: bool
-record full field .slot.completed: bool
-record full field .created_at: i64
-record full field .boot: str
-record full field .unregistered: bool
-record full field .github: optional
-record full field .github: struct GithubJob
-record full field .github.repo: str
-record full field .github.job: str
-record full field .github.workflow: str
-record full field .github.run_id: i64
-record full field .github.event: str
-record full field .github.queued_at: optional
-record full field .github.queued_at: i64
-record full field .github.started_at: optional
-record full field .github.started_at: i64
-record full field .github.result: optional
-record full field .github.result: str
-record full field .github.completed_at: optional
-record full field .github.completed_at: i64
-record full field .github.inferred: bool
-record full field .start_reported: bool
-record full field .ended: optional
-record full field .ended: struct Ending
-record full field .ended.kind: str
-record full field .ended.at: i64
-record full field .ended.boot_ms: optional
-record full field .ended.boot_ms: u64
-record full field .ended.memory_peak_bytes: optional
-record full field .ended.memory_peak_bytes: u64
-record full field .ended.memory_peak_no_cache_bytes: optional
-record full field .ended.memory_peak_no_cache_bytes: u64
-record full field .ended.disk_peak_bytes: optional
-record full field .ended.disk_peak_bytes: u64
-record full field .ended.cpu_usec: optional
-record full field .ended.cpu_usec: u64
-record full field .ended.wall_ms: optional
-record full field .ended.wall_ms: u64
-record full field .ended.pressure_peak: optional
-record full field .ended.pressure_peak: struct Pressure
-record full field .ended.pressure_peak.memory: struct Psi
-record full field .ended.pressure_peak.memory.some: u32
-record full field .ended.pressure_peak.memory.full: u32
-record full field .ended.pressure_peak.cpu: struct Psi
-record full field .ended.pressure_peak.cpu.some: u32
-record full field .ended.pressure_peak.cpu.full: u32
-record full field .ended.pressure_peak.io: struct Psi
-record full field .ended.pressure_peak.io.some: u32
-record full field .ended.pressure_peak.io.full: u32
-record full field .ended.host_cpu_peak: optional
-record full field .ended.host_cpu_peak: struct Psi
-record full field .ended.host_cpu_peak.some: u32
-record full field .ended.host_cpu_peak.full: u32
-record full field .ended.disk_read_bytes: optional
-record full field .ended.disk_read_bytes: u64
-record full field .ended.disk_written_bytes: optional
-record full field .ended.disk_written_bytes: u64
-record full field .ended.message: optional
-record full field .ended.message: str
-record full field .end_reported: bool
-record full field .oom: bool
-record full field .rules: u32
-record full field .test_run: optional
-record full field .test_run: struct TestRunFacts
-record full field .test_run.label: str
-record full field .test_run.started_at: optional
-record full field .test_run.started_at: i64
-record full field .probe: bool
-record least: {"job":"j0000001","runner":"host-a-j0000001","runner_id":null,"scale_set_id":7,"repo":"org/app","size":null,"docker":false,"memory_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"origin":"claimed","slot":null,"created_at":1,"boot":"boot-1","unregistered":false,"github":null,"start_reported":false,"ended":null,"end_reported":false,"oom":false,"rules":2}
+# The machine's record under RULES 2. Written by the daemon's contract_guard; never edited by hand.
+record: {"job":"j0000001","runner":"host-a-j0000001","runner_id":1,"scale_set_id":7,"repo":"org/app","size":"cf-2g","docker":true,"macos":true,"memory_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"origin":"claimed","slot":{"phase":4,"starts":1,"end":7,"oom":true,"ran_job":true,"up":true,"completed":true},"created_at":1,"boot":"boot-1","unregistered":true,"github":{"repo":"org/app","job":"build","workflow":"ci.yml","run_id":42,"event":"push","queued_at":2,"started_at":3,"result":"succeeded","completed_at":4,"inferred":true},"start_reported":true,"ended":{"kind":"success","at":5,"boot_ms":6,"memory_peak_bytes":7,"memory_peak_no_cache_bytes":8,"disk_peak_bytes":9,"cpu_usec":10,"wall_ms":11,"pressure_peak":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"host_cpu_peak":{"some":7,"full":8},"disk_read_bytes":12,"disk_written_bytes":13,"message":"done"},"end_reported":true,"oom":true,"rules":2,"test_run":{"label":"cf-2g","started_at":14},"probe":true}
+record least: {"job":"j0000001","runner":"host-a-j0000001","runner_id":null,"scale_set_id":7,"repo":"org/app","size":null,"docker":false,"memory_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"origin":"claimed","slot":null,"created_at":1,"boot":"boot-1","unregistered":true,"github":null,"start_reported":true,"ended":null,"end_reported":true,"oom":true,"rules":0}
+record field .: struct Record
+record field .job: str, required
+record field .runner: str, required
+record field .runner_id: optional i64, may be left out
+record field .scale_set_id: i64, required
+record field .repo: str, required
+record field .size: optional str, may be left out
+record field .docker: bool, may be left out
+record field .macos: bool, may be left out
+record field .memory_bytes: u64, required
+record field .limit_bytes: u64, required
+record field .cpus: u32, required
+record field .origin: str, required
+record field .slot: optional struct SavedSlot, may be left out
+record field .slot.phase: u8, required
+record field .slot.starts: u32, required
+record field .slot.end: optional u8, may be left out
+record field .slot.oom: bool, required
+record field .slot.ran_job: bool, required
+record field .slot.up: bool, may be left out
+record field .slot.completed: bool, may be left out
+record field .created_at: i64, required
+record field .boot: str, required
+record field .unregistered: bool, required
+record field .github: optional struct GithubJob, may be left out
+record field .github.repo: str, required
+record field .github.job: str, required
+record field .github.workflow: str, required
+record field .github.run_id: i64, required
+record field .github.event: str, required
+record field .github.queued_at: optional i64, may be left out
+record field .github.started_at: optional i64, may be left out
+record field .github.result: optional str, may be left out
+record field .github.completed_at: optional i64, may be left out
+record field .github.inferred: bool, may be left out
+record field .start_reported: bool, required
+record field .ended: optional struct Ending, may be left out
+record field .ended.kind: str, required
+record field .ended.at: i64, required
+record field .ended.boot_ms: optional u64, may be left out
+record field .ended.memory_peak_bytes: optional u64, may be left out
+record field .ended.memory_peak_no_cache_bytes: optional u64, may be left out
+record field .ended.disk_peak_bytes: optional u64, may be left out
+record field .ended.cpu_usec: optional u64, may be left out
+record field .ended.wall_ms: optional u64, may be left out
+record field .ended.pressure_peak: optional struct Pressure, may be left out
+record field .ended.pressure_peak.memory: struct Psi, required
+record field .ended.pressure_peak.memory.some: u32, required
+record field .ended.pressure_peak.memory.full: u32, required
+record field .ended.pressure_peak.cpu: struct Psi, required
+record field .ended.pressure_peak.cpu.some: u32, required
+record field .ended.pressure_peak.cpu.full: u32, required
+record field .ended.pressure_peak.io: struct Psi, required
+record field .ended.pressure_peak.io.some: u32, required
+record field .ended.pressure_peak.io.full: u32, required
+record field .ended.host_cpu_peak: optional struct Psi, may be left out
+record field .ended.host_cpu_peak.some: u32, required
+record field .ended.host_cpu_peak.full: u32, required
+record field .ended.disk_read_bytes: optional u64, may be left out
+record field .ended.disk_written_bytes: optional u64, may be left out
+record field .ended.message: optional str, may be left out
+record field .end_reported: bool, required
+record field .oom: bool, required
+record field .rules: u32, may be left out
+record field .test_run: optional struct TestRunFacts, may be left out
+record field .test_run.label: str, required
+record field .test_run.started_at: optional i64, may be left out
+record field .probe: bool, may be left out
 phases by number: Reserved Starting Retrying Idle Running Finishing Stopping Killing Released Asking
 ends by number: Ok Oom EvictedMemory EvictedDisk Timeout GuestLost HostSlept Stopped Lost StartFailed NoJob
 end kinds: success failure cancelled finished timeout guest-lost evicted-memory evicted-disk host-slept host-shutdown daemon-restart stopped start-failed no-job lost

@@ -174,11 +174,11 @@ pub struct TestRunFacts {
 /// stand for a belief.
 pub const RULES: u32 = 2;
 
-/// The SHA-256 of `contract/records-<RULES>.txt`, which the contract's guard writes: a record's shape changes only
-/// with [`RULES`].
+/// The SHA-256 of `contract/records-<RULES>.txt`, which the contract's guard writes. Changing it while [`RULES`]
+/// stays is the claim that the change only adds, which the guard checked when it wrote the file.
 #[cfg(test)]
 pub(crate) const RECORDS_FIXTURE_SHA256: &str =
-    "18c5e693cad997fce4d8e3e6efe2b205adbab93b3a63cfceef11f4b27f04258f";
+    "c940673bdce05506a8467bfcd6903597c14817a116c81e279e7890b78ca4ba24";
 
 /// What restore makes of a record ([`Record::upgrade`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3,11 +3,13 @@
 //! file kept for its number, whose hash the code keeps beside the number: a change fails here until the code says
 //! it is one.
 //!
-//! Each shape is read from a sample that fills every field it has (`full`) and one with only what must be there
-//! (`least`), and written again: the two must come out as they went in. The full sample's every field is then listed
-//! with its kind ([`fields`]), a field the type leaves out included, and the test fails while one is not filled: a
-//! field added to a shared type lands in the file. Every value of each closed enum that reaches a shared file or the
-//! wire is written out, and a value added fails to compile here until it is listed.
+//! Each shape is read from samples that fill every field it has, and written again: each must come out as it went
+//! in. Every field is listed with its kinds ([`fields`]), one the type leaves out included, and the test fails while
+//! a sample does not fill one: a field added to a shared type lands in the file. Each field is tried without its key:
+//! it is `required` when the type then refuses the sample, else `may be left out`, and the least sample is the full one
+//! without all that may be left out. Every object of a sample, given a key no build knows, must still be read: the
+//! contract's rule that an added field keeps the number rests on that. Every value of each closed enum that reaches
+//! a shared file or the wire is written out, and a value added fails to compile here until it is listed.
 
 mod fields;
 
@@ -37,25 +39,161 @@ fn records_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("contract")
 }
 
-/// `sample` read as a `T` and written again, which must give `sample` back: what the line says is what the type
-/// reads and writes. A `full` sample must fill every field the type has, and each is listed after it.
-fn shape<T: Serialize + DeserializeOwned>(name: &str, sample: Value, full: bool) -> String {
-    let read: T = serde_json::from_value(sample.clone())
-        .unwrap_or_else(|error| panic!("{name}: the current type does not read its sample: {error}"));
-    let written = serde_json::to_value(&read).expect("written");
-    assert_eq!(
-        written, sample,
-        "{name}: the current type does not write its sample back as it was"
-    );
-    let mut text = format!("{name}: {}\n", serde_json::to_string(&read).expect("written"));
-    if full {
-        for line in fields::of(&read) {
-            assert!(
-                !line.ends_with(": skipped") && !line.ends_with(": none"),
-                "{name}: the sample leaves `{line}` out: fill it, so that the field is written down"
-            );
-            text += &format!("{name} field {line}\n");
+/// A key no build knows, added to every object of a sample.
+const UNKNOWN: &str = "added_by_a_later_build";
+
+/// One step down a sample: a key of an object, or every element of an array.
+#[derive(Clone, PartialEq)]
+enum Step {
+    Key(String),
+    Each,
+}
+
+/// The path of `steps` as [`fields`] writes it.
+fn path_of(steps: &[Step]) -> String {
+    steps
+        .iter()
+        .map(|step| match step {
+            Step::Key(key) => format!(".{key}"),
+            Step::Each => "[]".into(),
+        })
+        .collect()
+}
+
+/// Every key of every object in `value`, a parent's before its children's, each once.
+fn keys(value: &Value, at: &mut Vec<Step>, found: &mut Vec<Vec<Step>>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                at.push(Step::Key(key.clone()));
+                if !found.contains(at) {
+                    found.push(at.clone());
+                }
+                keys(inner, at, found);
+                at.pop();
+            }
         }
+        Value::Array(items) => {
+            at.push(Step::Each);
+            for item in items {
+                keys(item, at, found);
+            }
+            at.pop();
+        }
+        _ => {}
+    }
+}
+
+/// `value` without the key that `steps` lead to, in every element of an array on the way.
+fn remove(value: &mut Value, steps: &[Step]) {
+    match (steps, value) {
+        ([Step::Key(key)], Value::Object(map)) => {
+            map.remove(key);
+        }
+        ([Step::Key(key), rest @ ..], Value::Object(map)) => {
+            if let Some(inner) = map.get_mut(key) {
+                remove(inner, rest);
+            }
+        }
+        ([Step::Each, rest @ ..], Value::Array(items)) => {
+            for item in items {
+                remove(item, rest);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `value` with [`UNKNOWN`] in every object.
+fn add_unknown(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.values_mut().for_each(add_unknown);
+            map.insert(UNKNOWN.into(), json!(1));
+        }
+        Value::Array(items) => items.iter_mut().for_each(add_unknown),
+        _ => {}
+    }
+}
+
+/// The lines of a shared type `T`: for each of `samples` (a label, empty for the only one, and a sample that fills
+/// every field it has), the sample as `T` writes it and the least of it; then each field of all of them once, with
+/// its kinds and, for a key of an object, whether it is required.
+fn shape<T: Serialize + DeserializeOwned>(name: &str, samples: &[(&str, Value)]) -> String {
+    let reads = |value: &Value| serde_json::from_value::<T>(value.clone());
+    let mut text = String::new();
+    let mut fields: Vec<fields::Field> = Vec::new();
+    let mut required: Vec<(String, bool)> = Vec::new();
+    for (label, sample) in samples {
+        let key = if label.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {label}")
+        };
+        let read = reads(sample)
+            .unwrap_or_else(|error| panic!("{key}: the current type does not read its sample: {error}"));
+        let written = serde_json::to_value(&read).expect("written");
+        assert_eq!(
+            &written, sample,
+            "{key}: the current type does not write its sample back as it was"
+        );
+        for (path, kinds) in fields::of(&read) {
+            assert!(
+                !kinds.iter().any(|kind| kind == "skipped" || kind == "none"),
+                "{key}: the sample leaves `{path}` out: fill it, so that the field is written down"
+            );
+            match fields.iter_mut().find(|(known, _)| *known == path) {
+                Some((_, known)) => {
+                    for kind in kinds {
+                        if !known.contains(&kind) {
+                            known.push(kind);
+                        }
+                    }
+                }
+                None => fields.push((path, kinds)),
+            }
+        }
+        let mut later = sample.clone();
+        add_unknown(&mut later);
+        if let Err(error) = reads(&later) {
+            panic!(
+                "{key}: the current type refuses a field it does not know ({error}), so a field a later build adds \
+                 would stop it: the contract's rule rests on every side passing over such fields"
+            );
+        }
+        let mut found = Vec::new();
+        keys(sample, &mut Vec::new(), &mut found);
+        let mut least = sample.clone();
+        for steps in &found {
+            let mut without = sample.clone();
+            remove(&mut without, steps);
+            let needed = reads(&without).is_err();
+            if !needed {
+                remove(&mut least, steps);
+            }
+            let path = path_of(steps);
+            match required.iter_mut().find(|(known, _)| *known == path) {
+                Some((_, known)) => *known |= needed,
+                None => required.push((path, needed)),
+            }
+        }
+        let least = reads(&least).unwrap_or_else(|error| {
+            panic!("{key}: the sample without all that may be left out is not read: {error}")
+        });
+        text += &format!("{key}: {}\n", serde_json::to_string(&read).expect("written"));
+        text += &format!(
+            "{key} least: {}\n",
+            serde_json::to_string(&least).expect("written")
+        );
+    }
+    for (path, kinds) in fields {
+        text += &format!("{name} field {path}: {}", kinds.join(" "));
+        match required.iter().find(|(known, _)| *known == path) {
+            Some((_, true)) => text += ", required",
+            Some((_, false)) => text += ", may be left out",
+            None => {}
+        }
+        text += "\n";
     }
     text
 }
@@ -151,7 +289,7 @@ fn every_request() -> Vec<Request> {
         .collect()
 }
 
-fn every_workload() -> [Value; 2] {
+fn every_workload() -> [(&'static str, Value); 2] {
     let sample = |workload: Value| {
         let read: Workload = serde_json::from_value(workload.clone()).expect("a workload");
         match read {
@@ -160,8 +298,14 @@ fn every_workload() -> [Value; 2] {
         workload
     };
     [
-        sample(json!({"kind": "actions-runner", "jit_config": "jit"})),
-        sample(json!({"kind": "command", "argv": ["/bin/true", "x"]})),
+        (
+            "actions-runner",
+            sample(json!({"kind": "actions-runner", "jit_config": "jit"})),
+        ),
+        (
+            "command",
+            sample(json!({"kind": "command", "argv": ["/bin/true", "x"]})),
+        ),
     ]
 }
 
@@ -246,23 +390,7 @@ fn every_end_kind() -> [EndKind; 15] {
         | EndKind::NoJob
         | EndKind::Lost => {}
     }
-    [
-        EndKind::Success,
-        EndKind::Failure,
-        EndKind::Cancelled,
-        EndKind::Finished,
-        EndKind::Timeout,
-        EndKind::GuestLost,
-        EndKind::EvictedMemory,
-        EndKind::EvictedDisk,
-        EndKind::HostSlept,
-        EndKind::HostShutdown,
-        EndKind::DaemonRestart,
-        EndKind::Stopped,
-        EndKind::StartFailed,
-        EndKind::NoJob,
-        EndKind::Lost,
-    ]
+    EndKind::ALL
 }
 
 fn every_origin() -> [Origin; 4] {
@@ -312,13 +440,6 @@ fn job_state_full() -> Value {
     })
 }
 
-fn job_state_least() -> Value {
-    json!({
-        "job": JOB, "pid": 4242, "started_at": 1_700_000_000u64, "stage": "booting", "vm_bytes": 2u64 << 30,
-        "limit_bytes": 1u64 << 30, "cpus": 2, "image": "1.2.3", "boots": 1,
-    })
-}
-
 fn job_request_full() -> Value {
     json!({
         "job": JOB, "host": "host-a", "memory_bytes": 2u64 << 30, "cpus": 2, "scratch_bytes": 8u64 << 30,
@@ -328,55 +449,40 @@ fn job_request_full() -> Value {
     })
 }
 
-fn job_request_least() -> Value {
-    json!({
-        "job": JOB, "host": "host-a", "memory_bytes": 2u64 << 30, "cpus": 2, "scratch_bytes": 8u64 << 30,
-        "image": "1.2.3", "workload": {"kind": "command", "argv": ["/bin/true"]}, "env": [], "deadline_s": 3600,
-        "docker": false,
-    })
-}
-
 /// What a service and a vm-host of another build share, as this build has it.
 fn vm_host_contract() -> String {
     let mut text = format!(
         "# What a service and a vm-host of another build share under VMHOST_CONTRACT {VMHOST_CONTRACT}. Written by \
-         the daemon's contract_guard; never edited: a change takes a new number.\n"
+         the daemon's contract_guard; never edited by hand.\n"
     );
-    text += &shape::<JobState>("job-state full", job_state_full(), true);
-    text += &shape::<JobState>("job-state least", job_state_least(), false);
-    // The socket answers with a state: the same shapes.
-    text += &shape::<JobState>(
-        "job-state ended least",
-        json!({
-            "job": JOB, "pid": 4242, "started_at": 1_700_000_000u64, "stage": "ended", "vm_bytes": 1,
-            "limit_bytes": 1, "cpus": 1, "image": "1.2.3", "boots": 1, "end": {"end": "ok", "at": 1},
-        }),
-        false,
-    );
+    text += &shape::<JobState>("job-state", &[("", job_state_full())]);
     text += &values("stages", &every_stage());
     text += &values("ends", &every_end());
     text += &values("guest ends", &every_guest_end());
     text += &values("stop reasons", &every_stop_reason());
-    // The fields of a state and a stop request are listed once: the other stops differ only by their reason.
-    for (at, request) in every_request().into_iter().enumerate() {
-        let sample = serde_json::to_value(request).expect("written");
-        text += &shape::<Request>("request", sample, at < 2);
-    }
-    text += &shape::<JobRequest>("job-request full", job_request_full(), true);
-    text += &shape::<JobRequest>("job-request least", job_request_least(), false);
-    for workload in every_workload() {
-        text += &shape::<Workload>("workload", workload, true);
-    }
+    let requests: Vec<(String, Value)> = every_request()
+        .into_iter()
+        .map(|request| {
+            let sample = serde_json::to_value(request).expect("written");
+            let label = [&sample["cmd"], &sample["reason"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (label, sample)
+        })
+        .collect();
+    let requests: Vec<(&str, Value)> = requests
+        .iter()
+        .map(|(label, sample)| (label.as_str(), sample.clone()))
+        .collect();
+    text += &shape::<Request>("request", &requests);
+    text += &shape::<JobRequest>("job-request", &[("", job_request_full())]);
+    text += &shape::<Workload>("workload", &every_workload());
     text += &values("guest kinds", &every_guest_kind());
     text += &shape::<Spawned>(
-        "pid-note full",
-        json!({"pid": 4242, "at": 1_700_000_000u64, "mark": 77}),
-        true,
-    );
-    text += &shape::<Spawned>(
-        "pid-note least",
-        json!({"pid": 4242, "at": 1_700_000_000u64}),
-        false,
+        "pid-note",
+        &[("", json!({"pid": 4242, "at": 1_700_000_000u64, "mark": 77}))],
     );
     for (name, layout) in [
         ("layout", Layout::new("/state")),
@@ -417,10 +523,15 @@ fn vm_host_contract() -> String {
             "vm-host command in an engine",
             VmHosts::new("/opt/codefusion-runner", "/state").in_engine("/run/engine.sock", "host-a"),
         ),
+        // How a Linux service starts each: in a scope of its own, which lets the machine outlive the service.
+        (
+            "vm-host command in a scope",
+            VmHosts::new("/opt/codefusion-runner", "/state").in_scopes("/usr/bin/systemd-run"),
+        ),
     ] {
-        let command = hosts.command(JOB).expect("a command");
-        let words: Vec<String> = std::iter::once(command.get_program())
-            .chain(command.get_args())
+        let words: Vec<String> = hosts
+            .words(JOB)
+            .iter()
             .map(|word| word.to_string_lossy().into_owned())
             .collect();
         text += &format!("{name}: {}\n", words.join(" "));
@@ -455,24 +566,13 @@ fn record_full() -> Value {
     })
 }
 
-fn record_least() -> Value {
-    json!({
-        "job": JOB, "runner": "host-a-j0000001", "runner_id": null, "scale_set_id": 7, "repo": "org/app",
-        "size": null, "docker": false, "memory_bytes": 2u64 << 30, "limit_bytes": 1u64 << 30, "cpus": 2,
-        "origin": "claimed", "slot": null, "created_at": 1, "boot": "boot-1", "unregistered": false,
-        "github": null, "start_reported": false, "ended": null, "end_reported": false, "oom": false,
-        "rules": RULES,
-    })
-}
-
 /// The record as this build writes it, under [`RULES`].
 fn records_contract() -> String {
     let mut text = format!(
-        "# The machine's record under RULES {RULES}. Written by the daemon's contract_guard; never edited: a change \
-         takes a new number.\n"
+        "# The machine's record under RULES {RULES}. Written by the daemon's contract_guard; never edited by \
+         hand.\n"
     );
-    text += &shape::<Record>("record full", record_full(), true);
-    text += &shape::<Record>("record least", record_least(), false);
+    text += &shape::<Record>("record", &[("", record_full())]);
     // A record keeps its slot's phase and end by their place in these lists.
     let places = |names: Vec<String>| names.join(" ");
     text += &format!(
@@ -547,5 +647,4 @@ fn every_phase_and_end_of_a_slot_has_a_place_of_its_own_in_a_record() {
     places.sort_unstable();
     places.dedup();
     assert_eq!(places.len(), ENDS.len());
-    assert_eq!(every_end_kind(), EndKind::ALL, "EndKind::ALL misses a kind");
 }

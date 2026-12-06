@@ -16,7 +16,7 @@ use cf_vmm_ch::sandbox::{Access, HOST_FACTS, Sandbox};
 fn sandbox_contract() -> String {
     let mut text = format!(
         "# What a vm-host starts of another build under VMHOST_CONTRACT {VMHOST_CONTRACT}. Written by cf-vmm-ch's \
-         tests/contract.rs; never edited: a change takes a new number.\n"
+         tests/contract.rs; never edited by hand.\n"
     );
     let programs = Layout::new("/state").programs();
     text += &format!("cloud-hypervisor: {}\n", programs.join(PROGRAM).display());
@@ -73,6 +73,20 @@ fn sandbox_contract() -> String {
         machine.show(fact, Access::Read);
     }
     sandboxes.push(("sandbox command for a machine".into(), machine));
+    // One with no host networks, which the command line marks with a word of its own.
+    let alone = Sandbox::for_machine(
+        &VmSpec {
+            network: Network::None,
+            ..spec.clone()
+        },
+        &programs.join(PROGRAM),
+        Path::new("/state/machines/j0000001"),
+        Vec::new(),
+    );
+    sandboxes.push((
+        "sandbox command for a machine without host networks".into(),
+        alone,
+    ));
     for (name, sandbox) in sandboxes {
         let monitor: Vec<OsString> = vec!["cloud-hypervisor".into(), "--kernel".into()];
         let command = sandbox.command(Path::new("/opt/codefusion-runner"), monitor.clone());
