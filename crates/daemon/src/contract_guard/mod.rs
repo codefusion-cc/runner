@@ -6,8 +6,9 @@
 //! Each shape is read from samples that fill every field it has, and written again: each must come out as it went
 //! in. Every field is listed with its kinds ([`fields`]), one the type leaves out included, and the test fails while
 //! a sample does not fill one: a field added to a shared type lands in the file. Each field is tried without its key:
-//! it is `required` when the type then refuses the sample, else `may be left out`, and the least sample is the full one
-//! without all that may be left out. Every object of a sample, given a key no build knows, must still be read: the
+//! it is `required` when the type then refuses the sample, else `may be left out`, and the least sample, kept in the
+//! file as the type writes it, is the full one without all that may be left out: a default changed or a new field
+//! written as `null` changes it. Every object of a sample, given a key no build knows, must still be read: the
 //! contract's rule that an added field keeps the number rests on that. Every value of each closed enum that reaches
 //! a shared file or the wire is written out, and a value added fails to compile here until it is listed.
 
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use cf_budget::Origin;
 use cf_guest_proto::{GuestEnd, StopReason, Workload};
 use cf_lifecycle::{End as SlotEnd, Phase};
-use cf_vmhost::contract::VM_HOST_FIXTURE_SHA256;
+use cf_vmhost::contract::VMHOST_NUMBERED;
 use cf_vmhost::control::Request;
 use cf_vmhost::{End, GuestKind, JobDisks, JobRequest, JobState, Layout, Stage, VMHOST_CONTRACT};
 use serde::Serialize;
@@ -26,7 +27,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::EndKind;
-use crate::records::{ENDS, PHASES, RECORDS_FIXTURE_SHA256, RULES, Record};
+use crate::records::{ENDS, PHASES, RECORDS_NUMBERED, RULES, Record};
 use crate::vms::{Spawned, VmHosts, scope_unit};
 
 const JOB: &str = "j0000001";
@@ -116,12 +117,14 @@ fn add_unknown(value: &mut Value) {
     }
 }
 
-/// The lines of a shared type `T`: for each of `samples` (a label, empty for the only one, and a sample that fills
-/// every field it has), the sample as `T` writes it and the least of it; then each field of all of them once, with
-/// its kinds and, for a key of an object, whether it is required.
+/// The lines of a shared type `T`, from `samples` (a label, empty for the only one, and a sample that fills every
+/// field it has): each field of all of them once, with its kinds and, for a key of an object, whether it is
+/// required; then the least of each sample as `T` writes it, which pins the defaults of what may be left out and the
+/// tags of an enum's values.
 fn shape<T: Serialize + DeserializeOwned>(name: &str, samples: &[(&str, Value)]) -> String {
     let reads = |value: &Value| serde_json::from_value::<T>(value.clone());
     let mut text = String::new();
+    let mut leasts = String::new();
     let mut fields: Vec<fields::Field> = Vec::new();
     let mut required: Vec<(String, bool)> = Vec::new();
     for (label, sample) in samples {
@@ -180,8 +183,7 @@ fn shape<T: Serialize + DeserializeOwned>(name: &str, samples: &[(&str, Value)])
         let least = reads(&least).unwrap_or_else(|error| {
             panic!("{key}: the sample without all that may be left out is not read: {error}")
         });
-        text += &format!("{key}: {}\n", serde_json::to_string(&read).expect("written"));
-        text += &format!(
+        leasts += &format!(
             "{key} least: {}\n",
             serde_json::to_string(&least).expect("written")
         );
@@ -195,16 +197,20 @@ fn shape<T: Serialize + DeserializeOwned>(name: &str, samples: &[(&str, Value)])
         }
         text += "\n";
     }
-    text
+    text + &leasts
 }
 
-/// The values of `values`, as they are written, on one line.
+/// The values of the enum `name`, as they are written, on one line: `values <name>`, which the guard asks for each
+/// enum a field names.
 fn values<T: Serialize>(name: &str, values: &[T]) -> String {
     let written: Vec<Value> = values
         .iter()
         .map(|value| serde_json::to_value(value).expect("written"))
         .collect();
-    format!("{name}: {}\n", serde_json::to_string(&written).expect("written"))
+    format!(
+        "values {name}: {}\n",
+        serde_json::to_string(&written).expect("written")
+    )
 }
 
 // Each `every_` function lists every value of an enum. Its match has no `_`: a value added fails to compile there
@@ -456,10 +462,10 @@ fn vm_host_contract() -> String {
          the daemon's contract_guard; never edited by hand.\n"
     );
     text += &shape::<JobState>("job-state", &[("", job_state_full())]);
-    text += &values("stages", &every_stage());
-    text += &values("ends", &every_end());
-    text += &values("guest ends", &every_guest_end());
-    text += &values("stop reasons", &every_stop_reason());
+    text += &values("Stage", &every_stage());
+    text += &values("End", &every_end());
+    text += &values("GuestEnd", &every_guest_end());
+    text += &values("StopReason", &every_stop_reason());
     let requests: Vec<(String, Value)> = every_request()
         .into_iter()
         .map(|request| {
@@ -479,7 +485,7 @@ fn vm_host_contract() -> String {
     text += &shape::<Request>("request", &requests);
     text += &shape::<JobRequest>("job-request", &[("", job_request_full())]);
     text += &shape::<Workload>("workload", &every_workload());
-    text += &values("guest kinds", &every_guest_kind());
+    text += &values("GuestKind", &every_guest_kind());
     text += &shape::<Spawned>(
         "pid-note",
         &[("", json!({"pid": 4242, "at": 1_700_000_000u64, "mark": 77}))],
@@ -596,27 +602,15 @@ fn records_contract() -> String {
 
 #[test]
 fn what_a_vm_host_of_another_build_shares_changes_only_with_its_number() {
-    let checked = cf_vmhost::contract::guard(
-        &vm_host_dir(),
-        "vm-host",
-        VMHOST_CONTRACT,
-        &vm_host_contract(),
-        "VMHOST_CONTRACT (crates/vmhost/src/contract.rs)",
-        VM_HOST_FIXTURE_SHA256,
-    );
+    let checked =
+        cf_vmhost::contract::guard(&vm_host_dir(), &VMHOST_NUMBERED, "vm-host", &vm_host_contract());
     assert_eq!(checked, Ok(()));
 }
 
 #[test]
 fn a_record_changes_only_with_its_rules() {
-    let checked = cf_vmhost::contract::guard(
-        &records_dir(),
-        "records",
-        RULES,
-        &records_contract(),
-        "RULES (crates/daemon/src/records.rs)",
-        RECORDS_FIXTURE_SHA256,
-    );
+    let checked =
+        cf_vmhost::contract::guard(&records_dir(), &RECORDS_NUMBERED, "records", &records_contract());
     assert_eq!(checked, Ok(()));
 }
 

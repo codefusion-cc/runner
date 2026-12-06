@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use cf_vmhost::contract::SANDBOX_FIXTURE_SHA256;
+use cf_vmhost::contract::VMHOST_NUMBERED;
 use cf_vmhost::{Layout, VMHOST_CONTRACT};
 use cf_vmm::{Disk, Network, VmSpec};
 use cf_vmm_ch::pins::{CLOUD_HYPERVISOR, CLOUD_HYPERVISOR_VERSION};
@@ -108,13 +108,6 @@ fn sandbox_contract() -> String {
 #[test]
 fn what_an_old_vm_host_starts_of_a_new_build_changes_only_with_the_contract_number() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vmhost/contract");
-    let checked = cf_vmhost::contract::guard(
-        &dir,
-        "sandbox",
-        VMHOST_CONTRACT,
-        &sandbox_contract(),
-        "VMHOST_CONTRACT (crates/vmhost/src/contract.rs)",
-        SANDBOX_FIXTURE_SHA256,
-    );
+    let checked = cf_vmhost::contract::guard(&dir, &VMHOST_NUMBERED, "sandbox", &sandbox_contract());
     assert_eq!(checked, Ok(()));
 }

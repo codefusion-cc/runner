@@ -1,6 +1,4 @@
 # What a service and a vm-host of another build share under VMHOST_CONTRACT 1. Written by the daemon's contract_guard; never edited by hand.
-job-state: {"job":"j0000001","pid":4242,"started_at":1700000000,"stage":"running","vm_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"image":"1.2.3","boots":2,"boot_ms":900,"usage":{"memory_bytes":1,"memory_peak_bytes":2,"cpu_usec":3,"disk_bytes":4,"pids":5,"memory_file_bytes":6,"pressure":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"memory_peak_no_cache_bytes":7},"resident_bytes":13,"scratch_bytes":14,"cpu_load":150,"pressure_peak":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"host_cpu":{"some":7,"full":8},"host_cpu_at":15,"host_cpu_peak":{"some":9,"full":10},"disk_read_bytes":16,"disk_written_bytes":17,"oom":{"process":{"pid":10,"name":"cc1","memory_bytes":9},"limit_bytes":11,"largest":[{"pid":10,"name":"cc1","memory_bytes":9},{"pid":12,"name":"cc1","memory_bytes":9}]},"end":{"end":"failed","message":"it failed","summary":{"end":{"kind":"stopped","reason":"timeout"},"exit_code":1,"signal":9,"usage":{"memory_bytes":1,"memory_peak_bytes":2,"cpu_usec":3,"disk_bytes":4,"pids":5,"memory_file_bytes":6,"pressure":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"memory_peak_no_cache_bytes":7},"disk_peak_bytes":18,"oom":{"process":{"pid":10,"name":"cc1","memory_bytes":9},"limit_bytes":11,"largest":[{"pid":10,"name":"cc1","memory_bytes":9},{"pid":12,"name":"cc1","memory_bytes":9}]},"wall_ms":19},"at":1700000100}}
-job-state least: {"job":"j0000001","pid":4242,"started_at":1700000000,"stage":"running","vm_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"image":"1.2.3","boots":2}
 job-state field .: struct JobState
 job-state field .job: str, required
 job-state field .pid: u32, required
@@ -104,28 +102,21 @@ job-state field .end.summary.oom.largest[].name: str, required
 job-state field .end.summary.oom.largest[].memory_bytes: u64, required
 job-state field .end.summary.wall_ms: u64, required
 job-state field .end.at: u64, required
-stages: ["booting","running","stopping","done","killing","ended"]
-ends: ["ok","oom","evicted-memory","evicted-disk","timeout","guest-lost","host-slept","failed","cancelled","boot-failed"]
-guest ends: [{"kind":"exited"},{"kind":"stopped","reason":"cancelled"},{"kind":"stopped","reason":"timeout"},{"kind":"stopped","reason":"evicted-memory"},{"kind":"stopped","reason":"evicted-disk"},{"kind":"stopped","reason":"host-slept"}]
-stop reasons: ["cancelled","timeout","evicted-memory","evicted-disk","host-slept"]
-request state: {"cmd":"state"}
-request state least: {"cmd":"state"}
-request stop cancelled: {"cmd":"stop","reason":"cancelled","grace_ms":30000}
-request stop cancelled least: {"cmd":"stop","reason":"cancelled","grace_ms":30000}
-request stop timeout: {"cmd":"stop","reason":"timeout","grace_ms":30000}
-request stop timeout least: {"cmd":"stop","reason":"timeout","grace_ms":30000}
-request stop evicted-memory: {"cmd":"stop","reason":"evicted-memory","grace_ms":30000}
-request stop evicted-memory least: {"cmd":"stop","reason":"evicted-memory","grace_ms":30000}
-request stop evicted-disk: {"cmd":"stop","reason":"evicted-disk","grace_ms":30000}
-request stop evicted-disk least: {"cmd":"stop","reason":"evicted-disk","grace_ms":30000}
-request stop host-slept: {"cmd":"stop","reason":"host-slept","grace_ms":30000}
-request stop host-slept least: {"cmd":"stop","reason":"host-slept","grace_ms":30000}
+job-state least: {"job":"j0000001","pid":4242,"started_at":1700000000,"stage":"running","vm_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"image":"1.2.3","boots":2}
+values Stage: ["booting","running","stopping","done","killing","ended"]
+values End: ["ok","oom","evicted-memory","evicted-disk","timeout","guest-lost","host-slept","failed","cancelled","boot-failed"]
+values GuestEnd: [{"kind":"exited"},{"kind":"stopped","reason":"cancelled"},{"kind":"stopped","reason":"timeout"},{"kind":"stopped","reason":"evicted-memory"},{"kind":"stopped","reason":"evicted-disk"},{"kind":"stopped","reason":"host-slept"}]
+values StopReason: ["cancelled","timeout","evicted-memory","evicted-disk","host-slept"]
 request field .: struct Request
 request field .cmd: str, required
 request field .reason: StopReason::cancelled StopReason::timeout StopReason::evicted-memory StopReason::evicted-disk StopReason::host-slept, required
 request field .grace_ms: u64, required
-job-request: {"job":"j0000001","host":"host-a","memory_bytes":2147483648,"cpus":2,"scratch_bytes":8589934592,"image":"1.2.3","workload":{"kind":"actions-runner","jit_config":"jit"},"env":[["NAME","value"]],"deadline_s":3600,"docker":true,"trusted":{"allow":{}},"guest":"macos","macos_store":"/store"}
-job-request least: {"job":"j0000001","host":"host-a","memory_bytes":2147483648,"cpus":2,"scratch_bytes":8589934592,"image":"1.2.3","workload":{"kind":"actions-runner","jit_config":"jit"},"env":[],"deadline_s":3600,"docker":false}
+request state least: {"cmd":"state"}
+request stop cancelled least: {"cmd":"stop","reason":"cancelled","grace_ms":30000}
+request stop timeout least: {"cmd":"stop","reason":"timeout","grace_ms":30000}
+request stop evicted-memory least: {"cmd":"stop","reason":"evicted-memory","grace_ms":30000}
+request stop evicted-disk least: {"cmd":"stop","reason":"evicted-disk","grace_ms":30000}
+request stop host-slept least: {"cmd":"stop","reason":"host-slept","grace_ms":30000}
 job-request field .: struct JobRequest
 job-request field .job: str, required
 job-request field .host: str, required
@@ -147,22 +138,20 @@ job-request field .trusted{key}: str
 job-request field .trusted{}: map
 job-request field .guest: GuestKind::macos, may be left out
 job-request field .macos_store: optional str, may be left out
-workload actions-runner: {"kind":"actions-runner","jit_config":"jit"}
-workload actions-runner least: {"kind":"actions-runner","jit_config":"jit"}
-workload command: {"kind":"command","argv":["/bin/true","x"]}
-workload command least: {"kind":"command","argv":["/bin/true","x"]}
+job-request least: {"job":"j0000001","host":"host-a","memory_bytes":2147483648,"cpus":2,"scratch_bytes":8589934592,"image":"1.2.3","workload":{"kind":"actions-runner","jit_config":"jit"},"env":[],"deadline_s":3600,"docker":false}
 workload field .: struct Workload
 workload field .kind: str, required
 workload field .jit_config: str, required
 workload field .argv: seq, required
 workload field .argv[]: str
-guest kinds: ["linux","macos"]
-pid-note: {"pid":4242,"at":1700000000,"mark":77}
-pid-note least: {"pid":4242,"at":1700000000}
+workload actions-runner least: {"kind":"actions-runner","jit_config":"jit"}
+workload command least: {"kind":"command","argv":["/bin/true","x"]}
+values GuestKind: ["linux","macos"]
 pid-note field .: struct Spawned
 pid-note field .pid: u32, required
 pid-note field .at: u64, required
 pid-note field .mark: optional u64, may be left out
+pid-note least: {"pid":4242,"at":1700000000}
 layout run: /state/run
 layout state: /state/run/j0000001.json
 layout socket: /state/run/j0000001.sock

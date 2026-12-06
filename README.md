@@ -559,16 +559,29 @@ wrote. What is in so far changes nothing a host does:
 - `VMHOST_CONTRACT` (`crates/vmhost/src/contract.rs`) numbers what a service and a vm-host of another build share:
   the state file, the control socket, the job request on its standard input, the `.pid` note, the folders, the
   command lines and the programs a vm-host starts. The record's `RULES` numbers the record. A field added that the
-  other side may ignore keeps a number; any other change raises it.
+  other side may ignore keeps a number: one that may be left out and that the type leaves out when it holds nothing
+  (`skip_serializing_if`). Any other change raises it, a new field written as `null` and a default changed among
+  them. A new field's absence must mean what a build without the field meant. No guard can check that; a reviewer
+  must.
 - `codefusion-runner version --contract` prints both numbers after the version's line. An update reads them from the
   new program and logs whether they are this build's (`shares_contract`). A program that fails that (a build from
   before answers with its usage) is asked its plain version and counts as "not the same", and so does one that says
   a line the reader does not know.
-- Guards: tests write each shared shape with every field and whether it may be left out, every value of each closed
-  enum, each path and command line out and compare it with `crates/vmhost/contract/<part>-<number>.txt` and
-  `crates/daemon/contract/records-<rules>.txt`, whose SHA-256 the code keeps beside the number. A change that only
-  adds a field that may be left out keeps the number: `CF_CONTRACT_WRITE=1` writes the file over, and the new hash
-  goes beside the number. Any other change fails until the number is raised. Never edit a kept file.
+- Guards: tests write each shared shape with every field and whether it may be left out, its least sample as the
+  type writes it, every value of each enum a field names, each path and command line out and compare it with
+  `crates/vmhost/contract/<part>-<number>.txt` and `crates/daemon/contract/records-<rules>.txt`, whose SHA-256 the
+  code keeps beside the number. A change that only adds keeps the number: every kept line is there byte for byte,
+  and each new one is a field that may be left out (or below a new one that may be, or the values of an enum only new
+  fields name). `CF_CONTRACT_WRITE=1` then writes the file over, and the new hash goes beside the number. Any other
+  change fails until the number is raised. Never edit a kept file; one written over for a change since taken back is
+  restored with `git checkout`. Raising `VMHOST_CONTRACT`, as the guard says it (`RULES` the same, with its one part):
+  1. raise it to the next number in `crates/vmhost/src/contract.rs`;
+  2. empty `VM_HOST_FIXTURE_SHA256` and `SANDBOX_FIXTURE_SHA256` there;
+  3. delete `crates/vmhost/contract/vm-host-<old>.txt` and `sandbox-<old>.txt` in the same change (git keeps them,
+     and the guard refuses a file of another number left beside the new one);
+  4. run `cargo test -p cf-daemon --lib contract_guard` and `cargo test -p cf-vmm-ch --test contract` with
+     `CF_CONTRACT_WRITE=1`: each writes its file under the new number and fails naming its hash;
+  5. put each hash in its constant and run both again without `CF_CONTRACT_WRITE`.
 
 Still missing before an update may restart at once: the switch itself (an argument of `update-to` the console sends
 per machine, and the command's name in what the Runner says it takes); the short wait for promised jobs and booting

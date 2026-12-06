@@ -1,6 +1,4 @@
 # The machine's record under RULES 2. Written by the daemon's contract_guard; never edited by hand.
-record: {"job":"j0000001","runner":"host-a-j0000001","runner_id":1,"scale_set_id":7,"repo":"org/app","size":"cf-2g","docker":true,"macos":true,"memory_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"origin":"claimed","slot":{"phase":4,"starts":1,"end":7,"oom":true,"ran_job":true,"up":true,"completed":true},"created_at":1,"boot":"boot-1","unregistered":true,"github":{"repo":"org/app","job":"build","workflow":"ci.yml","run_id":42,"event":"push","queued_at":2,"started_at":3,"result":"succeeded","completed_at":4,"inferred":true},"start_reported":true,"ended":{"kind":"success","at":5,"boot_ms":6,"memory_peak_bytes":7,"memory_peak_no_cache_bytes":8,"disk_peak_bytes":9,"cpu_usec":10,"wall_ms":11,"pressure_peak":{"memory":{"some":1,"full":2},"cpu":{"some":3,"full":4},"io":{"some":5,"full":6}},"host_cpu_peak":{"some":7,"full":8},"disk_read_bytes":12,"disk_written_bytes":13,"message":"done"},"end_reported":true,"oom":true,"rules":2,"test_run":{"label":"cf-2g","started_at":14},"probe":true}
-record least: {"job":"j0000001","runner":"host-a-j0000001","runner_id":null,"scale_set_id":7,"repo":"org/app","size":null,"docker":false,"memory_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"origin":"claimed","slot":null,"created_at":1,"boot":"boot-1","unregistered":true,"github":null,"start_reported":true,"ended":null,"end_reported":true,"oom":true,"rules":0}
 record field .: struct Record
 record field .job: str, required
 record field .runner: str, required
@@ -69,6 +67,7 @@ record field .test_run: optional struct TestRunFacts, may be left out
 record field .test_run.label: str, required
 record field .test_run.started_at: optional i64, may be left out
 record field .probe: bool, may be left out
+record least: {"job":"j0000001","runner":"host-a-j0000001","runner_id":null,"scale_set_id":7,"repo":"org/app","size":null,"docker":false,"memory_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"origin":"claimed","slot":null,"created_at":1,"boot":"boot-1","unregistered":true,"github":null,"start_reported":true,"ended":null,"end_reported":true,"oom":true,"rules":0}
 phases by number: Reserved Starting Retrying Idle Running Finishing Stopping Killing Released Asking
 ends by number: Ok Oom EvictedMemory EvictedDisk Timeout GuestLost HostSlept Stopped Lost StartFailed NoJob
 end kinds: success failure cancelled finished timeout guest-lost evicted-memory evicted-disk host-slept host-shutdown daemon-restart stopped start-failed no-job lost
