@@ -8,3 +8,4 @@ cc 7b7c4bbd6c58e4c147f42a794bba795afb190dbf2edd05b3301c4e24fdf79b3a # shrinks to
 cc 12ff10ac0548bb109dc56e998cd7cdad08fa2a60fe3f5c96a940e4055232c9b8 # shrinks to secret = "a_AaAaA++-0+Aa=0/=+_", cut = 8, keep = 0, before = "", after = "", prefixed = false
 cc 6aebea2b5b4a592ddf149357f72a665bed9a13d8e2d2df9c7e3f1be0086599cf # shrinks to before = "", after = "", secret = "a é 0^ 0", cut = 30
 cc ab1e029d749b76aaabf815c31500036a5810282cc39821d1700b833ad4a4b9c2 # shrinks to secret = "\t漢a0^0^ ", cut = 15, before = "", after = "", space_before = "\u{b}", space_after = "", crlf = false, whole = true
+cc c1249d510ae641e4fa402c66f7cd90f864c9dfacc6cf7902bc0c591adf39b246 # shrinks to secret = "^a0A0a  0(", cut = 64, crlf = false

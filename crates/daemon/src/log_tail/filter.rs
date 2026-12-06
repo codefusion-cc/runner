@@ -18,9 +18,11 @@
 //! of 4 to 7 bytes of any of a held value's forms goes too when it is at least half the form or 6 bytes long: the
 //! start of a form at a line's end, its end at a line's start. What the console shows there as a blank or as U+FFFD
 //! (whitespace, a control character, U+FFFD itself: a character the window cut in two) is skipped over to find it,
-//! and a space or tab at the piece's own edge is part of it. So a value cut in two over lines always loses its longer
-//! piece, and a line still being written shows no such start of one. A shorter piece stays: a value with fewer than 8
-//! bytes that are not whitespace, cut over three lines or more, can leave all its pieces.
+//! and so is an escape cut in two (`%` or `%4` at a line's end, the digits of it that start the next line); a space
+//! or tab at the piece's own edge is part of it. A piece may cut a character, as a URL-encoded value can be cut. So a
+//! value cut in two over lines always loses its longer piece, and a line still being written shows no such start of
+//! one. A shorter piece stays: a value with fewer than 8 bytes that are not whitespace, cut over three lines or more,
+//! can leave all its pieces, and half a byte of an escape cut in two can stay beside a piece that goes.
 //!
 //! Every copy of a held value made here is zeroed when it is dropped ([`cf_secret::Wiped`]), and so is every copy of
 //! the text: it holds what the filter removes.
@@ -275,11 +277,6 @@ fn packed(piece: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
-/// Whether `at` is where a character of `bytes`, UTF-8, starts or ends: not on a continuation byte.
-fn on_character(bytes: &[u8], at: usize) -> bool {
-    bytes.get(at).is_none_or(|b| (*b as i8) >= -0x40)
-}
-
 /// Whether `c` shows on the console as a blank or as U+FFFD: whitespace, a control character (each but a tab is
 /// shown as U+FFFD) or U+FFFD itself, what a character the window cut in two becomes.
 fn blank(c: char) -> bool {
@@ -294,11 +291,18 @@ fn one_blank(bytes: &[u8]) -> bool {
     })
 }
 
-/// How many bytes the [`blank`] character that ends at `at` in `line` has; 0 when none does.
-fn blank_before(line: &[u8], at: usize) -> usize {
-    (1..=at.min(4))
-        .find(|&width| one_blank(&line[at - width..at]))
-        .unwrap_or(0)
+/// How many bytes the [`blank`] character that ends at `at` in `line` has, or how many of an escape cut in two (`%` or
+/// `%` and a hex digit) end there; 0 when neither does.
+fn edge_before(line: &[u8], at: usize) -> usize {
+    if let Some(width) = (1..=at.min(4)).find(|&width| one_blank(&line[at - width..at])) {
+        width
+    } else if line[..at].ends_with(b"%") {
+        1
+    } else if at >= 2 && line[at - 2] == b'%' && line[at - 1].is_ascii_hexdigit() {
+        2
+    } else {
+        0
+    }
 }
 
 /// How many bytes the [`blank`] character that starts at `at` in `line` has; 0 when none does.
@@ -308,9 +312,14 @@ fn blank_after(line: &[u8], at: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// How many bytes at the start of `line` are [`blank`] characters.
-fn edge_start(line: &[u8]) -> usize {
-    let mut at = 0;
+/// How many bytes at the start of `line` are its edge: [`blank`] characters and, when the line before ended in an
+/// escape cut in two (`cut`), the one or two hex digits of it that came first.
+fn edge_start(line: &[u8], cut: bool) -> usize {
+    let mut at = if cut {
+        line.iter().take(2).take_while(|b| b.is_ascii_hexdigit()).count()
+    } else {
+        0
+    };
     loop {
         match blank_after(line, at) {
             0 => return at,
@@ -319,15 +328,21 @@ fn edge_start(line: &[u8]) -> usize {
     }
 }
 
-/// How many bytes at the end of `line` are [`blank`] characters.
+/// How many bytes at the end of `line` are its edge: [`blank`] characters and an escape cut in two.
 fn edge_end(line: &[u8]) -> usize {
     let mut at = line.len();
     loop {
-        match blank_before(line, at) {
+        match edge_before(line, at) {
             0 => return line.len() - at,
             width => at -= width,
         }
     }
+}
+
+/// Whether `line` ends, but for whitespace, in an escape cut in two: `%`, or `%` and a hex digit.
+fn ends_in_cut_escape(line: &[u8]) -> bool {
+    let line = line.trim_ascii_end();
+    line.ends_with(b"%") || matches!(line, [.., b'%', digit] if digit.is_ascii_hexdigit())
 }
 
 impl Edges {
@@ -337,15 +352,12 @@ impl Edges {
         for form in forms {
             let n = form.len();
             // The longer half of any cut is at least half the form: never shorter than that, never shorter than 4, and
-            // at most 6 for a form of 12 bytes or more, so a piece of a common word is not taken for one.
+            // at most 6 for a form of 12 bytes or more, so a piece of a common word is not taken for one. A piece may
+            // cut a character: URL-encoded, a value can be cut between the bytes of one, and the decoded text has them.
             let least = n.div_ceil(2).clamp(EDGE_MIN, 6);
             for k in least..n.min(PIECE) {
-                if on_character(form, k) {
-                    starts.push(packed(&form[..k]));
-                }
-                if on_character(form, n - k) {
-                    ends.push(packed(&form[n - k..]));
-                }
+                starts.push(packed(&form[..k]));
+                ends.push(packed(&form[n - k..]));
             }
         }
         starts.sort_unstable();
@@ -356,14 +368,16 @@ impl Edges {
     }
 
     /// A line's edge is its first or last byte, or any byte of the [`blank`] characters there (an indent, a trailing
-    /// space, the `\r` of a CRLF, a character the window cut in two, a control character): a piece may itself start or
-    /// end with a space, so these are not trimmed away first.
+    /// space, the `\r` of a CRLF, a character the window cut in two, a control character), of an escape cut in two at
+    /// its end or of what came first of it at the next line's start: a piece may itself start or end with a space, so
+    /// these are not trimmed away first.
     fn find(&self, text: &[u8], found: &mut Vec<(usize, usize)>) {
         if self.starts.is_empty() && self.ends.is_empty() {
             return;
         }
+        let mut cut = false;
         for (line_start, line) in lines(text) {
-            let lead = edge_start(line);
+            let lead = edge_start(line, cut);
             let trail = edge_end(line);
             // The start of a value at the end of the line, the longest first.
             for b in line.len() - trail..=line.len() {
@@ -383,6 +397,7 @@ impl Edges {
                     found.push((line_start + a, line_start + a + k));
                 }
             }
+            cut = ends_in_cut_escape(line);
         }
     }
 }
