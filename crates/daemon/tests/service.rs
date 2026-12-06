@@ -688,6 +688,7 @@ fn parts_with(
         status: Some(cf_daemon::holds::status_file(folder)),
         settings: Some(settings.clone()),
         held_key: None,
+        log: Some(cf_daemon::log_tail::log_file(folder)),
     }
 }
 
@@ -5604,6 +5605,7 @@ async fn a_runner_from_a_release_updates_only_to_a_commit_and_waits_for_its_mach
             "stop-runner",
             "update-to",
             "settings",
+            "log-tail",
             "test-run"
         ])
     );
@@ -5723,6 +5725,7 @@ async fn a_runner_with_nowhere_to_update_from_offers_no_update() {
             "restart",
             "stop-runner",
             "settings",
+            "log-tail",
             "test-run"
         ])
     );
@@ -6710,6 +6713,7 @@ async fn the_report_says_the_commands_the_runner_does_and_its_limits() {
             "update",
             "update-to",
             "settings",
+            "log-tail",
             "test-run"
         ])
     );
@@ -9692,5 +9696,281 @@ async fn an_own_runner_no_job_came_to_ends_as_waited_out() {
     assert_eq!(
         own_ends(&rig),
         [(own, "waited-out".to_string(), "no-job".to_string())]
+    );
+}
+
+/// The Runner's own log as it stands before a test asks for it.
+fn write_log(folder: &std::path::Path, text: &str) -> std::path::PathBuf {
+    let log = cf_daemon::log_tail::log_file(folder);
+    std::fs::create_dir_all(log.parent().expect("logs")).expect("logs");
+    std::fs::write(&log, text).expect("log");
+    log
+}
+
+/// The console asks for the newest lines of the Runner's log as it asks for any command: they come back with their
+/// count, without the secrets the Runner holds, and the Runner logs nothing of what was asked or answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_tail_answers_the_newest_lines_without_the_runners_secrets_and_logs_none_of_them() {
+    use base64::Engine as _;
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = rig.job_running().await;
+    rig.stop_pump().await;
+    // The console's token and the JIT configuration GitHub gave for the running job, each broken in two by a space
+    // as the logger writes a line break: no half has the shape of a secret, so only what the Runner holds finds them.
+    let token = rig.token.expose().clone();
+    let jit = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("jit-config-for-{runner}"));
+    let (t1, t2) = token.split_at(token.len() / 2);
+    let (j1, j2) = jit.split_at(jit.len() / 2);
+    let written = format!(
+        "2026-12-06T10:00:00Z INFO  cf_daemon::service an older line\n\
+         2026-12-06T10:00:01Z INFO  cf_daemon::service the first line asked for\n\
+         2026-12-06T10:00:02Z WARN  cf_daemon::service the console said {t1} {t2} by mistake\n\
+         2026-12-06T10:00:03Z WARN  cf_daemon::machines a JIT configuration {j1} {j2} by mistake\n"
+    );
+    let log = write_log(rig.folder.path(), &written);
+    // The Runner's own lines go on being written as it works: the ones written here are those asked for.
+    let tail = rig.console.queue_command(
+        "log-tail",
+        Some(json!({"lines": 3, "contains": "2026-12-06T10:00:0"})),
+    );
+    let probe = rig
+        .console
+        .queue_command("log-tail", Some(json!({"lines": 3, "contains": "PROBE-7f3a"})));
+    // What the Runner keeps for the console between reports, read after each: it goes once the console has it.
+    let mut results = String::new();
+    {
+        // The Runner logs to that log while it does the commands, as the service does.
+        let _logged = tracing::subscriber::set_default(cf_daemon::Lines::new(&log, cf_daemon::ROLL_AT));
+        for _ in 0..4 {
+            rig.service.report().await;
+            results += &std::fs::read_to_string(rig.folder.path().join("results.json")).unwrap_or_default();
+        }
+    }
+    let heard = &results_of(&rig.console, &tail)[0];
+    assert_eq!(
+        (&heard["ok"], &heard["message"]),
+        (&json!(true), &json!("3 lines"))
+    );
+    assert_eq!(
+        heard["log"],
+        json!(
+            "2026-12-06T10:00:01Z INFO  cf_daemon::service the first line asked for\n\
+             2026-12-06T10:00:02Z WARN  cf_daemon::service the console said [removed] by mistake\n\
+             2026-12-06T10:00:03Z WARN  cf_daemon::machines a JIT configuration [removed] by mistake"
+        )
+    );
+    let probed = &results_of(&rig.console, &probe)[0];
+    assert_eq!(
+        (&probed["ok"], &probed["message"], &probed["log"]),
+        (&json!(true), &json!("0 lines"), &json!(""))
+    );
+    // The log grew by what the Runner says of the commands, and by nothing of what they asked or answered.
+    let after = std::fs::read_to_string(&log).expect("log");
+    let grown = after.strip_prefix(&written).expect("the log was only added to");
+    // What it says of them is there: a log that got none of the Runner's lines would show nothing it should not.
+    for id in [&tail, &probe] {
+        assert!(
+            grown.contains(&format!("a command of the console id={id} kind=log-tail\n")),
+            "{grown}"
+        );
+    }
+    assert!(
+        grown.contains(&format!("a result for the console id={tail} ok=true 3 lines\n")),
+        "{grown}"
+    );
+    assert!(
+        grown.contains(&format!("a result for the console id={probe} ok=true 0 lines\n")),
+        "{grown}"
+    );
+    for never in [
+        "PROBE-7f3a",
+        "10:00:0",
+        "by mistake",
+        cf_daemon::log_tail::REMOVED,
+    ] {
+        assert!(!grown.contains(never), "{never:?} in {grown}");
+    }
+    // Neither held value, nor a half of one, reaches anything the Runner says or keeps: the reports, the results it
+    // keeps for the console, the status it writes for the owner, its log, a panic's message.
+    let status =
+        std::fs::read_to_string(cf_daemon::holds::status_file(rig.folder.path())).expect("status.json");
+    let reports = serde_json::to_string(&rig.console.reports()).expect("reports");
+    assert!(
+        reports.contains("[removed] by mistake"),
+        "the answer went in a report"
+    );
+    assert!(results.contains("[removed] by mistake"), "the answer was kept");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::hint::black_box(Err::<(), _>(rig.token.clone())).expect("the token");
+    }))
+    .expect_err("a panic");
+    let panicked = panicked.downcast_ref::<String>().expect("a message").clone();
+    assert_eq!(panicked, "the token: Secret(..)");
+    for (said, text) in [
+        ("a report", &reports),
+        ("results.json", &results),
+        ("status.json", &status),
+        ("the log", &after),
+        ("a panic", &panicked),
+    ] {
+        for value in [token.as_str(), jit.as_str(), t1, t2, j1, j2] {
+            let seen = text.matches(value).count();
+            // The halves are in the lines written before, as the test wrote them, and only there.
+            let before = if said == "the log" {
+                written.matches(value).count()
+            } else {
+                0
+            };
+            assert_eq!(seen, before, "{said} has {value}");
+        }
+    }
+}
+
+/// A `log-tail` that fails says why, and carries no lines; an empty log is no failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_tail_that_fails_says_why_and_carries_no_lines() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    let missing = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    let none = rig.console.queue_command("log-tail", None);
+    let zero = rig.console.queue_command("log-tail", Some(json!({"lines": 0})));
+    let path = rig
+        .console
+        .queue_command("log-tail", Some(json!({"lines": 501, "path": "/etc/passwd"})));
+    let wordy = rig
+        .console
+        .queue_command("log-tail", Some(json!({"lines": 5, "contains": "x".repeat(101)})));
+    rig.service.report().await;
+    rig.service.report().await;
+    for (id, why) in [
+        (&missing, "runner.log is not there"),
+        (&none, "the command has no arguments"),
+        (&zero, "`lines` is not a whole number from 1 to 500"),
+        (&path, "`lines` is not a whole number from 1 to 500"),
+        (&wordy, "`contains` is not a text of at most 100 characters"),
+    ] {
+        let heard = &results_of(&rig.console, id)[0];
+        assert_eq!((&heard["ok"], &heard["message"]), (&json!(false), &json!(why)));
+        assert!(heard.get("log").is_none(), "no lines with a failure: {heard}");
+    }
+    write_log(rig.folder.path(), "");
+    let empty = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    rig.service.report().await;
+    rig.service.report().await;
+    let heard = &results_of(&rig.console, &empty)[0];
+    assert_eq!(
+        (&heard["ok"], &heard["message"], &heard["log"]),
+        (&json!(true), &json!("0 lines"), &json!(""))
+    );
+}
+
+/// No report carries the lines of two `log-tail`s: each goes with a report of its own, in its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_report_carries_the_lines_of_one_log_tail_at_most() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    write_log(rig.folder.path(), &"a plain line of the log\n".repeat(600));
+    let asked: Vec<String> = (0..3)
+        .map(|_| rig.console.queue_command("log-tail", Some(json!({"lines": 500}))))
+        .collect();
+    for _ in 0..6 {
+        rig.service.report().await;
+    }
+    for report in rig.console.reports() {
+        let with_lines = report["results"].as_array().map_or(0, |results| {
+            results.iter().filter(|r| r.get("log").is_some()).count()
+        });
+        assert!(with_lines <= 1, "{with_lines} in one report");
+    }
+    for id in &asked {
+        let heard = results_of(&rig.console, id);
+        assert_eq!(heard.len(), 1, "each heard once: {heard:?}");
+        assert_eq!(heard[0]["message"], json!("500 lines"));
+    }
+}
+
+/// A Runner whose service has no log to read answers `log-tail` as one that does not know the kind (an old Runner)
+/// answers it, and does not say it does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_without_its_log_answers_log_tail_as_any_kind_it_does_not_do() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    write_log(rig.folder.path(), "a line\n");
+    let mut parts = parts_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            Some(&rig.updates),
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        |_| {},
+    );
+    parts.log = None;
+    let old = Service::new(parts);
+    old.discover().await;
+    let unknown = rig.console.queue_command("log-tails", Some(json!({"lines": 5})));
+    let id = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    old.report().await;
+    old.report().await;
+    let heard = &results_of(&rig.console, &id)[0];
+    assert_eq!(
+        (&heard["ok"], &heard["message"]),
+        (&json!(false), &json!("this Runner does not do `log-tail` yet"))
+    );
+    assert!(heard.get("log").is_none(), "{heard}");
+    // The very answer of a kind it never knew.
+    let never = &results_of(&rig.console, &unknown)[0];
+    assert_eq!(
+        (&never["ok"], &never["message"]),
+        (&json!(false), &json!("this Runner does not do `log-tails` yet"))
+    );
+    let commands = serde_json::to_value(old.status()).expect("a report")["status"]["commands"].clone();
+    assert!(
+        !commands
+            .as_array()
+            .expect("commands")
+            .contains(&json!("log-tail")),
+        "{commands}"
+    );
+}
+
+/// The lines of a `log-tail` wait for the console as any result does: through a report that fails and a Runner that
+/// starts again, they arrive once, as they were read, and the command is not done again on a log that changed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_tails_lines_arrive_once_after_a_failed_report_and_a_restart() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    write_log(rig.folder.path(), "the line read\n");
+    let id = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    rig.service.report().await;
+    rig.console.down(true);
+    rig.service.report().await;
+    assert!(results_of(&rig.console, &id).is_empty(), "the console was down");
+    // What the next Runner would read, were the command done again.
+    write_log(rig.folder.path(), "a line written since\n");
+    rig.console.down(false);
+    rig.restart().await;
+    until("the result at the console", || {
+        !results_of(&rig.console, &id).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let heard = results_of(&rig.console, &id);
+    assert_eq!(heard.len(), 1, "once: {heard:?}");
+    assert_eq!(
+        (&heard[0]["ok"], &heard[0]["message"], &heard[0]["log"]),
+        (&json!(true), &json!("1 line"), &json!("the line read"))
     );
 }

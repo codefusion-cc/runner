@@ -21,10 +21,11 @@ pub const UNIT: &str = "codefusion-runner.service";
 /// of [`crate::service::FAILED_START_WAIT`] itself before it ends, which keeps it to two tries and two lines in the log
 /// a minute as launchd's `ThrottleInterval` does, and `StartLimitIntervalSec=0` lets it try for as long as it takes.
 /// `Type=exec` makes `systemctl start` fail when the program cannot be run at all.
-/// `TimeoutStopSec` gives it the time to close its sessions at GitHub. Each vm-host runs in a scope of its own, so
-/// `KillMode=mixed` ends only what the Runner itself left in the unit once it is gone, never a machine. The output
-/// goes to a file of the state folder, beside the Runner's own log, as on a Mac. Nothing in it confines the Runner:
-/// its vm-hosts make namespaces, cgroups and taps, and open `/dev/kvm`.
+/// `TimeoutStopSec` gives it the time to close its sessions at GitHub. `LimitCORE=0`, soft limit and hard: no process
+/// of the unit may dump core, which would put the secrets the Runner holds on disk. Each vm-host runs in a scope of
+/// its own, so `KillMode=mixed` ends only what the Runner itself left in the unit once it is gone, never a machine.
+/// The output goes to a file of the state folder, beside the Runner's own log, as on a Mac. Nothing in it confines
+/// the Runner: its vm-hosts make namespaces, cgroups and taps, and open `/dev/kvm`.
 pub fn unit(program: &Path, config: &Path, state_dir: &Path, log: &Path) -> Result<String, String> {
     Ok(format!(
         "# Written by `codefusion-runner install`; `codefusion-runner uninstall` removes it.
@@ -41,6 +42,7 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=90
 KillMode=mixed
+LimitCORE=0
 StandardOutput=append:{log}
 StandardError=append:{log}
 
@@ -300,6 +302,24 @@ mod tests {
         ] {
             assert!(value(&text, key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn no_process_of_the_runner_may_dump_core() {
+        let text = unit(
+            Path::new("/p"),
+            Path::new("/c"),
+            Path::new("/s"),
+            Path::new("/s/l"),
+        )
+        .expect("a unit");
+        let service = text
+            .split("[Service]\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("[Service]");
+        // One number is the soft limit and the hard one: no process of the unit can raise it.
+        assert_eq!(value(service, "LimitCORE"), ["0"], "{text}");
     }
 
     #[test]

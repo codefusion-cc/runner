@@ -787,7 +787,7 @@ impl Config {
 
     /// Where the service writes its log.
     pub fn log(&self) -> PathBuf {
-        self.state_dir.join("logs").join("runner.log")
+        cf_daemon::log_tail::log_file(&self.state_dir)
     }
 
     /// The installed program: a copy of its own, so that a build folder can go away.

@@ -32,6 +32,11 @@ mod vm;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // A core dump would put the secrets this process holds on disk: none, of it or of what it starts, and none can
+    // be allowed again. The unit and the agent's list say so too.
+    if let Err(error) = cf_secret::no_core_dumps() {
+        eprintln!("codefusion-runner: core dumps could not be turned off: {error}");
+    }
     #[cfg(target_os = "linux")]
     {
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();

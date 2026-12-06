@@ -12,6 +12,7 @@ cf-guest-proto = { path = "../guest-proto" }
 cf-lifecycle = { path = "../lifecycle" }
 cf-vmhost = { path = "../vmhost" }
 cf-vmm-oci = { path = "../vmm-oci" }
+base64.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,6 +36,7 @@ cf-host-macos = { path = "../host-macos" }
 cf-host-linux = { path = "../host-linux" }
 
 [dev-dependencies]
+cf-secret = { path = "../secret", features = ["watch"] }
 cf-test-program = { path = "../test-program" }
 cf-fake-console = { path = "../fake-console" }
 cf-fake-github = { path = "../fake-github" }

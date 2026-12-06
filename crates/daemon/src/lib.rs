@@ -15,6 +15,7 @@ pub mod first;
 pub mod held;
 pub mod holds;
 mod log;
+pub mod log_tail;
 mod machines;
 mod making;
 pub mod names;

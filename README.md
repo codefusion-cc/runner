@@ -256,6 +256,13 @@ machine runs the agent embedded in the Runner (`crates/daemon/src/test_run/agent
 console as git bundles, runs the suite and sends its output to the console itself. The console's page and job events
 show it as a job of workflow `test-remote` on a machine named `tr-…`; nothing of it is registered at GitHub.
 
+`log-tail` (`{"lines": 1 to 500, "contains": "<text>"}`) sends the console the newest lines of the Runner's own log,
+`<state>/logs/runner.log`, at most 64 KiB of them. Before anything leaves the host, every secret the Runner holds or
+held in the last day, every value of its environment variables named `*_TOKEN`, `*_KEY`, `*_SECRET` or `*_PASSWORD`,
+and the shapes of secrets it knows (GitHub's tokens, JWTs, `Authorization` values) are replaced with `[removed]`;
+`contains` is matched after that. Neither the Runner nor a process it starts leaves a core dump, which would put its
+secrets on disk.
+
 Before anything Docker comes to a host, the Runner checks that Docker starts in its job machines: at its start, once
 the budget gives a slot, it boots one machine of the smallest size with Docker, which waits two minutes for `docker
 info`. Until that check ends Docker is unknown and nothing is refused. A check whose machine ended for something
