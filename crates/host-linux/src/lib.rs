@@ -3,8 +3,9 @@
 //!
 //! - [`LinuxHost`] reads `/proc/meminfo` (`MemAvailable`, swap), `/proc/vmstat` (`pswpout`), `/proc/swaps`, PSI's
 //!   `/proc/pressure/memory` when the kernel has it, the thermal zones and their trip points, the power supplies,
-//!   and `statvfs` of the state folder. It only reads; nothing here changes the host. PSI's `cpu` and `io` files
-//!   are not read: the budget decides by memory, heat, power and disk, and has no use for them.
+//!   and `statvfs` of the state folder. It only reads; nothing here changes the host. PSI's `cpu` file is not
+//!   read, and its `io` file ([`io_pressure`]) only for the console's page: the budget decides by memory, heat,
+//!   power and disk space, and has no use for them.
 //! - [`Raw`] is what Linux answered and [`reading`] what the budget gets from it, a pure function; [`parse`] reads
 //!   the text of each file. Both are tested on every platform.
 //! - For the console's page and the daemon: [`boot_session`], [`boot_time`], [`model`], [`battery`],
@@ -27,5 +28,6 @@ pub use convert::{
 pub use host::LinuxHost;
 pub use parse::{CpuTicks, Psi, Swap};
 pub use read::{
-    Process, battery, boot_session, boot_time, fast_cpus, host_name, load, model, process, program_of, under,
+    Process, battery, boot_session, boot_time, fast_cpus, host_name, io_pressure, load, model, process,
+    program_of, under,
 };

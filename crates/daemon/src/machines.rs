@@ -151,6 +151,12 @@ pub struct MachineFacts {
     pub pressure_peak: Option<Pressure>,
     /// The worst wait of the machine's vCPUs for the host's CPUs.
     pub host_cpu_peak: Option<Psi>,
+    /// The worst wait of the host's tasks for its disks while the machine ran.
+    pub host_io_peak: Option<Psi>,
+    /// What the job's machines read from the host's disks, in bytes.
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them, in bytes.
+    pub disk_written_bytes: Option<u64>,
 }
 
 /// Where job reports go: the console's queue.
@@ -214,6 +220,10 @@ pub struct MachineStatus {
     pub pressure: Option<Pressure>,
     /// How long the machine's vCPUs waited for the host's CPUs over the last 10 s.
     pub host_cpu: Option<Psi>,
+    /// What the job's machines read from the host's disks so far, in bytes.
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them so far, in bytes.
+    pub disk_written_bytes: Option<u64>,
     /// GitHub's job, once it took one.
     pub github: Option<GithubJob>,
 }
@@ -1370,6 +1380,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             wall_ms: summary.map(|s| s.wall_ms),
             pressure_peak: job.last.as_ref().and_then(|s| s.pressure_peak),
             host_cpu_peak: job.last.as_ref().and_then(|s| s.host_cpu_peak),
+            host_io_peak: job.last.as_ref().and_then(|s| s.host_io_peak),
             disk_read_bytes: job.last.as_ref().and_then(|s| s.disk_read_bytes),
             disk_written_bytes: job.last.as_ref().and_then(|s| s.disk_written_bytes),
             message: vm_end.and_then(|e| e.message.clone()),
@@ -2014,6 +2025,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                         .and_then(|s| Some(s.cpu_load?.min(s.cpus.saturating_mul(100)))),
                     pressure: job.last.as_ref().and_then(|s| s.usage.as_ref()?.pressure),
                     host_cpu: job.last.as_ref().and_then(|s| s.host_cpu),
+                    disk_read_bytes: job.last.as_ref().and_then(|s| s.disk_read_bytes),
+                    disk_written_bytes: job.last.as_ref().and_then(|s| s.disk_written_bytes),
                     github: reported_job(&job.record),
                 })
                 .collect(),
@@ -2169,6 +2182,9 @@ fn facts(record: &Record) -> MachineFacts {
         wall_ms: ended.and_then(|e| e.wall_ms),
         pressure_peak: ended.and_then(|e| e.pressure_peak),
         host_cpu_peak: ended.and_then(|e| e.host_cpu_peak),
+        host_io_peak: ended.and_then(|e| e.host_io_peak),
+        disk_read_bytes: ended.and_then(|e| e.disk_read_bytes),
+        disk_written_bytes: ended.and_then(|e| e.disk_written_bytes),
     }
 }
 

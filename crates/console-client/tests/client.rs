@@ -295,6 +295,8 @@ async fn a_report_gets_the_answer_and_arrives_as_the_contract_has_it() {
                 io: cf_console_client::Share { some: 20, full: 10 },
             }),
             host_cpu: Some(cf_console_client::Share { some: 730, full: 0 }),
+            disk_read_bytes: Some(0),
+            disk_written_bytes: Some(12 << 30),
         }),
         size: Some("cf-4g".into()),
         counted_bytes: Some(4 << 30),
@@ -325,6 +327,22 @@ async fn a_report_gets_the_answer_and_arrives_as_the_contract_has_it() {
     assert_eq!(sent["status"]["runners"][0]["scaleSet"], 4);
     assert_eq!(sent["status"]["runners"][0]["job"]["runId"], 7);
     assert_eq!(sent["status"]["runners"][0]["usage"]["memoryBytes"], 1 << 30);
+    // The disk figures a console from before them drops, and this one took.
+    assert_eq!(sent["status"]["runners"][0]["usage"]["diskReadBytes"], 0);
+    assert_eq!(
+        sent["status"]["runners"][0]["usage"]["diskWrittenBytes"],
+        12u64 << 30
+    );
+    assert_eq!(
+        sent["status"]["host"]["ioPressure"],
+        json!({"some": 6025, "full": 4210})
+    );
+    assert_eq!(
+        sent["jobs"][0]["machine"]["hostIoPeak"],
+        json!({"some": 9900, "full": 6150})
+    );
+    assert_eq!(sent["jobs"][0]["machine"]["diskReadBytes"], 3u64 << 30);
+    assert_eq!(sent["jobs"][0]["machine"]["diskWrittenBytes"], 41u64 << 30);
     assert_eq!(sent["activity"]["cpuPercent"], 25.0);
     assert_eq!(sent["results"][0]["id"], "old");
     // The Runner's own fields travel with the event; `outOfMemory` is left out when false, as the contract says.
@@ -1058,6 +1076,37 @@ fn the_cpu_wait_travels_with_the_host_and_a_report_without_it_is_what_it_was() {
         .remove("cpuWait");
     let read: cf_console_client::Status = serde_json::from_value(older).expect("read");
     assert_eq!(read, without);
+}
+
+#[test]
+fn the_disk_figures_are_left_out_when_unknown_and_a_report_without_them_reads_as_none() {
+    let mut without = status("host-g");
+    without.host.as_mut().expect("a host").io_pressure = None;
+    let sent = serde_json::to_value(&without).expect("json");
+    assert!(sent["host"].get("ioPressure").is_none(), "{sent}");
+    let read: cf_console_client::Status = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, without);
+
+    let mut machine = event(1).machine.expect("a machine");
+    let with = machine.clone();
+    machine.host_io_peak = None;
+    machine.disk_read_bytes = None;
+    machine.disk_written_bytes = None;
+    let sent = serde_json::to_value(&machine).expect("json");
+    for key in ["hostIoPeak", "diskReadBytes", "diskWrittenBytes"] {
+        assert!(sent.get(key).is_none(), "{key}: {sent}");
+    }
+    let read: cf_console_client::MachineInfo = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, machine);
+    // The most a counter holds travels as it is.
+    let full = cf_console_client::MachineInfo {
+        disk_written_bytes: Some(u64::MAX),
+        ..with
+    };
+    let sent = serde_json::to_value(&full).expect("json");
+    assert_eq!(sent["diskWrittenBytes"], json!(u64::MAX));
+    let read: cf_console_client::MachineInfo = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, full);
 }
 
 // added: the hold in force travels as whole seconds at the top of the status, 0 included, and a report without it, a

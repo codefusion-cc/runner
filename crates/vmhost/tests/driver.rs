@@ -365,6 +365,10 @@ fn a_guest_that_never_answers_is_booted_twice_and_the_job_fails_to_boot() {
         (Some(600 << 20), Some(2 << 20)),
         "both machines' counts add up, the formatter's not among them"
     );
+    assert_eq!(
+        state.host_io_peak, None,
+        "a host that keeps no such account says none, not 0"
+    );
     let ended = state.end.unwrap();
     assert_eq!((ended.end, state.boots), (End::BootFailed, 2));
     assert!(ended.message.unwrap().contains("not ready"));
@@ -462,6 +466,12 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
         full: 300,
     };
     vmm.stall(Some(stalled));
+    // The host's tasks wait for its disks most of the time.
+    let disk_bound = Psi {
+        some: 9900,
+        full: 6150,
+    };
+    vmm.host_io(Some(disk_bound));
     // It read and wrote its disks.
     vmm.disk(Some(DiskIo {
         read_bytes: 7 << 30,
@@ -480,6 +490,7 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
             };
             // The wait eases before the stop: the job's worst stays what it was.
             vmm.stall(Some(Psi { some: 100, full: 0 }));
+            vmm.host_io(Some(Psi { some: 0, full: 0 }));
             // A look that finds only the machine's network helper, its monitor gone: the counts never shrink.
             vmm.disk(Some(DiskIo {
                 read_bytes: 4096,
@@ -536,6 +547,11 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
         (state.host_cpu, state.host_cpu_peak),
         (None, Some(stalled)),
         "the job's end keeps its worst wait"
+    );
+    assert_eq!(
+        (running.host_io_peak, state.host_io_peak),
+        (Some(disk_bound), Some(disk_bound)),
+        "the worst wait for the host's disks while the job ran, not the calm before its end"
     );
     assert_eq!(JobState::read(&layout, "a").unwrap().resident_bytes, None);
     let stop = stops.recv().unwrap();
@@ -1540,4 +1556,39 @@ fn every_machine_of_a_job_is_let_go_of_before_its_end_is_told() {
             assert_eq!((vmm.started().len(), vmm.dropped()), (2, 2), "{stop:?}");
         }
     }
+}
+
+#[test]
+fn a_state_file_with_or_without_the_disk_figures_reads_across_builds() {
+    let older = serde_json::json!({
+        "job": "a", "pid": 7, "started_at": 1, "stage": "running", "vm_bytes": 1u64 << 30,
+        "limit_bytes": 768u64 << 20, "cpus": 2, "image": "image-1", "boots": 1,
+    });
+    // A vm-host from before the host's disk wait: none, never a calm 0.
+    let read: JobState = serde_json::from_value(older.clone()).unwrap();
+    assert_eq!(
+        (read.host_io_peak, read.disk_read_bytes, read.disk_written_bytes),
+        (None, None, None)
+    );
+    // This build's figures read back as written, the largest counts too.
+    let mut newer = older;
+    newer["host_io_peak"] = serde_json::json!({"some": 10_000, "full": 0});
+    newer["disk_read_bytes"] = serde_json::json!(0);
+    newer["disk_written_bytes"] = serde_json::json!(u64::MAX);
+    let read: JobState = serde_json::from_value(newer.clone()).unwrap();
+    assert_eq!(
+        (read.host_io_peak, read.disk_read_bytes, read.disk_written_bytes),
+        (
+            Some(Psi {
+                some: 10_000,
+                full: 0
+            }),
+            Some(0),
+            Some(u64::MAX)
+        )
+    );
+    assert_eq!(serde_json::to_value(&read).unwrap(), newer);
+    // A field of a later build is no reason to refuse the file.
+    newer["host_io_later"] = serde_json::json!({"some": 1, "full": 1});
+    assert_eq!(serde_json::from_value::<JobState>(newer).unwrap(), read);
 }

@@ -161,3 +161,42 @@ async fn a_job_kept_out_by_the_wait_makes_no_room_and_offers_no_place() {
     assert!(!w.m.offers_place(Size::G4, Reach::Alone));
     w.m.withdraw(ticket);
 }
+
+/// What the host decides with a machine's disk figures present, at any value: the budget's account, whether it is
+/// open and why, each size's room and the answer to a claim. The figures only measure; none of them reaches a decision.
+async fn decisions_with(figures: Option<(u64, u64, Psi)>) -> String {
+    let (w, jobs) = four_on_eight().await;
+    if let Some((read, written, host_io)) = figures {
+        for job in &jobs {
+            w.parts.vms.disk(job, read, written);
+            w.parts.vms.host_io(job, host_io);
+        }
+    }
+    // The figures are in the same states the vm-hosts publish their CPU wait with, read at the same looks.
+    publish(&w, &jobs, 2000);
+    publish(&w, &jobs, 2000);
+    let snapshot = w.m.snapshot();
+    let rooms: Vec<String> = Size::ALL
+        .iter()
+        .map(|size| format!("{:?}", snapshot.room(*size)))
+        .collect();
+    let claim = w.m.claim(Size::G2, None);
+    format!(
+        "{:?}\n{} {:?}\n{rooms:?}\n{:?}",
+        snapshot.budget, snapshot.open, snapshot.reason, claim
+    )
+}
+
+#[tokio::test]
+async fn no_disk_figure_changes_what_the_host_admits() {
+    let without = decisions_with(None).await;
+    let psi = |some, full| Psi { some, full };
+    for figures in [
+        (0, 0, psi(0, 0)),
+        (1, 1, psi(1, 1)),
+        (5 << 30, 40 << 30, psi(9900, 6150)),
+        (u64::MAX, u64::MAX, psi(10_000, 10_000)),
+    ] {
+        assert_eq!(decisions_with(Some(figures)).await, without, "{figures:?}");
+    }
+}

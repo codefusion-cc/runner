@@ -131,6 +131,10 @@ fn resolved(spec: &VmSpec) -> Result<VmSpec, VmmError> {
 }
 
 impl Vmm for ChVmm {
+    fn host_io_pressure(&self) -> Option<Psi> {
+        cf_host_linux::io_pressure(Path::new("/"))
+    }
+
     fn start(&self, spec: &VmSpec) -> Result<Box<dyn Vm>, VmmError> {
         spec.validate()?;
         // The monitor is shown its console, which must be there to be shown.

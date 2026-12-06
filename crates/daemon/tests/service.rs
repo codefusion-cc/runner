@@ -703,6 +703,10 @@ fn parts_with(
             cpu_percent: 12.0,
             boot: Some(1_790_000_000),
             battery: *battery.lock().expect("battery"),
+            io_pressure: Some(Psi {
+                some: 6025,
+                full: 4210,
+            }),
         }),
         updates: updates.map(|updates| updates.clone() as Arc<dyn cf_daemon::update::SelfUpdate>),
         results: Some(folder.join("results.json")),
@@ -762,6 +766,10 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
     assert_eq!(report["status"]["host"]["memoryPressure"], json!(1));
     assert_eq!(report["status"]["host"]["load1"], json!(1.5));
     assert_eq!(
+        report["status"]["host"]["ioPressure"],
+        json!({"some": 6025, "full": 4210})
+    );
+    assert_eq!(
         report["status"]["host"]["bootTime"],
         json!("2026-09-21T14:13:20Z")
     );
@@ -776,6 +784,9 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
         io: psi(60, 20),
     };
     rig.parts.vms.strain(&job, 40, strained, psi(2500, 300));
+    rig.parts.vms.disk(&job, 3 << 30, 7 << 30);
+    rig.parts.vms.host_io(&job, psi(9900, 6150));
+    rig.parts.vms.host_io(&job, psi(120, 0));
     until("the job's stalls in a report", || {
         rig.console
             .reports()
@@ -796,6 +807,8 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
                 "io": {"some": 60, "full": 20},
             },
             "hostCpu": {"some": 2500, "full": 300},
+            "diskReadBytes": 3u64 << 30,
+            "diskWrittenBytes": 7u64 << 30,
         })
     );
     // Beside the machine that runs, its 4 GB of machines take one more cf-2g and no cf-4g; larger sizes, never.
@@ -835,6 +848,12 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
         completed["machine"]["hostCpuPeak"],
         json!({"some": 2500, "full": 300})
     );
+    assert_eq!(
+        completed["machine"]["hostIoPeak"],
+        json!({"some": 9900, "full": 6150})
+    );
+    assert_eq!(completed["machine"]["diskReadBytes"], json!(3u64 << 30));
+    assert_eq!(completed["machine"]["diskWrittenBytes"], json!(7u64 << 30));
     rig.nothing_left().await;
     assert_eq!(rig.events().len(), 2, "each once");
 }
