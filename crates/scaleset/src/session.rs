@@ -29,6 +29,8 @@ struct State {
     taken: bool,
     /// The last refresh of the token of now failed with this error; none is asked for again before the instant.
     failed: Option<(Instant, Error)>,
+    /// When the refresh that brought the token of now ended; none of the session's tokens before.
+    refreshed_at: Option<Instant>,
 }
 
 /// How a refresh ended, once it did.
@@ -41,6 +43,11 @@ struct Refreshing(watch::Receiver<Outcome>);
 /// [`crate::Backoff::standard`]; a `Retry-After` that asks for more is obeyed, up to [`MAX_RETRY_AFTER`]. The console client's own retries of a
 /// 5xx or a timeout came before the refresh failed.
 pub const REFRESH_FAILED_WAIT: Duration = Duration::from_secs(5);
+
+/// The least time between two refreshes of a session's token, which lasts an hour. A token refused sooner after the
+/// refresh that brought it is the caller's error, so a service that takes a token and refuses it again at once costs
+/// a refresh a minute at most, not one every other call.
+pub const REFRESH_GAP: Duration = Duration::from_secs(60);
 
 struct Inner {
     client: ScaleSetClient,
@@ -104,6 +111,7 @@ impl MessageSession {
                     refreshing: None,
                     taken: true,
                     failed: None,
+                    refreshed_at: None,
                 }),
             }),
         }
@@ -140,23 +148,25 @@ impl MessageSession {
 
     /// Replaces the token of `generation`, which the service refused with `refusal`. A token replaced since is not
     /// refreshed again, and a refresh on its way is waited for rather than asked for again. A token from a refresh
-    /// that the service never took is not refreshed again: the refusal is the caller's error. Within
-    /// [`REFRESH_FAILED_WAIT`] of a failed refresh, or the `Retry-After` it met, none is asked for: its error comes
-    /// back.
+    /// that the service never took, or took less than [`REFRESH_GAP`] after it came, is not refreshed again: the
+    /// refusal is the caller's error. Within [`REFRESH_FAILED_WAIT`] of a failed refresh, or the `Retry-After` it met,
+    /// none is asked for: its error comes back.
     ///
     /// The refresh runs as a task of its own, so its token is kept even when every caller waiting for it gave up
     /// (a nudge that ended the wait, a listener that stops): the console counted the call, and GitHub has replaced
     /// the token.
     async fn renew(&self, generation: u64, refusal: Error) -> Result<(), Error> {
         let waiting = {
+            let now = self.inner.client.now();
             let mut s = self.state();
             if s.generation != generation {
                 return Ok(());
             }
+            let too_soon = s.refreshed_at.is_some_and(|at| now < at + REFRESH_GAP);
             match (&s.refreshing, &s.failed) {
                 (Some(refreshing), _) => refreshing.clone(),
-                (None, _) if !s.taken => return Err(refusal),
-                (None, Some((until, error))) if self.inner.client.now() < *until => return Err(error.clone()),
+                (None, _) if !s.taken || too_soon => return Err(refusal),
+                (None, Some((until, error))) if now < *until => return Err(error.clone()),
                 (None, _) => {
                     let (tell, waiting) = watch::channel(None);
                     s.refreshing = Some(Refreshing(waiting.clone()));
@@ -209,6 +219,7 @@ impl MessageSession {
                     s.generation += 1;
                     s.taken = false;
                     s.failed = None;
+                    s.refreshed_at = Some(self.inner.client.now());
                     Ok(())
                 }
                 Err(error) => {

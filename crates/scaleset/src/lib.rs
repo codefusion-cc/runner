@@ -23,7 +23,7 @@ pub use listener::{
     Backoff, MAX_RETRY_AFTER, SESSION_EXISTS_WAIT, Scaler, Shutdown, ShutdownTrigger, listen, listen_nudged,
     shutdown, supervise,
 };
-pub use session::{MessageSession, REFRESH_FAILED_WAIT};
+pub use session::{MessageSession, REFRESH_FAILED_WAIT, REFRESH_GAP};
 pub use types::{
     JitConfig, JobAvailable, JobBase, JobCompleted, JobStarted, Label, Message, RunnerRef, ScaleSet,
     Statistics,

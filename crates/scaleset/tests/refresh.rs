@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use cf_fake_github::Options;
 use cf_fake_github::httpd::Reply;
-use cf_scaleset::{Error, MAX_RETRY_AFTER, REFRESH_FAILED_WAIT, ScaleSet, listen_nudged, shutdown};
+use cf_scaleset::{
+    Error, MAX_RETRY_AFTER, REFRESH_FAILED_WAIT, REFRESH_GAP, ScaleSet, listen_nudged, shutdown,
+};
 use serde_json::json;
 use support::recorder::Recorder;
 use support::*;
@@ -391,14 +393,15 @@ async fn a_refresh_that_times_out_is_an_error_and_holds_back_the_next_one() {
     );
 }
 
-// A token the service took once runs out as any does: its refusal an hour later brings a refresh again, however
-// little time passed on this machine's own clock (a test's hours pass in moments).
+// A token the service took once runs out as any does: its refusal an hour later brings a refresh again.
 #[tokio::test]
 async fn a_new_token_the_service_took_is_refreshed_again_when_it_runs_out() {
     let h = harness().await;
     let (set, session) = with_session(&h).await;
     h.fake.set_poll_timeout(Duration::from_millis(100));
+    h.clock.hold();
     for expiry in 1..=3 {
+        h.clock.advance(Duration::from_secs(60 * 60));
         h.fake.expire_session_token(set.id);
         assert_eq!(session.poll(0, 1).await, Ok(None), "expiry {expiry}");
         assert_eq!(h.fake.count(&refresh_line(&set)), expiry);
@@ -436,5 +439,42 @@ async fn a_refresh_refused_with_a_wait_past_any_clock_is_its_error_and_holds_bac
     assert_eq!(h.fake.count(&refresh_line(&set)), 1);
     h.clock.advance(Duration::from_millis(1));
     assert_eq!(session.poll(0, 1).await, Ok(None), "refreshed after the hour");
+    assert_eq!(h.fake.count(&refresh_line(&set)), 2);
+}
+
+// A service that takes a new token and refuses it again at once, over and over (a token one of its hosts takes and
+// the other refuses, a broken GitHub), would cost a refresh for every second call, as fast as the calls go, and spend
+// the machine's session calls at the console for all its scale sets. A token is refreshed again only REFRESH_GAP
+// after the refresh that brought it; a refusal sooner is the caller's error, and the listener opens the session again
+// after its backoff.
+#[tokio::test]
+async fn a_token_taken_and_refused_again_at_once_is_not_refreshed_before_the_gap() {
+    let h = harness().await;
+    let (set, session) = with_session(&h).await;
+    h.fake.set_poll_timeout(Duration::from_millis(50));
+    h.clock.hold();
+    let refused = Reply::status_json(401, &json!({"message": "no"}));
+    h.fake.fail(&poll_line(&set), refused.clone(), 1);
+    assert_eq!(session.poll(0, 1).await, Ok(None), "refused, refreshed, taken");
+    assert_eq!(h.fake.count(&refresh_line(&set)), 1);
+    for round in 0..10 {
+        h.fake.fail(&poll_line(&set), refused.clone(), 1);
+        let error = session.poll(0, 1).await.unwrap_err();
+        assert_eq!(error.status(), Some(401), "round {round}");
+        assert_eq!(session.poll(0, 1).await, Ok(None), "the token still works");
+    }
+    assert_eq!(h.fake.count(&refresh_line(&set)), 1, "no refresh within the gap");
+    assert_eq!(console_refreshes(&h), 1);
+    h.clock.advance(REFRESH_GAP - Duration::from_millis(1));
+    h.fake.fail(&poll_line(&set), refused.clone(), 1);
+    assert_eq!(session.poll(0, 1).await.unwrap_err().status(), Some(401));
+    assert_eq!(h.fake.count(&refresh_line(&set)), 1);
+    h.clock.advance(Duration::from_millis(1));
+    h.fake.fail(&poll_line(&set), refused, 1);
+    assert_eq!(
+        session.poll(0, 1).await,
+        Ok(None),
+        "refreshed once the gap is over"
+    );
     assert_eq!(h.fake.count(&refresh_line(&set)), 2);
 }
