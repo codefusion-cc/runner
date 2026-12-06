@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
-    Activity, Answer, Client, Command, CommandResult, DockerStatus, GithubCallTotals, GithubRateLimit,
-    HeldJobs, HostStatus, JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS,
-    MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob, RunnerStatus,
-    RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update, WaitingJob,
+    Activity, Answer, Client, Command, CommandResult, DeployReserve, DockerStatus, GithubCallTotals,
+    GithubRateLimit, HeldJobs, HostStatus, JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS,
+    MAX_SCALE_SETS, MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob,
+    RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update, WaitingJob,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
 use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use crate::adapters::SetRegistry;
 use crate::first::{self, First};
 use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
-use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize, StatusWaiting};
+use crate::holds::{self as local, Hold, LocalStatus, StatusKept, StatusMachine, StatusSize, StatusWaiting};
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
 use crate::names::{ServePolicy, scale_set_name};
 use crate::queued::{Bounds, Look, Queued, QueuedSet};
@@ -324,6 +324,15 @@ struct Serving {
     stop: ShutdownTrigger,
     task: JoinHandle<()>,
     state: Arc<Mutex<SetState>>,
+}
+
+/// Why a public repository gets no deploy set, and the report's line for one whose workflows or queue name one.
+const PUBLIC_DEPLOYS: &str = "deploy jobs run for private repositories only";
+
+/// The label sets of the deploy sizes, which every served private repository has: `[cf-deploy]` and
+/// `[cf-deploy-4g]`.
+fn deploy_sets() -> impl Iterator<Item = LabelSet> {
+    Size::DEPLOY.into_iter().map(|size| LabelSet::new([size.label()]))
 }
 
 /// Everything the service is made of.
@@ -998,11 +1007,22 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 .collect(),
             coming: shared.machines.coming(),
             sizes: snapshot
-                .rooms
-                .iter()
+                .every_room()
+                .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
                 .map(|room| StatusSize {
                     size: room.size.label().to_string(),
                     free: room.free,
+                    why: room.why.map(str::to_string),
+                })
+                .collect(),
+            kept_for_deploys: snapshot
+                .budget
+                .kept
+                .iter()
+                .map(|kept| StatusKept {
+                    size: kept.size.label().to_string(),
+                    kept: kept.count,
+                    free: kept.free,
                 })
                 .collect(),
             line: snapshot
@@ -1056,6 +1076,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if let Err(error) = written {
             tracing::warn!(%error, "the results for the console could not be kept; a Runner that starts again does not say them");
         }
+    }
+
+    /// When the queue was last read, by the service's clock: what a test measures the reads' spacing with.
+    #[doc(hidden)]
+    pub fn queue_read_at(&self) -> Option<SystemTime> {
+        self.shared.queue_looks.lock().expect("queue looks").last_read()
     }
 
     /// The scale sets that are served, by name.
@@ -1270,15 +1296,29 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         let now = shared.clock.now();
         let could_act = self.could_act();
-        let due =
-            shared
-                .queue_looks
-                .lock()
-                .expect("queue looks")
-                .due(now, could_act, shared.config.queue_every);
+        let kept_only = !could_act && self.room_kept_alone();
+        let due = {
+            let looks = shared.queue_looks.lock().expect("queue looks");
+            if kept_only {
+                looks.due_for_kept(now)
+            } else {
+                looks.due(now, could_act, shared.config.queue_every)
+            }
+        };
         if due {
-            self.look_at_queue_as(could_act).await;
+            self.look_at_queue_as(could_act || kept_only).await;
         }
+    }
+
+    /// Whether the host's only room is a machine kept for deploys, which a deploy set's polls offer: the queue is
+    /// then read once in [`held::KEPT_ROOM_EVERY`], not every minute.
+    fn room_kept_alone(&self) -> bool {
+        let shared = &self.shared;
+        shared.machines.room_now() == Some(false)
+            && shared.serving.lock().expect("serving").values().any(|serving| {
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && state.size.is_deploy()
+            })
     }
 
     /// Whether the host could act on what a read of the queue finds: it takes jobs (no pause, no hold closes it) and
@@ -1293,12 +1333,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let has_room = match shared.machines.room_now() {
             None => false,
             Some(true) => true,
-            Some(false) => shared
-                .serving
-                .lock()
-                .expect("serving")
-                .values()
-                .any(|serving| serving.state.lock().expect("set").room_since.is_some()),
+            Some(false) => shared.serving.lock().expect("serving").values().any(|serving| {
+                // A deploy set whose room is a kept machine alone reads less often ([`Service::room_kept_alone`]): a
+                // deploy goes to its polls without a read, and no other job could start beside it.
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && !state.size.is_deploy()
+            }),
         };
         has_room || {
             let repos: BTreeSet<String> = shared
@@ -1757,8 +1797,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             for job in waiting.jobs {
                 let set = job.set;
                 let set_name = scale_set_name(machine, name, &set);
-                // A fork's job too: it runs on main's sets.
-                if !job.queued.is_empty() {
+                // A fork's job too: it runs on main's sets. But it never puts a deploy set first: a deploy holds the
+                // repository's deploy tokens, and no stranger's job may go before every other one for them.
+                let fork_deploy = job.from_fork
+                    && set
+                        .labels()
+                        .iter()
+                        .any(|label| cf_workflows::is_deploy_label(label));
+                if !job.queued.is_empty() && !fork_deploy {
                     let queued = queue
                         .queued
                         .jobs
@@ -1790,6 +1836,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             newest: (job.created, job.id),
                         },
                     )),
+                    Err(Some(PUBLIC_DEPLOYS)) => {
+                        let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                        if !queue.problems.contains(&line) {
+                            queue.problems.push(line);
+                        }
+                    }
                     Err(why) => {
                         tracing::debug!(repo = %name, labels = %set.key(), why = why.unwrap_or("no size"), "a queued job's set is not served")
                     }
@@ -1844,6 +1896,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             // Pinned to hosts of another kind, or this host is kept for others: left to them, as a size this host
             // never runs.
             return Err(Some(why));
+        }
+        if !repo.private
+            && set
+                .labels()
+                .iter()
+                .any(|label| cf_workflows::is_deploy_label(label))
+        {
+            // A public repository's deploy set would take a fork's pull request too, ahead of every other job.
+            return Err(Some(PUBLIC_DEPLOYS));
         }
         // `cf-docker` alone is a machine of the size `self-hosted` means.
         let size = Size::of_labels(set.labels().iter().map(String::as_str))
@@ -1967,14 +2028,29 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 if !wants {
                     continue;
                 }
-                for set in self_hosted_with(&files, &variables) {
+                let asked = self_hosted_with(&files, &variables);
+                // Every served private repository has its deploy sets, whether its workflows name them yet or not:
+                // they must stand before a workflow moves its deploys onto them, or those would wait for no host.
+                // A public one has none ([`Service::size_here`]).
+                let deploys: Vec<LabelSet> = deploy_sets()
+                    .filter(|set| shared.config.policy.deploy_sets && !asked.contains(set))
+                    .collect();
+                let deploys = deploys.into_iter().map(|set| (set, false));
+                for (set, named) in asked.into_iter().map(|set| (set, true)).chain(deploys) {
                     let size = match self.size_here(&repo, &set, &settings) {
                         Ok(size) => size,
-                        Err(Some(why)) => {
+                        Err(Some(PUBLIC_DEPLOYS)) if named => {
+                            let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                            if !problems.contains(&line) {
+                                problems.push(line);
+                            }
+                            continue;
+                        }
+                        Err(Some(why)) if named => {
                             tracing::info!(repo = %name, labels = %set.key(), %why, "a label set is not served");
                             continue;
                         }
-                        Err(None) => continue,
+                        Err(_) => continue,
                     };
                     wanted.insert(
                         scale_set_name(machine, &name, &set),
@@ -2545,7 +2621,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let no_room = sets
             .iter()
             .map(|set| set.size)
-            .min_by_key(|size| size.index())
+            // A deploy size may fit in the room kept for deploys while no other job does: the smallest of the others.
+            .min_by_key(|size| (size.is_deploy(), size.vm_bytes()))
             .and_then(|smallest| snapshot.short_of(smallest));
         let updating = shared.update.lock().expect("update");
         let holds = shared.local_holds.lock().expect("holds").clone();
@@ -2620,15 +2697,26 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 idle_with_jobs_waiting_seconds,
                 idle_with_jobs_waiting_reason: idle_with_jobs_waiting_reason
                     .map(|reason| cut(reason, STATUS_TEXT_MAX)),
+                // A host that serves no deploy sets says nothing of them.
                 sizes: snapshot
-                    .rooms
-                    .iter()
+                    .every_room()
+                    .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
                     .map(|room| SizeStatus {
                         size: room.size.label().to_string(),
                         free: room.free.map_or(-1, i64::from),
                         why: room.why.map(str::to_string),
                         need_bytes: room.need_bytes,
                         short_bytes: room.short_bytes,
+                    })
+                    .collect(),
+                deploy_reserve: snapshot
+                    .budget
+                    .kept
+                    .iter()
+                    .map(|kept| DeployReserve {
+                        size: kept.size.label().to_string(),
+                        kept: kept.count,
+                        free: kept.free,
                     })
                     .collect(),
                 commands: self.commands(),

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b2075beb76f0f81502bc98d55dce7c96bc3f14041badc7f7d52ce67b43ff42c1 # shrinks to machines = 5, reserve = (0, 1), steps = [Comes(Deploy2), Comes(G4), Comes(G4), Ends(108)]
+cc 5fd012b2ddb197fccc01592a3451f03cd44602792aa0f75765846be36ee68ec2 # shrinks to machines = 2, reserve = (1, 1), steps = [Comes(G2)]

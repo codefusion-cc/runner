@@ -491,6 +491,7 @@ mod tests {
             coming,
             sizes: vec![],
             line: vec![],
+            kept_for_deploys: vec![],
         }
     }
 

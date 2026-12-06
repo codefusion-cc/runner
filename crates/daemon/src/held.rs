@@ -164,6 +164,10 @@ impl OwnRunners {
     }
 }
 
+/// How often a host whose only room is a machine kept for deploys reads the queue ([`QueueLooks::due_for_kept`]):
+/// six reads an hour, where a host with room reads sixty.
+pub const KEPT_ROOM_EVERY: Duration = Duration::from_secs(600);
+
 /// When the service reads GitHub's queue. It reads it to find held jobs and the label sets of queued jobs that no
 /// workflow on a default branch names, and acts on neither unless the host takes jobs and has room: reading it then is
 /// spent on nothing, and a few hundred calls an hour of an installation's limit, which every host of the installation
@@ -206,6 +210,21 @@ impl QueueLooks {
         }
     }
 
+    /// Whether a read is due at `now` on a host whose only room is a machine kept for deploys: once in
+    /// [`KEPT_ROOM_EVERY`]. A deploy GitHub hands to its set's polls needs no read, but one of labels no workflow on
+    /// the default branch names gets its set, and one GitHub holds back its Actions runner, only from a read.
+    pub fn due_for_kept(&self, now: SystemTime) -> bool {
+        self.read.is_none_or(|at| {
+            now.duration_since(at)
+                .map_or(true, |since| since >= KEPT_ROOM_EVERY)
+        })
+    }
+
+    /// When the queue was last read, by the clock the looks are asked with.
+    pub fn last_read(&self) -> Option<SystemTime> {
+        self.read
+    }
+
     /// The queue was read at `now`. Says whether the look before it left the read out.
     pub fn read(&mut self, now: SystemTime) -> bool {
         self.read = Some(now);
@@ -230,6 +249,21 @@ pub fn own_done(waited: Duration, unassigned: Option<usize>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_whose_only_room_is_kept_reads_ten_minutes_after_the_last_read_and_not_a_second_sooner() {
+        let t = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(NOW + s);
+        let mut looks = QueueLooks::default();
+        assert!(looks.due_for_kept(t(0)), "never read yet");
+        looks.read(t(0));
+        assert!(!looks.due_for_kept(t(599)));
+        assert!(!looks.due_for_kept(t(600) - Duration::from_nanos(1)));
+        assert!(looks.due_for_kept(t(600)));
+        looks.read(t(600));
+        assert!(!looks.due_for_kept(t(1199)));
+        assert!(looks.due_for_kept(t(1200)));
+        assert!(looks.due_for_kept(t(0)), "a clock set back reads at once");
+    }
 
     #[test]
     fn the_queue_is_read_every_minute_while_the_host_could_act_and_at_once_when_it_can_again() {

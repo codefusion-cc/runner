@@ -339,6 +339,135 @@ fn a_machine_with_room_still_fills_every_slot_and_a_full_one_takes_nothing() {
     assert!(w.m.reserve(Size::G4).is_err(), "a full machine acquires no job");
 }
 
+/// Deploy sets' capacity is offered first: a deploy set's poll with a deploy queued takes the one free machine from
+/// the cf-2g poll in flight, whose listener the bell makes ask again, and no cf-2g set gets it while the deploy's
+/// offer stands, beyond the two polls of a turn too.
+#[test]
+fn a_deploy_sets_poll_takes_the_room_from_the_polls_of_other_sizes_in_flight() {
+    let w = one_free();
+    assert_eq!(
+        w.m.offer_room(&set(0), SIZE, None),
+        1,
+        "alone, a cf-2g poll offers the room"
+    );
+    w.m.set_demand(BTreeMap::from([(set(1), true)]));
+    let rung = w.nudges();
+    assert_eq!(
+        w.m.offer_room(&set(1), Size::Deploy2, None),
+        1,
+        "the deploy set's poll is offered the room all the same"
+    );
+    assert_eq!(w.nudges(), rung + 1, "and the cf-2g poll in flight ends");
+    assert_eq!(
+        w.m.offer_room(&set(0), SIZE, None),
+        0,
+        "asked again, it offers none"
+    );
+    assert_eq!(
+        w.m.offer_room(&set(2), SIZE, None),
+        0,
+        "nor does another cf-2g set"
+    );
+    for poll in 0..4 {
+        assert_eq!(
+            w.m.offer_room(&set(1), Size::Deploy2, None),
+            1,
+            "the deploy's poll {poll}"
+        );
+        assert_eq!(
+            w.m.offer_room(&set(0), SIZE, None),
+            0,
+            "beside the deploy's poll {poll}"
+        );
+        assert_eq!(
+            w.m.offer_room(&set(2), SIZE, None),
+            0,
+            "beside the deploy's poll {poll}"
+        );
+    }
+    // The deploy set stops offering: a cf-2g set gets the room at once.
+    w.m.withdraw_offer(&set(1));
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+}
+
+/// An idle deploy set, or one whose queue nobody could read, takes its turn as any set does: on a full host it would
+/// otherwise keep every other size out. Once a deploy is queued, its poll asks again at once and takes the room.
+#[test]
+fn a_deploy_set_with_no_deploy_known_queued_takes_no_room_from_the_others() {
+    let w = one_free();
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    let rung = w.nudges();
+    assert_eq!(
+        w.m.offer_room(&set(1), Size::Deploy2, None),
+        0,
+        "its queue is unread"
+    );
+    w.m.set_demand(BTreeMap::from([(set(1), false)]));
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 0, "nothing queued");
+    assert_eq!(w.nudges(), rung, "no poll of another size ends");
+    assert_eq!(
+        w.m.offer_room(&set(0), SIZE, None),
+        1,
+        "the cf-2g set keeps its room"
+    );
+
+    w.m.set_demand(BTreeMap::from([(set(1), true)]));
+    assert_eq!(w.nudges(), rung + 1, "the deploy set's poll asks again");
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 0);
+}
+
+/// An idle deploy set that polled first costs no other set its room: on a host with room for one machine and no
+/// reserve, a cf-2g job queued now finds its set offering it, without waiting for the next read of the queue.
+#[test]
+fn an_idle_deploy_sets_offer_costs_another_set_no_room() {
+    let w = one_free();
+    w.m.set_demand(BTreeMap::from([(set(0), false), (set(1), false)]));
+    assert_eq!(
+        w.m.offer_room(&set(1), Size::Deploy2, None),
+        1,
+        "alone, it offers the room"
+    );
+    assert_eq!(
+        w.m.offer_room(&set(0), SIZE, None),
+        1,
+        "the cf-2g set offers it as well"
+    );
+    // Unread, an idle deploy set is no cost either.
+    let w = one_free();
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(
+        w.m.offer_room(&set(2), SIZE, None),
+        0,
+        "a second cf-2g set still waits behind the first"
+    );
+}
+
+/// A deploy's poll that fits beside the other polls in flight ends none of them, and a cf-2g set asked first keeps
+/// its offer beside a deploy set's while the host has room for both.
+#[test]
+fn a_deploy_sets_poll_with_room_beside_the_others_rings_no_bell() {
+    let w = World::new(2);
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    let rung = w.nudges();
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
+    assert_eq!(w.nudges(), rung, "room for both: no poll ends");
+    assert_eq!(w.m.offer_room(&set(0), SIZE, None), 1);
+    assert_eq!(
+        w.m.offer_room(&set(2), SIZE, None),
+        1,
+        "the idle deploy set's offer costs it nothing"
+    );
+    w.m.set_demand(BTreeMap::from([(set(1), true)]));
+    assert_eq!(w.m.offer_room(&set(1), Size::Deploy2, None), 1);
+    assert_eq!(
+        w.m.offer_room(&set(2), SIZE, None),
+        0,
+        "with a deploy queued, the two machines are offered"
+    );
+}
+
 fn free_of(w: &World, size: Size) -> usize {
     w.m.snapshot().room(size).free.map_or(0, |free| free as usize)
 }

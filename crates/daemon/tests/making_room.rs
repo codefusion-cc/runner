@@ -938,3 +938,30 @@ async fn a_job_in_line_of_a_size_the_settings_no_longer_run_lacks_what_the_sizes
     );
     w.m.withdraw(cf6g);
 }
+
+/// A cf-deploy-4g job on a Mac that cf-2g jobs keep full has room made for it as a cf-4g job would: the cf-2g jobs that
+/// keep coming wait, and it starts once the machine beside it ends.
+#[tokio::test]
+async fn a_cf_deploy_4g_that_waits_has_room_made_for_it() {
+    let settings = mini();
+    let mut w = World::on(settings.clone());
+    let runner = w.running_sized(Size::G2).await;
+    let held = settings.host_bytes(Size::G2);
+    // Room for one more cf-2g machine beside the one still to take its memory, and not for a cf-4g one.
+    let available = settings.away.floor_bytes + 2 * held + GIB / 2;
+    w.m.with_host(|host| host.set(|r| r.available_bytes = available));
+    pass(&w.m, 1);
+    assert_eq!(w.m.open_slots(Size::G2), 1);
+
+    let (deploy, why) = waits(w.m.claim(Size::Deploy4, None));
+    assert_eq!(why, "memory");
+    pass(&w.m, 1);
+    assert_eq!(w.m.reserve(Size::G2).map_err(|e| e.0), Err("making-room".into()));
+    assert!(polls(&w, Size::G2, 60).iter().all(|offered| *offered == 0));
+
+    w.parts.vms.end(job_name(&runner), End::Ok);
+    w.github(EventKind::Completed, &runner, "succeeded");
+    w.m.with_host(|host| host.set(|r| r.available_bytes = available + held));
+    pass(&w.m, 2);
+    assert!(w.m.ready(deploy), "the deploy got the room");
+}

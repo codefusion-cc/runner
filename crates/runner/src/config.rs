@@ -143,6 +143,11 @@ pub struct Config {
     /// the sizes left out keep the host's defaults.
     #[serde(default)]
     pub vcpus: BTreeMap<String, u32>,
+    /// Machines kept for deploy jobs, by deploy label (`{"cf-deploy-4g": 1}`): their memory and vCPUs count as booked
+    /// for every other job, and only a deploy job of that size or a smaller one books them. Empty or left out keeps
+    /// none. Refused at start when the host could never hold them all at once.
+    #[serde(default)]
+    pub deploy_reserve: BTreeMap<String, u32>,
     /// The git checkout that belongs to the Runner alone, which the console's `update` fetches, checks out at a
     /// commit and builds in. Without it the Runner is updated by hand: a person's checkout is never touched.
     #[serde(default)]
@@ -481,11 +486,38 @@ impl Config {
         }
         host_labels("first_labels", &self.first_labels)?;
         for (label, vcpus) in &self.vcpus {
-            if Size::from_label(label).is_none() {
+            let Some(size) = Size::from_label(label) else {
                 return Err(format!("vcpus: `{label}` is no size"));
+            };
+            if size.is_deploy() {
+                return Err(format!(
+                    "vcpus: `{label}` has the vCPUs of {}; set those",
+                    size.machine().label()
+                ));
             }
             if !(1..=64).contains(vcpus) {
                 return Err(format!("vcpus: {label} between 1 and 64"));
+            }
+        }
+        for (label, count) in &self.deploy_reserve {
+            if !Size::DEPLOY.iter().any(|size| size.label() == label) {
+                return Err(format!(
+                    "deploy_reserve: `{label}` is no deploy label: cf-deploy or cf-deploy-4g, in lowercase"
+                ));
+            }
+            if !(0..=8).contains(count) {
+                return Err(format!("deploy_reserve: {label} between 0 and 8"));
+            }
+        }
+        if self.deploy_reserve.values().any(|count| *count > 0) {
+            if self.class == Class::Trusted {
+                return Err("deploy_reserve: a trusted host serves no deploy sets".into());
+            }
+            if self.sandbox == Sandbox::Container {
+                return Err(
+                    "deploy_reserve: a container host serves no deploy sets; deploys run in machines of their own"
+                        .into(),
+                );
             }
         }
         if !(1..=8).contains(&self.docker_max_jobs) {
@@ -668,6 +700,13 @@ impl Config {
         Ok(())
     }
 
+    /// Whether this host serves the deploy sets (`cf-deploy`, `cf-deploy-4g`): only a shared host whose jobs run in
+    /// machines of their own. A deploy job holds deploy tokens, so it never runs in a container beside the host's
+    /// kernel, and a trusted host keeps to its own runner group.
+    pub fn serves_deploys(&self) -> bool {
+        self.sandbox == Sandbox::Vm && self.class != Class::Trusted
+    }
+
     /// A trusted host's rules, defaults where the file names none; none on a shared host.
     pub fn trusted_policy(&self) -> Option<cf_trusted::Policy> {
         (self.class == Class::Trusted).then(|| self.trusted.clone().unwrap_or_default())
@@ -699,6 +738,8 @@ impl Config {
             disk_evict_bytes: gb_bytes(self.disk_stop_gb.as_ref()),
             job_disk_bytes: gb_bytes(self.job_disk_gb.as_ref()),
             macos_vcpus: self.macos.as_ref().map(|macos| macos.cpus),
+            deploy_reserve: Size::DEPLOY
+                .map(|size| self.deploy_reserve.get(size.label()).copied().unwrap_or(0)),
         }
     }
 
@@ -1432,6 +1473,105 @@ mod tests {
         assert_eq!(with(|_| ()).expect("none").macos, None);
     }
 
+    /// Deploy jobs hold deploy tokens: they run only in machines of their own on a shared host. A container host and
+    /// a trusted host make no deploy set and serve none a workflow names, whatever other labels it has.
+    #[test]
+    fn only_a_shared_host_of_machines_serves_deploy_sets() {
+        use cf_workflows::LabelSet;
+        let deploys = |labels: &[&str]| LabelSet::new(labels.iter().copied());
+        let machines = crate::service::serve_policy(&with(|_| ()).expect("config"));
+        assert!(machines.deploy_sets);
+        assert!(machines.serves_labels(&deploys(&["cf-deploy"])));
+        assert!(machines.serves_labels(&deploys(&["cf-deploy-4g"])));
+        for host in [
+            with(container).expect("a container host"),
+            with(|v| {
+                container(v);
+                v["labels"] = serde_json::json!(["cf-linux", "cf-container", "cf-ops"]);
+                v["only_labels"] = serde_json::json!(["cf-ops"]);
+            })
+            .expect("labels of its own"),
+        ] {
+            assert!(!host.serves_deploys());
+            let policy = crate::service::serve_policy(&host);
+            assert!(!policy.deploy_sets, "a container host makes no deploy set");
+            for labels in [
+                &["cf-deploy"][..],
+                &["cf-deploy-4g"],
+                &["cf-deploy", "cf-container"],
+                &["cf-deploy-4g", "cf-ops"],
+            ] {
+                assert_eq!(
+                    policy.labels_refusal(&deploys(labels)),
+                    Some("this host serves no deploy jobs"),
+                    "{labels:?}"
+                );
+            }
+            assert!(policy.serves_labels(&deploys(&["cf-2g", "cf-container"])));
+        }
+    }
+
+    #[test]
+    fn deploy_reserve_names_deploy_labels_and_counts_a_machine_host_serves() {
+        let reserve = |reserve: serde_json::Value| with(move |v| v["deploy_reserve"] = reserve);
+        assert_eq!(
+            reserve(serde_json::json!({}))
+                .expect("none")
+                .limits()
+                .deploy_reserve,
+            [0, 0]
+        );
+        assert_eq!(
+            reserve(serde_json::json!({"cf-deploy": 1, "cf-deploy-4g": 2}))
+                .expect("both")
+                .limits()
+                .deploy_reserve,
+            [1, 2]
+        );
+        assert_eq!(
+            reserve(serde_json::json!({"cf-deploy-4g": 1}))
+                .expect("one")
+                .limits()
+                .deploy_reserve,
+            [0, 1]
+        );
+        let refused = |value: serde_json::Value, said: &str| {
+            let error = reserve(value).expect_err("refused");
+            assert!(error.contains(said), "{error}");
+        };
+        refused(
+            serde_json::json!({"cf-2g": 1}),
+            "deploy_reserve: `cf-2g` is no deploy label: cf-deploy or cf-deploy-4g, in lowercase",
+        );
+        refused(
+            serde_json::json!({"cf-deploy": 9}),
+            "deploy_reserve: cf-deploy between 0 and 8",
+        );
+        let error = with(|v| {
+            container(v);
+            v["deploy_reserve"] = serde_json::json!({"cf-deploy": 1});
+        })
+        .expect_err("a container host");
+        assert_eq!(
+            error,
+            "deploy_reserve: a container host serves no deploy sets; deploys run in machines of their own"
+        );
+        assert!(
+            with(|v| {
+                container(v);
+                v["deploy_reserve"] = serde_json::json!({"cf-deploy": 0});
+            })
+            .is_ok(),
+            "0 keeps nothing"
+        );
+        let error =
+            with(|v| v["vcpus"] = serde_json::json!({"cf-deploy-4g": 2})).expect_err("a twin's vCPUs");
+        assert!(
+            error.contains("vcpus: `cf-deploy-4g` has the vCPUs of cf-4g; set those"),
+            "{error}"
+        );
+    }
+
     /// A container host: its engine.
     fn container(v: &mut serde_json::Value) {
         v["sandbox"] = "container".into();
@@ -1565,17 +1705,18 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(
-            set(serde_json::json!(["cf-deploy", "cf-ops"]))
+            set(serde_json::json!(["cf-release", "cf-ops"]))
                 .expect("set")
                 .first_labels,
-            ["cf-deploy", "cf-ops"],
+            ["cf-release", "cf-ops"],
             "a label the host does not have is fine: no such job comes"
         );
         assert_eq!(
             set(serde_json::json!(["cf-ops", "cf-ops"])).err().as_deref(),
             Some("first_labels: `cf-ops` is listed twice")
         );
-        for wrong in ["cf-2g", "ops", "CF-OPS", ""] {
+        // A deploy label asks for a size of machine: its jobs go first already.
+        for wrong in ["cf-2g", "cf-deploy", "cf-deploy-4g", "ops", "CF-OPS", ""] {
             let refused = set(serde_json::json!([wrong])).err().unwrap_or_default();
             assert!(
                 refused.starts_with(&format!("first_labels: `{wrong}` is no host label")),
