@@ -287,8 +287,10 @@ pub struct LeftJob {
     /// [`TAKEN_BACK_AFTER_SECONDS`] or more after it was given here, which is how GitHub takes back an assignment
     /// no Actions runner took within five minutes (`docs/github-protocol.md`, probe J2) and queues the job again;
     /// `cancelled`, the same message sooner, which is a cancel of the run or the job; `unknown`, the scale set's
-    /// counts dropped it with no message that named it. GitHub sends the same message for a take-back and a cancel:
-    /// the job's later webhooks tell them apart for certain (a job taken back is queued again and starts elsewhere).
+    /// counts dropped a job with no message that named it, and the Runner names the oldest it held: that may be
+    /// another job than the one that went, and it may still start here. GitHub sends the same message for a take-back
+    /// and a cancel: the job's later webhooks tell them apart for certain (a job taken back is queued again and starts
+    /// elsewhere).
     pub why: String,
 }
 
