@@ -7273,18 +7273,16 @@ async fn hold(rig: &Rig, labels: &[&[&str]]) -> Vec<i64> {
 
 /// Waits until the Mac offers GitHub room again, and the scale sets of these labels count it from now: another scale
 /// set's polls can offer it first, and a clock moved on before their listener stamps the room starts their two
-/// minutes after the move.
+/// minutes after the move. A job may wait with labels no scale set is served for; when none of these labels has a
+/// scale set, the wait gives up.
 async fn room_again(rig: &Rig, labels: &[&[&str]]) {
     rig.settles("room offered again, on the jobs' own scale sets too", || {
-        rig.github.offers_room(REPO)
-            && rig
-                .service
-                .sets()
-                .iter()
-                .filter(|set| {
-                    set.repo == REPO && labels.iter().any(|labels| same_labels(&set.labels, labels))
-                })
-                .all(|set| set.room_since.is_some())
+        let sets = rig.service.sets();
+        let mut own = sets
+            .iter()
+            .filter(|set| set.repo == REPO && labels.iter().any(|labels| same_labels(&set.labels, labels)))
+            .peekable();
+        rig.github.offers_room(REPO) && own.peek().is_some() && own.all(|set| set.room_since.is_some())
     })
     .await;
 }
