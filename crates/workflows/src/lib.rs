@@ -15,4 +15,4 @@ pub use labels::{
     MAX_SET_LABELS, POOL_LABEL, TRUSTED_LABEL, is_host_label, is_trusted_label, self_hosted,
     self_hosted_with,
 };
-pub use size::{DEFAULT_SIZE_GB, SIZES_GB, SizeError, is_size_label, size_gb};
+pub use size::{DEFAULT_SIZE_GB, DEPLOY_SIZES, SIZES_GB, SizeError, is_deploy_label, is_size_label, size_gb};

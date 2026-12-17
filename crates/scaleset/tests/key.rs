@@ -3,29 +3,9 @@
 
 mod support;
 
-use std::time::Duration;
-
 use cf_fake_github::JobState;
 use cf_fake_github::httpd::Reply;
-use cf_ghapp::Http;
-use cf_scaleset::ScaleSetClient;
 use support::*;
-
-/// The scale set client of `machine` for [`REPO`], signing with the test key.
-fn keyed(h: &Harness, machine: &str) -> ScaleSetClient {
-    let http = Http::new(Duration::from_secs(10), fast());
-    let tokens = key_tokens(&h.fake, http.clone(), h.clock.clone());
-    let app = key_app(&h.fake, &tokens, http);
-    ScaleSetClient::with_key(
-        app,
-        tokens,
-        machine,
-        1,
-        REPO,
-        &format!("https://github.com/{REPO}"),
-        Duration::from_secs(10),
-    )
-}
 
 /// The scale set calls that reached the console.
 fn through_console(h: &Harness) -> usize {

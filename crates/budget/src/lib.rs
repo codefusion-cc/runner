@@ -39,15 +39,18 @@ mod settings;
 mod size;
 
 pub use budget::{
-    Assigned, Budget, Charge, Eviction, EvictionCause, Free, Grant, Held, Observed, Origin, Refusal,
-    Released, SlotId, Status, Turn, UnknownSlot, Usage, Waiting, admit, macos_admit,
+    Assigned, Budget, Charge, Eviction, EvictionCause, Free, Grant, Held, Kept, Observed, Origin, Refusal,
+    Released, SlotId, Status, Turn, UnknownSlot, Usage, Waiting, admit, admit_alone, macos_admit,
 };
 pub use fake::FakeHost;
 pub use host::{
-    Battery, CPU_WINDOW, Host, HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal,
+    Battery, CPU_WAIT_FRESH, CPU_WAIT_READINGS, CPU_WAIT_REOPEN, CPU_WAIT_SETTLE, CPU_WINDOW, Host,
+    HostError, HostFacts, HostReading, Millis, Now, Pressure, Thermal,
 };
 pub use level::{Hold, Level, Trouble};
-pub use settings::{DEFER_LIMIT, DiskShort, Limits, Mode, Profile, Sandbox, Settings, SettingsError};
+pub use settings::{
+    DEFER_LIMIT, DiskShort, HOLD_WAIT, Limits, Mode, Profile, Sandbox, Settings, SettingsError,
+};
 pub use size::Size;
 
 /// One mebibyte. The plan's "MB" and "GB" are these: a 16 GB Mac reports 16 × 2^30 bytes.

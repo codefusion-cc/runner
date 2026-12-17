@@ -1,6 +1,22 @@
 use thiserror::Error;
 
-use crate::{GIB, HostFacts, MIB, Millis, Refusal, Size, admit};
+use crate::{Charge, GIB, HostFacts, MIB, Millis, Refusal, Size, admit};
+
+/// What of the machines kept for deploys stays kept beside some deploys ([`Settings::kept_room`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptRoom {
+    /// The kept machines no deploy books, each in full.
+    pub machines: Vec<Charge>,
+    /// What smaller deploys leave of the larger kept machines they book, all together: no machine of its own.
+    pub rest: Option<Charge>,
+}
+
+impl KeptRoom {
+    /// How many kept machines stand in the way: those no deploy books, and the larger ones smaller deploys book.
+    pub fn count(&self) -> u32 {
+        self.machines.len() as u32 + u32::from(self.rest.is_some())
+    }
+}
 
 /// Whether a person works on this Mac.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +53,13 @@ pub struct Profile {
 /// took (`docs/github-protocol.md`), so a job passed over still starts before it is taken back. Not a setting: it
 /// follows from GitHub's take-back, which no Mac changes, and the scaler orders offered jobs by it too.
 pub const DEFER_LIMIT: Millis = Millis::mins(4);
+
+/// How long an assigned job that waits holds the host at most unless the settings say otherwise
+/// ([`Settings::hold_wait`]): then its place closes the host no more, so other sizes start beside or ahead of it. It
+/// keeps its place in line and starts the moment it fits; its scale set still counts it, so the set keeps offering
+/// what room it has. Holding longer left a full fleet's memory idle: a Mac ran two 4 GB jobs and kept 4 GB free for a
+/// waiting job while 200 jobs waited.
+pub const HOLD_WAIT: Millis = Millis::mins(2);
 
 /// Every number the budget decides with. Nothing in the budget's code is a number of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +115,8 @@ pub struct Settings {
     /// ([`crate::HostReading::disk_reclaimable_bytes`]), no slot opens.
     pub disk_hold_bytes: u64,
     /// Under this much free disk the job with the largest scratch disk is stopped. What the system would free does
-    /// not count: a machine's writes need the space now.
+    /// not count: a machine's writes need the space now. No slot opens under it either, even when what would be
+    /// freed meets the hold: a host that is stopping a job for disk takes no new one. At most the hold.
     pub disk_evict_bytes: u64,
     /// The size of each job's disk: a machine's scratch disk, or the most a container may write into its layer.
     pub job_disk_bytes: u64,
@@ -108,12 +132,25 @@ pub struct Settings {
     /// over all the cores CI may use. Not a Mac, nor a trusted host ([`Settings::one_at_a_time`]).
     pub can_overcommit: bool,
     /// A machine whose vCPUs take the sum past the CPUs CI may use starts only while the cores the host was busy
-    /// with ([`crate::HostReading::cpu_busy_percent`], all its cores, its own work too), with the vCPUs of that
-    /// machine and of every machine too new for the reading to show ([`crate::CPU_WINDOW`]) counted busy, add up to
-    /// no more than this share of those CPUs, in percent. A machine that ran a whole window counts as what the reading
-    /// measured, so a burst of jobs on an idle host does not all start past the CPUs at once. A host that will not
-    /// say how busy it is starts none.
+    /// with ([`crate::HostReading::cpu_busy_percent`], all its cores, its own work too), with each vCPU of that
+    /// machine and of every machine too new for the reading to show ([`crate::CPU_WINDOW`]) counted as
+    /// [`Settings::OVERCOMMIT_YOUNG_VCPU`] percent of a busy core, add up to no more than this share of those CPUs, in
+    /// percent. A machine that ran a whole window counts as what the reading measured, so a burst of jobs on an idle
+    /// host does not all start past the CPUs at once. A host that will not say how busy it is starts none.
     pub overcommit_busy_percent: u32,
+    /// How long an assigned job that waits and does not fit holds the host at most: until then nothing else starts
+    /// but what goes before it in line, and after it others start beside or ahead of it while it keeps its place.
+    /// [`HOLD_WAIT`] unless set; zero holds the host for no time; [`Settings::HOLD_WAIT_MOST`] at most.
+    pub hold_wait: Millis,
+    /// How many machines of each deploy size, in the order of [`Size::DEPLOY`], the host keeps for deploy jobs:
+    /// their memory and vCPUs count as booked for every other job, and only a deploy job of that size or a smaller
+    /// one books them ([`Settings::kept_left`]). All 0, the default, keeps nothing.
+    pub deploy_reserve: [u32; 2],
+    /// A machine whose vCPUs take the sum past the CPUs CI may use starts only while the running machines' vCPUs
+    /// waited for the host's CPUs no more than this share of the time, in percent
+    /// ([`crate::Budget::host_cpu_wait`]); 100 stops nothing. Both this and the busy share must allow it. Once the
+    /// wait went over it, the host opens again only at [`Settings::overcommit_reopen_percent`].
+    pub overcommit_wait_percent: u32,
 }
 
 /// What the host's owner set on top of the defaults ([`Settings::limited`]); `None` keeps the default.
@@ -143,6 +180,13 @@ pub struct Limits {
     /// How far all machines' vCPUs may add up past the CPUs CI may use, in percent:
     /// [`Settings::cpu_overcommit_percent`].
     pub cpu_overcommit_percent: Option<u32>,
+    /// How long an assigned job that waits holds the host at most: [`Settings::hold_wait`].
+    pub hold_wait: Option<Millis>,
+    /// The machines kept for deploy jobs, in the order of [`Size::DEPLOY`]: [`Settings::deploy_reserve`].
+    pub deploy_reserve: [u32; 2],
+    /// The machines' wait for the host's CPUs over which none starts past them, in percent:
+    /// [`Settings::overcommit_wait_percent`].
+    pub overcommit_wait_percent: Option<u32>,
 }
 
 /// A setting the budget refuses, with what is wrong. Settings come from a file, the tray and the console, so a bad
@@ -190,6 +234,16 @@ pub enum SettingsError {
         "the CPUs' busy share under which machines past them start, {percent}%, is not between 1% and 100%"
     )]
     OvercommitBusy { percent: u32 },
+    /// A hold past [`Settings::HOLD_WAIT_MOST`].
+    #[error(
+        "a waiting job holding the host for {seconds} s, past the {most} s after which GitHub takes it back"
+    )]
+    HoldWait { seconds: u64, most: u64 },
+    /// A wait for the host's CPUs outside [`Settings::OVERCOMMIT_WAIT_LIMITS`].
+    #[error(
+        "the CPU wait over which no machine starts past the CPUs, {percent}%, is not between {least}% and 100%"
+    )]
+    OvercommitWait { percent: u32, least: u32 },
     /// A VM size with no vCPU.
     #[error("{label} has no vCPU")]
     NoVcpu { label: &'static str },
@@ -246,6 +300,34 @@ pub enum SettingsError {
     /// A job's disk larger than the file system it is on.
     #[error("a job's disk of {job_bytes} bytes is larger than the file system it is on, {disk_bytes}")]
     JobDiskOverDisk { job_bytes: u64, disk_bytes: u64 },
+    /// Machines kept for deploys that the host could never hold together, even with nothing else running.
+    #[error(
+        "deploy_reserve keeps {machines} machines with {kept_bytes} bytes and {kept_cpus} vCPUs, which this host \
+         never holds at once ({why}): CI may use {cap_bytes} bytes and {cpus} CPUs here"
+    )]
+    DeployReserve {
+        machines: u32,
+        kept_bytes: u64,
+        kept_cpus: u32,
+        why: &'static str,
+        cap_bytes: u64,
+        cpus: u32,
+    },
+    /// Machines kept for deploys that leave a size this host runs without them no room, even with nothing else
+    /// running: its sets would go without a word, or no machine would be left for other jobs.
+    #[error(
+        "deploy_reserve keeps {machines} machines with {kept_bytes} bytes and {kept_cpus} vCPUs, which leave no room \
+         for a {size} beside them ({why}): CI may use {cap_bytes} bytes and {cpus} CPUs here"
+    )]
+    DeployReserveShutsOut {
+        machines: u32,
+        kept_bytes: u64,
+        kept_cpus: u32,
+        size: &'static str,
+        why: &'static str,
+        cap_bytes: u64,
+        cpus: u32,
+    },
 }
 
 /// What a container host's disk settings leave short of, though the Runner starts on them: the file system of the
@@ -316,9 +398,37 @@ impl Settings {
     /// reading taken before they start can see coming.
     pub const CPU_OVERCOMMIT: std::ops::RangeInclusive<u32> = 100..=200;
 
-    /// What [`Settings::overcommit_busy_percent`] is unless set: three quarters of the CPUs, so a core and a half
-    /// of six stay free for the host's own work and the jobs' bursts while machines past the CPUs start.
-    pub const OVERCOMMIT_BUSY: u32 = 75;
+    /// What [`Settings::overcommit_busy_percent`] is unless set: 90% of the CPUs. The owner chose a full host over
+    /// headroom on 2026-12-05: at 75%, with every new vCPU counted as a whole busy core, an 8-CPU host started a
+    /// 4-vCPU machine only below 25% busy and sat at 37% with 15.8 GB free. On 8 CPUs a 2-vCPU machine now starts up
+    /// to 77% busy, a 4-vCPU one up to 65%.
+    pub const OVERCOMMIT_BUSY: u32 = 90;
+
+    /// The longest [`Settings::hold_wait`]: the 5 minutes after which GitHub takes back an assigned job no Actions
+    /// runner took (`docs/github-protocol.md`). Past them the job is no longer this host's unless GitHub hands it here
+    /// again, so a longer hold would keep the host closed for a job that may have gone elsewhere.
+    pub const HOLD_WAIT_MOST: Millis = Millis::mins(5);
+
+    /// How much of a busy core each vCPU of a machine the reading cannot show yet counts as, in percent: half.
+    /// Jobs measured on the fleet use 0.3 to 1.0 CPU of a 2-vCPU machine's vCPUs by their own figure, and about 1.3
+    /// to 2 host cores at peak with the VM's overhead, so a whole core a vCPU is more than a job takes but at its
+    /// peak. Once a machine ran a whole window, the reading counts what it really takes.
+    pub const OVERCOMMIT_YOUNG_VCPU: u32 = 50;
+
+    /// What [`Settings::overcommit_wait_percent`] is unless set: 40%, a first figure held with little confidence,
+    /// to be corrected from the reports' `host.cpuWait` beside the jobs each host ran at once. Of 2,550 job records,
+    /// 290 jobs on the Google hosts have a baseline on the OVH hosts; by each job's peak wait for the host's CPUs
+    /// over its life, under 30% they took 1.03 times the OVH median, 30 to 45% 1.34, 45 to 60% 1.40 with 7% not
+    /// green, 60 to 75% 1.88 with 15% not green, over 75% 2.1 with two of three failed. The rule judges a 30 s mean
+    /// across the running machines, which can never pass the highest of their peaks and usually runs under it, so
+    /// the limit sits under the bucket where jobs slow down. By jobs at once, the same records give a host 3.41 jobs'
+    /// worth of OVH speed at 5, 4.67 at 6, 4.80 at 7 and 3.15 at 8 (from 5 jobs only): the limit is meant to keep 6
+    /// or 7 and stop the 8th.
+    pub const OVERCOMMIT_CPU_WAIT: u32 = 40;
+
+    /// What [`Settings::overcommit_wait_percent`] may be: 10% at least, since a machine waits a little on any busy
+    /// host and a lower limit would stop every start past the CPUs; 100% stops nothing.
+    pub const OVERCOMMIT_WAIT_LIMITS: std::ops::RangeInclusive<u32> = 10..=100;
 
     /// The free disk under which no job starts unless the host's settings name another
     /// ([`Settings::disk_hold_bytes`]).
@@ -409,6 +519,9 @@ impl Settings {
             cpu_overcommit_percent: 100,
             can_overcommit: false,
             overcommit_busy_percent: Self::OVERCOMMIT_BUSY,
+            hold_wait: HOLD_WAIT,
+            deploy_reserve: [0; 2],
+            overcommit_wait_percent: Self::OVERCOMMIT_CPU_WAIT,
         }
     }
 
@@ -579,6 +692,8 @@ impl Settings {
     /// - The CPU overcommit ([`Settings::cpu_overcommit_percent`]), when set: on a host that may overcommit, the
     ///   vCPUs of all machines may add up to that share of the CPUs, and a headless cap is lowered by the overhead of
     ///   the machines that then run side by side, as when CI gets more CPUs.
+    /// - The machines' wait for the host's CPUs over which none starts past them
+    ///   ([`Settings::overcommit_wait_percent`]), when set.
     pub fn limited(mut self, limits: &Limits) -> Result<Settings, SettingsError> {
         self.max_machines = limits.max_machines.or(self.max_machines);
         if let Some(hold) = limits.disk_hold_bytes {
@@ -618,6 +733,12 @@ impl Settings {
         let side_by_side = self.most_side_by_side();
         if let Some(percent) = limits.cpu_overcommit_percent {
             self.cpu_overcommit_percent = percent;
+        }
+        if let Some(hold) = limits.hold_wait {
+            self.hold_wait = hold;
+        }
+        if let Some(percent) = limits.overcommit_wait_percent {
+            self.overcommit_wait_percent = percent;
         }
         // CPUs for CI, set: the most every profile gives, and the sizes' vCPUs follow, as on a host with that many.
         if let Some(cpus) = limits.ci_cpus {
@@ -660,6 +781,7 @@ impl Settings {
             self.vcpus[size.index()] = vcpus;
         }
         self.macos_vcpus = limits.macos_vcpus.or(self.macos_vcpus);
+        self.deploy_reserve = limits.deploy_reserve;
         // A headless host's cap keeps the overhead of as many machines as its CPUs run: more CPUs for CI or fewer vCPUs
         // run more. Memory for CI counts each machine's overhead as it starts already.
         let more = self.most_side_by_side().saturating_sub(side_by_side);
@@ -744,6 +866,19 @@ impl Settings {
                 percent: self.overcommit_busy_percent,
             });
         }
+        if self.hold_wait > Self::HOLD_WAIT_MOST {
+            return Err(SettingsError::HoldWait {
+                // Up, so that 300.5 s does not read as 300 s past 300 s.
+                seconds: self.hold_wait.0.div_ceil(1000),
+                most: Self::HOLD_WAIT_MOST.0 / 1000,
+            });
+        }
+        if !Self::OVERCOMMIT_WAIT_LIMITS.contains(&self.overcommit_wait_percent) {
+            return Err(SettingsError::OvercommitWait {
+                percent: self.overcommit_wait_percent,
+                least: *Self::OVERCOMMIT_WAIT_LIMITS.start(),
+            });
+        }
         if let Some(size) = Size::ALL.into_iter().find(|size| self.vcpus[size.index()] == 0) {
             return Err(SettingsError::NoVcpu { label: size.label() });
         }
@@ -783,6 +918,7 @@ impl Settings {
                 });
             }
         }
+        self.check_reserve()?;
         // Said of the hold first: one set alone takes the stop down with it, and the owner set the hold.
         if self.disk_hold_bytes < Self::LEAST_DISK_EVICT {
             return Err(SettingsError::DiskHoldTooLow {
@@ -857,7 +993,182 @@ impl Settings {
     /// Whether this Mac could run a VM of this size at all: alone, with all its memory available and its person
     /// away. Sizes that fail are not worth offering to GitHub from this Mac.
     pub fn can_run(&self, size: Size) -> Result<(), Refusal> {
-        admit(self, &self.away, self.total_bytes, &[], size)
+        admit(self, &self.away, self.total_bytes, &[], size)?;
+        // Beside the machines kept for deploys, on cores that are idle: a size only the reserve keeps out never runs.
+        crate::budget::admit_idle(
+            self,
+            &self.away,
+            self.total_bytes,
+            &[],
+            &self.kept_room(size, []),
+            size,
+        )
+    }
+
+    /// The machines kept for deploys ([`Settings::deploy_reserve`]), each with the deploy size of `using` that books
+    /// it: each deploy size in `using`, the largest first, books the smallest kept machine with at least its memory
+    /// and vCPUs. A smaller deploy may so take a larger kept machine; a larger one never counts on a smaller. Other
+    /// sizes book none.
+    fn kept_booked(&self, using: impl IntoIterator<Item = Size>) -> Vec<(Size, Option<Size>)> {
+        let mut kept: Vec<(Size, Option<Size>)> = Size::DEPLOY
+            .into_iter()
+            .zip(self.deploy_reserve)
+            .flat_map(|(size, count)| std::iter::repeat_n((size, None), count as usize))
+            .collect();
+        if kept.is_empty() {
+            return kept;
+        }
+        let mut using: Vec<Size> = using.into_iter().filter(|size| size.is_deploy()).collect();
+        using.sort_by_key(|size| std::cmp::Reverse((size.vm_bytes(), self.vcpus_of(*size))));
+        for size in using {
+            let fits = |(kept, by): &(Size, Option<Size>)| by.is_none() && self.holds(*kept, size);
+            if let Some(at) = kept.iter().position(fits) {
+                kept[at].1 = Some(size);
+            }
+        }
+        kept
+    }
+
+    /// The machines kept for deploys that no deploy of `using` books ([`Settings::kept_booked`]).
+    pub fn kept_left(&self, using: impl IntoIterator<Item = Size>) -> Vec<Size> {
+        self.kept_booked(using)
+            .into_iter()
+            .filter_map(|(kept, by)| by.is_none().then_some(kept))
+            .collect()
+    }
+
+    /// What of the machines kept for deploys stands in the way of one more machine of `size` beside `using`, as
+    /// admission counts it. For another size: each kept machine no deploy books, and what smaller deploys leave of the
+    /// larger ones they book. For a deploy, which books one of them itself, only the kept machines too small for it:
+    /// the others are kept for deploys such as it, and counting them would keep a deploy out of a host kept for it
+    /// whenever its limits shrink, while its person works, say.
+    pub(crate) fn kept_room(&self, size: Size, using: impl IntoIterator<Item = Size>) -> KeptRoom {
+        let mut room = KeptRoom::default();
+        let using = using.into_iter().chain([size]);
+        for (kept, by) in self.kept_booked(using) {
+            let Some(by) = by else {
+                if !(size.is_deploy() && self.holds(kept, size)) {
+                    room.machines.push(self.unstarted(kept));
+                }
+                continue;
+            };
+            if size.is_deploy() {
+                continue;
+            }
+            let (whole, used) = (self.unstarted(kept), self.unstarted(by));
+            let left = Charge {
+                vm_bytes: whole.vm_bytes.saturating_sub(used.vm_bytes),
+                host_bytes: whole.host_bytes.saturating_sub(used.host_bytes),
+                resident_bytes: 0,
+                cpus: whole.cpus.saturating_sub(used.cpus),
+            };
+            if left.vm_bytes > 0 || left.cpus > 0 {
+                room.rest = Some(room.rest.map_or(left, |rest| rest.plus(left)));
+            }
+        }
+        room
+    }
+
+    /// Whether a kept machine of size `kept` has the memory and vCPUs of a deploy of `size`.
+    fn holds(&self, kept: Size, size: Size) -> bool {
+        kept.vm_bytes() >= size.vm_bytes() && self.vcpus_of(kept) >= self.vcpus_of(size)
+    }
+
+    /// How many machines the owner keeps for deploys.
+    pub fn kept_machines(&self) -> u32 {
+        self.deploy_reserve.iter().sum()
+    }
+
+    /// A machine of `size` as admission counts one that has not started: all of it still to come.
+    pub(crate) fn unstarted(&self, size: Size) -> Charge {
+        Charge {
+            vm_bytes: size.vm_bytes(),
+            host_bytes: self.host_bytes(size),
+            resident_bytes: 0,
+            cpus: self.vcpus_of(size),
+        }
+    }
+
+    /// Whether the machines kept for deploys fit the host together, with nothing else running.
+    fn check_reserve(&self) -> Result<(), SettingsError> {
+        let kept = self.kept_left([]);
+        let machines = kept.len() as u32;
+        let kept_bytes = kept.iter().map(|size| self.host_bytes(*size)).sum();
+        let kept_cpus = kept.iter().map(|size| self.vcpus_of(*size)).sum();
+        let cap_bytes = self
+            .ci_bytes
+            .map_or(self.away.cap_bytes, |ci| ci.min(self.away.cap_bytes));
+        let cpus = self.away.cpus;
+        let mut charges = Vec::with_capacity(kept.len());
+        for size in kept.iter().copied() {
+            if let Err(why) = crate::budget::admit_idle(
+                self,
+                &self.away,
+                self.total_bytes,
+                &charges,
+                &KeptRoom::default(),
+                size,
+            ) {
+                return Err(SettingsError::DeployReserve {
+                    machines,
+                    kept_bytes,
+                    kept_cpus,
+                    why: why.name(),
+                    cap_bytes,
+                    cpus,
+                });
+            }
+            charges.push(self.unstarted(size));
+        }
+        // Every size the host runs without the reserve must still fit beside it: one that no longer does would lose
+        // its scale sets without a word, and a reserve of every machine leaves none for other jobs.
+        // A macOS machine has vCPUs of its own: a size it runs alone must fit beside the reserve too.
+        let kinds: &[bool] = if self.macos_vcpus.is_some() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for (&macos, size) in kinds.iter().flat_map(|macos| Size::ALL.map(|size| (macos, size))) {
+            let beside = |kept: &KeptRoom| {
+                if macos {
+                    crate::budget::admit_idle_macos(self, kept, size)
+                } else {
+                    admit(self, &self.away, self.total_bytes, &[], size)?;
+                    crate::budget::admit_idle(self, &self.away, self.total_bytes, &[], kept, size)
+                }
+            };
+            if beside(&KeptRoom::default()).is_err() {
+                continue;
+            }
+            if let Err(why) = beside(&self.kept_room(size, [])) {
+                return Err(SettingsError::DeployReserveShutsOut {
+                    machines,
+                    kept_bytes,
+                    kept_cpus,
+                    size: if macos { "macOS machine" } else { size.label() },
+                    why: why.name(),
+                    cap_bytes,
+                    cpus,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this host books more vCPUs than its CPUs: [`Settings::cpu_overcommit_percent`] above 100 by at least
+    /// one whole vCPU once rounded down ([`Settings::booked_cpus`]). Only then does a job that waits and lacks only
+    /// CPUs hold the host not at all. On a host that books none past its CPUs the vCPUs it lacks are booked ones, which
+    /// only this host's jobs ending give back, so it holds the host for [`Settings::hold_wait`] as any job does.
+    pub fn overcommits(&self) -> bool {
+        self.booked_cpus(self.away.cpus) > self.away.cpus
+    }
+
+    /// The wait, in percent, to which the machines' wait for the host's CPUs must fall before a host it closed
+    /// starts machines past its CPUs again: [`CPU_WAIT_REOPEN`](crate::CPU_WAIT_REOPEN) points under
+    /// [`Settings::overcommit_wait_percent`].
+    pub fn overcommit_reopen_percent(&self) -> u32 {
+        self.overcommit_wait_percent
+            .saturating_sub(crate::CPU_WAIT_REOPEN)
     }
 
     /// The most the vCPUs of all machines may add up to where CI may use `cpus`: those CPUs, overcommitted by
@@ -895,7 +1206,7 @@ impl Settings {
 
     /// vCPUs of a VM of this size.
     pub fn vcpus_of(&self, size: Size) -> u32 {
-        self.vcpus[size.index()]
+        self.vcpus[size.machine().index()]
     }
 
     /// vCPUs of a VM of this size, or of a macOS machine's ([`Settings::macos_vcpus`]) when it is one and they are

@@ -260,6 +260,7 @@ fn run_in(
         cpu_load: machine.and_then(Machine::cpu_load),
         pressure_peak: machine.and_then(Machine::pressure_peak),
         host_cpu: None,
+        host_cpu_at: None,
         host_cpu_peak: None,
         disk_read_bytes: None,
         disk_written_bytes: None,
@@ -464,6 +465,7 @@ fn run_in(
                     publish(&JobState {
                         resident_bytes: vm.as_ref().and_then(|vm| vm.resident()),
                         host_cpu,
+                        host_cpu_at: host_cpu.map(|_| cf_clock::now().elapsed.0),
                         host_cpu_peak,
                         disk_read_bytes: io.map(|io| io.read_bytes),
                         disk_written_bytes: io.map(|io| io.written_bytes),

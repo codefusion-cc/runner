@@ -239,10 +239,7 @@ mod tests {
 
     /// A pasta that runs `script` with the arguments it is given.
     fn fake_pasta(dir: &Path, script: &str) -> PathBuf {
-        let path = dir.join("pasta");
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        mode(&path, 0o755);
-        path
+        cf_test_program::program(dir.join("pasta"), &format!("#!/bin/sh\n{script}\n"))
     }
 
     #[test]

@@ -148,6 +148,26 @@ async fn a_listing_that_names_a_next_page_for_ever_is_refused() {
     assert_eq!(h.fake.count("GET /installation/repositories"), 100);
 }
 
+// added: the variables, read through their ETag's first page, are held to the same hundred pages.
+#[tokio::test]
+async fn variables_that_name_a_next_page_for_ever_are_refused() {
+    let h = harness().await;
+    let route = "GET /repos/org/app/actions/variables";
+    let link = format!(
+        "<{}/repos/org/app/actions/variables?page=2>; rel=\"next\"",
+        h.fake.url()
+    );
+    let page = Reply::json(&serde_json::json!({
+        "total_count": 1,
+        "variables": [{"name": "CI_RUNNER", "value": "cf-4g"}]
+    }))
+    .with_header("link", &link);
+    h.fake.fail(route, page, 150);
+    let error = h.app.variables(1, "org/app").await.unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error:?}");
+    assert_eq!(h.fake.count(route), 100);
+}
+
 // Go: TestWorkflowFiles
 #[tokio::test]
 async fn workflow_files_are_fetched_only_when_their_content_changed() {
@@ -413,6 +433,157 @@ async fn variables_are_read_and_a_missing_permission_is_said() {
     // Organization variables are best effort.
     h.fake.fail("organization-variables", Reply::text(403, "no"), 1);
     assert_eq!(h.app.variables(1, "org/app").await.unwrap().len(), 2);
+}
+
+/// The `If-None-Match` each request whose `METHOD path` contains `needle` named, in order.
+fn tags_sent(h: &Harness, needle: &str) -> Vec<Option<String>> {
+    h.fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.line.contains(needle))
+        .map(|r| r.if_none_match)
+        .collect()
+}
+
+// added: the workflows' listing is asked for with its ETag: a 304 answers with what was read, a change replaces it,
+// and a failure keeps it for the next ask without serving it as GitHub's answer.
+#[tokio::test]
+async fn the_workflow_listing_is_asked_for_with_its_etag_and_a_failure_keeps_it() {
+    let h = harness().await;
+    let listing = "contents/.github/workflows";
+    h.fake.set_workflow("org/app", "ci.yml", "jobs: {}\n");
+    let first = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(first["ci.yml"], b"jobs: {}\n");
+    assert_eq!(h.fake.not_modified(), 0);
+
+    let again = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(h.fake.not_modified(), 1, "answered 304");
+    let tags = tags_sent(&h, listing);
+    assert_eq!(tags.len(), 2);
+    assert_eq!(tags[0], None);
+    let tag = tags[1].clone().expect("asked with the ETag");
+    assert_eq!(h.fake.count("git/blobs"), 1);
+
+    // A change: a new answer, which replaces the one kept.
+    h.fake.set_workflow("org/app", "ci.yml", "jobs: {changed: {}}\n");
+    let changed = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(changed["ci.yml"], b"jobs: {changed: {}}\n");
+    assert_eq!(h.fake.not_modified(), 1);
+    assert_eq!(h.fake.count("git/blobs"), 2);
+    let replaced = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(replaced, changed);
+    let tags = tags_sent(&h, listing);
+    let new_tag = tags[3].clone().expect("asked with the new ETag");
+    assert_ne!(new_tag, tag);
+    assert_eq!(h.fake.not_modified(), 2);
+
+    // A 500 is an error, not what was read before; what was read stays for the next ask.
+    h.fake.fail(listing, Reply::text(500, "boom"), 3);
+    let err = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap_err();
+    assert_eq!(err.status(), Some(500));
+    let after = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    assert_eq!(after, changed);
+    assert_eq!(tags_sent(&h, listing).last().cloned().flatten(), Some(new_tag));
+    assert_eq!(h.fake.not_modified(), 3, "the kept answer was asked for again");
+    assert_eq!(h.fake.count("git/blobs"), 2, "no file fetched again");
+
+    // A rate limit likewise.
+    h.fake.fail(
+        listing,
+        Reply::status_json(403, &serde_json::json!({"message": "API rate limit exceeded"}))
+            .with_header("x-ratelimit-remaining", "0"),
+        1,
+    );
+    let err = h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap_err();
+    assert!(matches!(&err, Error::Status(s) if s.is_rate_limited()), "{err}");
+    assert_eq!(
+        h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap(),
+        changed
+    );
+    assert_eq!(h.fake.not_modified(), 4);
+}
+
+// added: what a repository no longer served last read as is forgotten: its next read asks without an ETag.
+#[tokio::test]
+async fn a_forgotten_repository_is_read_again_without_its_etags() {
+    let h = harness().await;
+    h.fake.set_workflow("org/app", "ci.yml", "jobs: {}\n");
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    for _ in 0..2 {
+        h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+        h.app.variables(1, "org/app").await.unwrap();
+    }
+    h.app.forget_repos(|repo| repo != "org/app");
+    h.app.workflow_files(1, "org/app", FILE_LIMIT).await.unwrap();
+    h.app.variables(1, "org/app").await.unwrap();
+    for needle in ["contents/.github/workflows", "actions/variables"] {
+        let tags = tags_sent(&h, needle);
+        assert!(tags[1].is_some(), "{needle}: {tags:?}");
+        assert_eq!(tags.last().cloned().flatten(), None, "{needle}: {tags:?}");
+    }
+}
+
+// added: each listing of variables is asked for with its ETag, as the workflows' listing is.
+#[tokio::test]
+async fn variables_are_asked_for_with_their_etag_and_a_failure_keeps_them() {
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    let first = h.app.variables(1, "org/app").await.unwrap();
+    assert_eq!(first.get("CI_RUNNER").map(String::as_str), Some("cf-4g"));
+    assert_eq!(h.app.variables(1, "org/app").await.unwrap(), first);
+    assert_eq!(h.fake.not_modified(), 2, "both listings answered 304");
+    for needle in ["/actions/variables", "/actions/organization-variables"] {
+        let tags = tags_sent(&h, needle);
+        assert_eq!(tags.len(), 2, "{needle}");
+        assert!(tags[0].is_none() && tags[1].is_some(), "{needle}: {tags:?}");
+    }
+
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-8g");
+    let changed = h.app.variables(1, "org/app").await.unwrap();
+    assert_eq!(changed.get("CI_RUNNER").map(String::as_str), Some("cf-8g"));
+    assert_eq!(h.fake.not_modified(), 3, "only the organization's unchanged");
+
+    h.fake.fail(
+        "GET /repos/org/app/actions/variables",
+        Reply::text(503, "busy"),
+        3,
+    );
+    assert_eq!(
+        h.app.variables(1, "org/app").await.unwrap_err().status(),
+        Some(503)
+    );
+    assert_eq!(h.app.variables(1, "org/app").await.unwrap(), changed);
+    assert_eq!(h.fake.not_modified(), 6, "the kept answers were asked for again");
+}
+
+// added: the organization's variables refused for the rate limit are no refusal to leave out: the caller hears it.
+#[tokio::test]
+async fn organization_variables_refused_for_the_rate_limit_are_an_error() {
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    // The first is waited out and asked again until the tries run out; the others ask for too long a wait.
+    for (limited, asked) in [
+        (
+            Reply::status_json(403, &serde_json::json!({"message": "API rate limit exceeded"}))
+                .with_header("x-ratelimit-remaining", "0")
+                .with_header("x-ratelimit-reset", "1"),
+            3,
+        ),
+        (
+            Reply::status_json(403, &serde_json::json!({"message": "secondary"}))
+                .with_header("retry-after", "600"),
+            1,
+        ),
+        (Reply::text(429, "slow down").with_header("retry-after", "600"), 1),
+    ] {
+        h.fake.fail("organization-variables", limited, asked);
+        let err = h.app.variables(1, "org/app").await.unwrap_err();
+        assert!(matches!(&err, Error::Status(s) if s.is_rate_limited()), "{err}");
+    }
+    // A refusal is still left out.
+    h.fake.fail("organization-variables", Reply::text(404, "no"), 1);
+    assert_eq!(h.app.variables(1, "org/app").await.unwrap().len(), 1);
 }
 
 // added: 5xx is tried again, a refusal is not
@@ -804,7 +975,7 @@ async fn an_unchanged_queue_is_answered_304_and_the_last_result_stands() {
     let h = harness().await;
     h.fake.queue_job("org/app", &["self-hosted", "cf-2g"], "build");
     h.app.waiting_jobs(1, "org/app").await.unwrap();
-    h.app.forget_queues(|repo| repo != "org/app");
+    h.app.forget_repos(|repo| repo != "org/app");
     h.app.waiting_jobs(1, "org/app").await.unwrap();
     assert_eq!(h.fake.not_modified(), 0);
     h.app.waiting_jobs(1, "org/app").await.unwrap();
@@ -1155,4 +1326,127 @@ async fn a_queued_run_is_read_before_runs_under_way() {
             WAITING_RUNS + 1
         )]
     );
+}
+
+// added: what GitHub's latest answer to a call of an installation said of its rate limit is kept by installation:
+// nothing before any answer said it, each later answer's word in place of the one before (a 304's too), a header that
+// is no number never read as one, and a refusal for the rate limit as no call left until its wait is over.
+#[tokio::test]
+async fn each_installations_rate_limit_is_kept_as_githubs_latest_answer_said_it() {
+    use cf_ghapp::RateBudget;
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    h.app.repositories(1).await.unwrap();
+    assert!(h.app.rate_budgets().is_empty(), "no answer said it");
+
+    let budget = |remaining, limit, reset| RateBudget {
+        remaining,
+        limit,
+        reset,
+    };
+    h.fake.set_rate_headers(Some(["4999", "5000", "1800000000"]));
+    h.app.repositories(1).await.unwrap();
+    assert_eq!(
+        h.app.rate_budgets().into_iter().collect::<Vec<_>>(),
+        vec![(1, budget(4999, Some(5000), 1_800_000_000))]
+    );
+    h.fake.set_rate_headers(Some(["4990", "5000", "1800000000"]));
+    h.app.variables(1, "org/app").await.unwrap();
+    h.fake.set_rate_headers(Some(["4989", "5000", "1800000000"]));
+    let before = h.fake.not_modified();
+    h.app.variables(1, "org/app").await.unwrap();
+    assert!(h.fake.not_modified() > before, "answered 304");
+    assert_eq!(h.app.rate_budgets()[&1], budget(4989, Some(5000), 1_800_000_000));
+
+    // Headers that are no numbers: the call goes on, and they say nothing.
+    for bad in [
+        ["many", "5000", "1800000000"],
+        ["-1", "5000", "1800000000"],
+        ["10", "5000", "soon"],
+        ["", "", ""],
+        ["99999999999999999999999", "5000", "1800000000"],
+        ["10", "5000", "18446744073709551615"],
+    ] {
+        h.fake.set_rate_headers(Some(bad));
+        h.app.repositories(1).await.unwrap();
+        assert_eq!(
+            h.app.rate_budgets()[&1],
+            budget(4989, Some(5000), 1_800_000_000),
+            "{bad:?}"
+        );
+    }
+    // A limit that is none is left out.
+    h.fake.set_rate_headers(Some(["12", "lots", "1800000100"]));
+    h.app.repositories(1).await.unwrap();
+    assert_eq!(h.app.rate_budgets()[&1], budget(12, None, 1_800_000_100));
+    h.fake.set_rate_headers(None);
+
+    // The hour's limit used up: no call left until its reset.
+    h.fake.fail(
+        "GET /installation/repositories",
+        Reply::status_json(403, &serde_json::json!({"message": "API rate limit exceeded"}))
+            .with_header("x-ratelimit-remaining", "0")
+            .with_header("x-ratelimit-limit", "5000")
+            .with_header("x-ratelimit-reset", "1800003600"),
+        1,
+    );
+    assert!(h.app.repositories(1).await.is_err());
+    assert_eq!(h.app.rate_budgets()[&1], budget(0, Some(5000), 1_800_003_600));
+
+    // A secondary limit: none left until its wait is over, though its headers count calls left.
+    h.fake.fail(
+        "GET /installation/repositories",
+        Reply::status_json(403, &serde_json::json!({"message": "secondary rate limit"}))
+            .with_header("retry-after", "600")
+            .with_header("x-ratelimit-remaining", "4000")
+            .with_header("x-ratelimit-limit", "5000")
+            .with_header("x-ratelimit-reset", "1800003600"),
+        1,
+    );
+    assert!(h.app.repositories(1).await.is_err());
+    let secondary = h.app.rate_budgets()[&1];
+    let now = h.app.now_epoch();
+    assert_eq!((secondary.remaining, secondary.limit), (0, Some(5000)));
+    assert!(
+        (now + 590..=now + 600).contains(&secondary.reset),
+        "{secondary:?} at {now}"
+    );
+
+    // Another installation is kept apart; a refusal that is no rate limit and says nothing changes nothing.
+    h.fake
+        .fail("GET /installation/repositories", Reply::text(404, "no"), 1);
+    assert!(h.app.repositories(1).await.is_err());
+    assert_eq!(h.app.rate_budgets()[&1], secondary);
+    assert_eq!(h.app.rate_budgets().len(), 1);
+}
+
+// added: an answer to a call sent before a refusal for the rate limit, which comes after it, does not read as calls
+// left: the latest call sent says the budget, not the latest answer.
+#[tokio::test]
+async fn an_answer_to_an_earlier_call_does_not_undo_a_refusal_for_the_rate_limit() {
+    let h = harness().await;
+    h.fake.set_variable("org/app", "CI_RUNNER", "cf-4g");
+    h.app.repositories(1).await.unwrap();
+    h.fake.set_rate_headers(Some(["4000", "5000", "1800000000"]));
+    h.fake.delay(
+        "GET /repos/org/app/actions/variables",
+        std::time::Duration::from_millis(500),
+        1,
+    );
+    let app = h.app.clone();
+    let earlier = tokio::spawn(async move { app.variables(1, "org/app").await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    h.fake.fail(
+        "GET /installation/repositories",
+        Reply::status_json(403, &serde_json::json!({"message": "secondary rate limit"}))
+            .with_header("retry-after", "600"),
+        1,
+    );
+    assert!(h.app.repositories(1).await.is_err());
+    assert_eq!(h.app.rate_budgets()[&1].remaining, 0);
+    assert!(earlier.await.unwrap().is_ok(), "the earlier call answered");
+    assert_eq!(h.app.rate_budgets()[&1].remaining, 0, "the refusal's word stands");
+    // A call sent after the refusal says it again.
+    h.app.repositories(1).await.unwrap();
+    assert_eq!(h.app.rate_budgets()[&1].remaining, 4000);
 }
