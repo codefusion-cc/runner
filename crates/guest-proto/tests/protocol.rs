@@ -4,8 +4,8 @@ use std::io::{Cursor, Read};
 
 use cf_guest_proto::{
     CacheEnd, CacheFound, GuestEnd, GuestMessage, HostMessage, Job, Limits, MAX_FRAME, MAX_GUEST_FRAME,
-    OomEvent, PROTOCOL, Process, ProtoError, Secret, Start, Stop, StopReason, Summary, Task, Usage, Workload,
-    encode, read_guest_message, read_message, read_message_within, write_message,
+    OomEvent, PROTOCOL, Pressure, Process, ProtoError, Psi, Secret, Start, Stop, StopReason, Summary, Task,
+    Usage, Workload, encode, psi, read_guest_message, read_message, read_message_within, write_message,
 };
 use proptest::prelude::*;
 
@@ -24,9 +24,11 @@ fn job(secret: &str) -> Job {
         },
         env: vec![("CI".into(), String::from("true").into())],
         oom_grace_ms: 15_000,
+        end_by_ms: None,
         blocked: vec![([203, 0, 113, 0], 24)],
         docker: true,
         cache: true,
+        trusted: None,
     }
 }
 
@@ -60,21 +62,40 @@ fn cache_end() -> impl Strategy<Value = CacheEnd> {
         .prop_map(|(found, clean, docker)| CacheEnd { found, clean, docker })
 }
 
+fn psi_share() -> impl Strategy<Value = Psi> {
+    (0..=10_000u32, 0..=10_000u32).prop_map(|(some, full)| Psi { some, full })
+}
+
 fn usage() -> impl Strategy<Value = Usage> {
     (
+        (
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u32>(),
+        ),
         any::<u64>(),
-        any::<u64>(),
-        any::<u64>(),
-        any::<u64>(),
-        any::<u32>(),
+        proptest::option::of((psi_share(), psi_share(), psi_share())),
+        proptest::option::of(any::<u64>()),
     )
         .prop_map(
-            |(memory_bytes, memory_peak_bytes, cpu_usec, disk_bytes, pids)| Usage {
-                memory_bytes,
-                memory_peak_bytes,
-                cpu_usec,
-                disk_bytes,
-                pids,
+            |(
+                (memory_bytes, memory_peak_bytes, cpu_usec, disk_bytes, pids),
+                memory_file_bytes,
+                pressure,
+                memory_peak_no_cache_bytes,
+            )| {
+                Usage {
+                    memory_bytes,
+                    memory_peak_bytes,
+                    cpu_usec,
+                    disk_bytes,
+                    pids,
+                    memory_file_bytes,
+                    pressure: pressure.map(|(memory, cpu, io)| Pressure { memory, cpu, io }),
+                    memory_peak_no_cache_bytes,
+                }
             },
         )
 }
@@ -550,4 +571,79 @@ fn a_cache_end_without_docker_names_no_daemon_and_one_before_says_none() {
     value.as_object_mut().unwrap().remove("docker");
     let read: CacheEnd = serde_json::from_value(value).unwrap();
     assert_eq!(read, plain);
+}
+
+#[test]
+fn usage_from_a_guest_before_pressure_has_none_and_no_page_cache_nor_a_peak_without_it() {
+    let old = r#"{"memory_bytes":5,"memory_peak_bytes":6,"cpu_usec":7,"disk_bytes":8,"pids":9}"#;
+    let read: Usage = serde_json::from_str(old).unwrap();
+    assert_eq!(
+        read,
+        Usage {
+            memory_bytes: 5,
+            memory_peak_bytes: 6,
+            cpu_usec: 7,
+            disk_bytes: 8,
+            pids: 9,
+            memory_file_bytes: 0,
+            pressure: None,
+            memory_peak_no_cache_bytes: None,
+        }
+    );
+}
+
+#[test]
+fn the_peak_without_cache_travels_under_its_own_name() {
+    let usage = Usage {
+        memory_peak_no_cache_bytes: Some(700 << 20),
+        ..Usage::default()
+    };
+    let wire = serde_json::to_value(usage).unwrap();
+    assert_eq!(wire["memory_peak_no_cache_bytes"], 700 << 20);
+    assert_eq!(serde_json::from_value::<Usage>(wire).unwrap(), usage);
+}
+
+#[test]
+fn a_cgroups_pressure_file_is_read_like_the_hosts() {
+    // A cgroup's cpu.pressure has a full line too since Linux 5.13, and the same fields.
+    let text = "some avg10=37.25 avg60=12.00 avg300=3.10 total=88123456\nfull avg10=4.5 avg60=1.00 avg300=0.20 total=1234\n";
+    assert_eq!(
+        psi(text),
+        Some(Psi {
+            some: 3725,
+            full: 450
+        })
+    );
+    assert_eq!(
+        psi("some avg10=100.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=100.01 avg60=0 avg300=0 total=1\n"),
+        None
+    );
+    assert_eq!(psi("full avg10=1.00 avg60=0 avg300=0 total=1\n"), None);
+}
+
+#[test]
+fn the_worst_of_two_readings_takes_each_share_on_its_own() {
+    let a = Pressure {
+        memory: Psi { some: 10, full: 90 },
+        cpu: Psi { some: 5, full: 0 },
+        io: Psi { some: 0, full: 0 },
+    };
+    let b = Pressure {
+        memory: Psi { some: 20, full: 1 },
+        cpu: Psi { some: 4, full: 3 },
+        io: Psi {
+            some: 10_000,
+            full: 0,
+        },
+    };
+    let worst = Pressure {
+        memory: Psi { some: 20, full: 90 },
+        cpu: Psi { some: 5, full: 3 },
+        io: Psi {
+            some: 10_000,
+            full: 0,
+        },
+    };
+    assert_eq!(a.max(b), worst);
+    assert_eq!(b.max(a), worst);
 }

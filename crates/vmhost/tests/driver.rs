@@ -6,14 +6,16 @@ use cf_guest_proto::{
     read_message, write_message,
 };
 use cf_vmhost::control::{self, Request};
-use cf_vmhost::{End, Guest, JobRequest, JobState, Layout, Limits, RunError, Stage, VM_OVERHEAD, run};
+use cf_vmhost::{
+    End, GUEST_GRACE, Guest, JobRequest, JobState, Layout, Limits, RunError, Stage, VM_OVERHEAD, run,
+};
 use cf_vmm::testing::{FakeVmm, PowerSwitch, Script, Stop};
-use cf_vmm::{Network, VmmError};
+use cf_vmm::{DiskIo, Network, Psi, VmmError};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,9 @@ fn request(job: &str) -> JobRequest {
         deadline_s: 3600,
         docker: false,
         cache: None,
+        trusted: None,
+        guest: Default::default(),
+        macos_store: None,
     }
 }
 
@@ -64,6 +69,7 @@ fn quick() -> Limits {
         boots: 2,
         publish: ms(0),
         console_bytes: 1 << 20,
+        layer_look: ms(20),
     }
 }
 
@@ -87,6 +93,9 @@ fn usage() -> Usage {
         cpu_usec: 300,
         disk_bytes: 400,
         pids: 5,
+        memory_file_bytes: 0,
+        pressure: None,
+        memory_peak_no_cache_bytes: None,
     }
 }
 
@@ -218,6 +227,7 @@ fn a_job_gets_its_machine_its_limits_and_its_registration_and_leaves_only_its_st
         (task.name.as_str(), task.host.as_str(), task.oom_grace_ms),
         ("job-1", "mac-1", 15_000)
     );
+    assert_eq!(task.end_by_ms, None, "a machine ends with its vm-host");
     assert_eq!(
         (
             task.limits.memory_bytes,
@@ -346,7 +356,17 @@ fn a_guest_that_never_answers_is_booted_twice_and_the_job_fails_to_boot() {
         stop: Stop::Obeys,
     };
     let vmm = FakeVmm::new([formatter(), mute(), mute()]);
+    // Each machine reads the image's start from its disk; the second starts counting at nothing again.
+    vmm.disk(Some(DiskIo {
+        read_bytes: 300 << 20,
+        written_bytes: 1 << 20,
+    }));
     let state = go(&vmm, &layout, request("a"), quick()).unwrap();
+    assert_eq!(
+        (state.disk_read_bytes, state.disk_written_bytes),
+        (Some(600 << 20), Some(2 << 20)),
+        "both machines' counts add up, the formatter's not among them"
+    );
     let ended = state.end.unwrap();
     assert_eq!((ended.end, state.boots), (End::BootFailed, 2));
     assert!(ended.message.unwrap().contains("not ready"));
@@ -438,9 +458,21 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
     ]);
     // A guest that touched more than its job ever held: the Mac holds what the guest touched.
     vmm.hold(Some(4061 << 20));
-    let asker = {
-        let layout = layout.clone();
-        std::thread::spawn(move || {
+    // Its vCPUs wait for the host's cores a quarter of the time.
+    let stalled = Psi {
+        some: 2500,
+        full: 300,
+    };
+    vmm.stall(Some(stalled));
+    // It read and wrote its disks.
+    vmm.disk(Some(DiskIo {
+        read_bytes: 7 << 30,
+        written_bytes: 2 << 30,
+    }));
+    let mut limits = quick();
+    limits.heartbeat = Duration::from_secs(30);
+    let (state, running) = std::thread::scope(|scope| {
+        let asker = scope.spawn(|| {
             // The daemon's side: wait until the job runs, look at it, then evict it.
             let running = loop {
                 match control::ask(&layout, "a", &Request::State, Duration::from_secs(2)) {
@@ -448,6 +480,13 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
                     _ => std::thread::sleep(Duration::from_millis(10)),
                 }
             };
+            // The wait eases before the stop: the job's worst stays what it was.
+            vmm.stall(Some(Psi { some: 100, full: 0 }));
+            // A look that finds only the machine's network helper, its monitor gone: the counts never shrink.
+            vmm.disk(Some(DiskIo {
+                read_bytes: 4096,
+                written_bytes: 0,
+            }));
             control::ask(
                 &layout,
                 "a",
@@ -459,17 +498,47 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
             )
             .unwrap();
             running
-        })
-    };
-    let mut limits = quick();
-    limits.heartbeat = Duration::from_secs(30);
-    let state = go(&vmm, &layout, request("a"), limits).unwrap();
-    let running = asker.join().unwrap();
+        });
+        let state = go(&vmm, &layout, request("a"), limits).unwrap();
+        (state, asker.join().unwrap())
+    });
     assert_eq!(
-        (running.pid, running.usage, running.resident_bytes, running.end),
-        (std::process::id(), Some(usage()), Some(4061 << 20), None)
+        (
+            running.pid,
+            running.usage,
+            running.resident_bytes,
+            running.host_cpu,
+            running.end
+        ),
+        (
+            std::process::id(),
+            Some(usage()),
+            Some(4061 << 20),
+            Some(stalled),
+            None
+        )
+    );
+    // When the wait was read, on the clock the budget counts by: a moment ago, not some other clock's time.
+    let now = cf_clock::now().elapsed.0;
+    assert!(
+        running
+            .host_cpu_at
+            .is_some_and(|at| at <= now && now - at < 60_000),
+        "{:?} at {now}",
+        running.host_cpu_at
     );
     assert_eq!(state.resident_bytes, None, "a machine that is gone holds nothing");
+    assert_eq!(state.host_cpu_at, None, "no reading, no time of one");
+    assert_eq!(
+        (state.disk_read_bytes, state.disk_written_bytes),
+        (Some(7 << 30), Some(2 << 30)),
+        "a machine that is gone can no longer be read: its last look stands"
+    );
+    assert_eq!(
+        (state.host_cpu, state.host_cpu_peak),
+        (None, Some(stalled)),
+        "the job's end keeps its worst wait"
+    );
     assert_eq!(JobState::read(&layout, "a").unwrap().resident_bytes, None);
     let stop = stops.recv().unwrap();
     assert_eq!((stop.reason, stop.grace_ms), (StopReason::EvictedMemory, 20_000));
@@ -562,6 +631,23 @@ fn a_request_no_job_can_have_starts_nothing() {
         (
             Box::new(|r| r.workload = Workload::Command { argv: vec![] }),
             "command",
+        ),
+        // A trusted job's gate stands in front of the Actions runner's Worker: nothing else, and no Docker beside it.
+        (
+            Box::new(|r| {
+                r.trusted = Some(cf_trusted::Policy::defaults());
+                r.workload = Workload::Command {
+                    argv: vec!["true".into()],
+                };
+            }),
+            "Actions runner only",
+        ),
+        (
+            Box::new(|r| {
+                r.trusted = Some(cf_trusted::Policy::defaults());
+                r.docker = true;
+            }),
+            "no Docker",
         ),
     ] {
         let mut bad = request("a");
@@ -1180,5 +1266,335 @@ fn a_request_names_an_image_by_any_version_the_store_takes() {
         asked.image = version.into();
         assert_eq!(asked.check().is_ok(), fine, "{version:?}");
         assert_eq!(cf_image::store::is_version(version), fine, "{version:?}");
+    }
+}
+
+/// A trusted job's machine is given the rules of its gate, and whatever its end, a success, a failure (the gate's
+/// refusal is one: the Actions runner fails the job), a machine that dies or a cancel, its folder with the disk it
+/// wrote is gone after it: the next job starts from the image and an empty disk.
+#[test]
+fn a_trusted_jobs_folder_is_gone_after_every_end() {
+    let rules = cf_trusted::Policy::defaults();
+    let trusted = |job: &str| JobRequest {
+        trusted: Some(rules.clone()),
+        ..request(job)
+    };
+    let (_dir, layout) = state_dir();
+    let (seen, tasks) = mpsc::channel();
+    let ends_with = |code: i32| {
+        let seen = seen.clone();
+        job(move |stream, _, task| {
+            seen.send(task).unwrap();
+            finish(stream, summary(GuestEnd::Exited, Some(code)));
+        })
+    };
+    let crash = job(|mut stream, power, _| {
+        say(&mut stream, GuestMessage::Heartbeat(usage()));
+        std::thread::sleep(Duration::from_millis(150));
+        power.crash("the hypervisor's process died")
+    });
+    let vmm = Arc::new(FakeVmm::new([formatter(), ends_with(0), ends_with(1), crash]));
+    for (job, end) in [("ok", End::Ok), ("failed", End::Failed), ("lost", End::GuestLost)] {
+        let state = go_within(&vmm, &layout, trusted(job), quick(), false).unwrap();
+        assert_eq!(state.end.unwrap().end, end, "{job}");
+        assert!(
+            !layout.job_dir(job).exists() && !layout.socket(job).exists(),
+            "{job}"
+        );
+    }
+    for _ in 0..2 {
+        let Task::Job(task) = tasks.recv().unwrap() else {
+            panic!("the guest was not given a job")
+        };
+        assert_eq!(task.trusted.as_ref(), Some(&rules));
+    }
+
+    let vmm = Arc::new(FakeVmm::new([stuck_formatter()]));
+    let state = go_within(&vmm, &layout, trusted("cancelled"), quick(), true).unwrap();
+    assert_eq!(state.end.unwrap().end, End::Cancelled);
+    assert!(!layout.job_dir("cancelled").exists() && !layout.socket("cancelled").exists());
+}
+
+/// In containers there is no disk to format and no image file to check: the engine holds the image. The job's one
+/// start is a container of its whole size, given the image's disk only, so that the engine knows its version.
+#[test]
+fn in_a_container_the_job_starts_at_once_with_its_whole_size_and_no_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let (seen, tasks) = mpsc::channel();
+    let vmm = FakeVmm::new([job(move |stream, _, task| {
+        seen.send(task).unwrap();
+        finish(stream, summary(GuestEnd::Exited, Some(0)));
+    })])
+    .of_containers();
+    let state = go(&vmm, &layout, request("job-1"), quick()).unwrap();
+    assert_eq!(state.end.as_ref().map(|ended| ended.end), Some(End::Ok));
+    assert_eq!(
+        (state.vm_bytes, state.limit_bytes, state.boots),
+        (4 << 30, 4 << 30, 1)
+    );
+    let Task::Job(task) = tasks.recv().unwrap() else {
+        panic!("the guest was not given a job")
+    };
+    assert_eq!(task.limits.memory_bytes, 4 << 30);
+    // A container whose vm-host hangs or dies outlives it unless its guest ends it: by then the host would have
+    // stopped it, let it end and killed it.
+    assert_eq!(
+        task.end_by_ms,
+        Some((quick().longest_life() + GUEST_GRACE).as_millis() as u64)
+    );
+    let specs = vmm.started();
+    assert_eq!(specs.len(), 1, "no machine formats a disk");
+    let disks: Vec<_> = specs[0]
+        .disks
+        .iter()
+        .map(|disk| (disk.id.as_str(), disk.path.clone(), disk.read_only))
+        .collect();
+    assert_eq!(disks, [("cf-image", layout.rootfs("image-1"), true)]);
+    assert_eq!((specs[0].memory_bytes, specs[0].network), (4 << 30, Network::Nat));
+    assert_eq!(
+        specs[0].layer_bytes,
+        Some(1 << 30),
+        "the engine bounds the layer where it can"
+    );
+    assert!(!layout.job_dir("job-1").exists());
+}
+
+/// Runs a container job while `daemon` plays the other side: it gets the monitor once the job runs.
+fn container_job(vmm: &Arc<FakeVmm>, layout: &Layout, daemon: impl FnOnce(&FakeVmm) + Send) -> JobState {
+    container_job_of(vmm, layout, request("a"), daemon)
+}
+
+/// [`container_job`] of this request, whose job is `a`.
+fn container_job_of(
+    vmm: &Arc<FakeVmm>,
+    layout: &Layout,
+    request: JobRequest,
+    daemon: impl FnOnce(&FakeVmm) + Send,
+) -> JobState {
+    let mut limits = quick();
+    limits.heartbeat = Duration::from_secs(30);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            loop {
+                match control::ask(layout, "a", &Request::State, Duration::from_secs(2)) {
+                    Ok(state) if state.stage == Stage::Running => break,
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            daemon(vmm);
+        });
+        go_within(vmm, layout, request, limits, false).unwrap()
+    })
+}
+
+/// A container has no disk of its own to fill: what it writes goes to its layer on the host's disk, which the
+/// vm-host measures and stops past the job's scratch size.
+#[test]
+fn a_container_that_writes_past_its_disk_size_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let vmm = Arc::new(
+        FakeVmm::new([job(|mut stream, power, _| {
+            say(&mut stream, GuestMessage::Heartbeat(usage()));
+            power.wait_for_the_end();
+        })])
+        .of_containers(),
+    );
+    let state = container_job(&vmm, &layout, |vmm| vmm.layer(Some((1 << 30) + 1)));
+    let ended = state.end.unwrap();
+    assert_eq!(ended.end, End::Failed);
+    assert!(
+        ended.message.unwrap().contains("1024 MiB"),
+        "it says the size it was held to"
+    );
+    assert!(vmm.stops() >= 1);
+}
+
+/// A job's disk of another size, as a host's settings give it (`job_disk_gb`): the engine is asked to bound the
+/// layer to it, and the layer is held to it, to the byte.
+#[test]
+fn a_containers_layer_is_bounded_and_held_to_the_disk_its_request_names() {
+    for (written, ends) in [(6 << 30, End::Ok), ((6 << 30) + 1, End::Failed)] {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let (go_on, wait) = mpsc::channel::<()>();
+        let vmm = Arc::new(
+            FakeVmm::new([job(move |mut stream, power, _| {
+                say(&mut stream, GuestMessage::Heartbeat(usage()));
+                if ends == End::Ok {
+                    let _ = wait.recv();
+                    finish(stream, summary(GuestEnd::Exited, Some(0)));
+                } else {
+                    // Only the vm-host's stop ends it.
+                    power.wait_for_the_end();
+                }
+            })])
+            .of_containers(),
+        );
+        let six = JobRequest {
+            scratch_bytes: 6 << 30,
+            ..request("a")
+        };
+        let state = container_job_of(&vmm, &layout, six, move |vmm| {
+            vmm.layer(Some(written));
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = go_on.send(());
+        });
+        assert_eq!(vmm.started()[0].layer_bytes, Some(6 << 30));
+        let ended = state.end.unwrap();
+        assert_eq!(ended.end, ends, "{written}");
+        if ends == End::Failed {
+            assert!(ended.message.unwrap().contains("6144 MiB"));
+        }
+    }
+}
+
+/// A layer of exactly the scratch size is fine, and the most it held is the job's disk peak, whatever the guest,
+/// which sees no disk of its own, says.
+#[test]
+fn a_containers_disk_peak_is_the_most_its_layer_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let (go_on, wait) = mpsc::channel::<()>();
+    let vmm = Arc::new(
+        FakeVmm::new([job(move |mut stream, _, _| {
+            say(&mut stream, GuestMessage::Heartbeat(usage()));
+            let _ = wait.recv();
+            say(&mut stream, GuestMessage::Heartbeat(usage()));
+            finish(stream, summary(GuestEnd::Exited, Some(0)));
+        })])
+        .of_containers(),
+    );
+    let state = container_job(&vmm, &layout, move |vmm| {
+        vmm.layer(Some(1 << 30));
+        std::thread::sleep(Duration::from_millis(200));
+        vmm.layer(Some(5 << 20));
+        std::thread::sleep(Duration::from_millis(200));
+        go_on.send(()).unwrap();
+    });
+    let ended = state.end.unwrap();
+    assert_eq!(ended.end, End::Ok);
+    assert_eq!(ended.summary.unwrap().disk_peak_bytes, 1 << 30);
+    assert_eq!(
+        state.usage.unwrap().disk_bytes,
+        5 << 20,
+        "what the layer holds now"
+    );
+}
+
+#[test]
+fn a_trusted_job_refuses_a_cache_disk() {
+    let asked = JobRequest {
+        trusted: Some(cf_trusted::Policy::defaults()),
+        cache: Some("/cache/job".into()),
+        ..request("job-1")
+    };
+    assert!(
+        asked
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("a trusted job gets no cache disk")
+    );
+}
+
+#[test]
+fn a_macos_job_refuses_a_cache_disk() {
+    let asked = JobRequest {
+        guest: cf_vmhost::GuestKind::MacOs,
+        macos_store: Some("/store".into()),
+        env: vec![],
+        cache: Some("/cache/job".into()),
+        ..request("job-1")
+    };
+    assert!(
+        asked
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("a macOS job gets no cache disk")
+    );
+}
+
+#[test]
+fn a_container_refuses_a_cache_disk_before_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let vmm = FakeVmm::new([]).of_containers();
+    let asked = JobRequest {
+        cache: Some(dir.path().join("cache")),
+        ..request("job-1")
+    };
+    let error = go(&vmm, &layout, asked, quick()).unwrap_err();
+    assert!(
+        matches!(error, RunError::Request(_))
+            && error
+                .to_string()
+                .contains("a job in a container gets no cache disk"),
+        "{error}"
+    );
+    assert!(vmm.started().is_empty());
+    assert!(!layout.state("job-1").exists());
+}
+
+/// A container is no place for a Docker daemon or a trusted job's gate: both are refused before anything starts.
+#[test]
+fn in_a_container_docker_and_trusted_jobs_are_refused_before_anything_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let vmm = FakeVmm::new([]).of_containers();
+    let docker = JobRequest {
+        docker: true,
+        ..request("job-1")
+    };
+    let trusted = JobRequest {
+        trusted: Some(cf_trusted::Policy::default()),
+        ..request("job-2")
+    };
+    for asked in [docker, trusted] {
+        let job = asked.job.clone();
+        let error = go(&vmm, &layout, asked, quick()).unwrap_err();
+        assert!(matches!(error, RunError::Request(_)), "{error}");
+        assert!(!layout.state(&job).exists());
+    }
+    assert!(vmm.started().is_empty());
+}
+
+#[test]
+fn every_machine_of_a_job_is_let_go_of_before_its_end_is_told() {
+    // A container and its network go when its machine is let go of, which takes a while: a job that has ended has
+    // nothing of it left, whether the end came by itself, the machine took a stop or was killed.
+    // A cancelled job's guest asks for the stop itself once it is ready, so that its machine is up when it comes.
+    let machine = |stop: Option<Stop>, cancel: Arc<AtomicBool>| match stop {
+        None => job(|stream, _, _| finish(stream, summary(GuestEnd::Exited, Some(0)))),
+        Some(stop) => Script::Boot {
+            refuse_channel: 0,
+            guest: Box::new(move |mut stream, power| {
+                greet(&mut stream);
+                say(&mut stream, GuestMessage::Ready { boot_ms: 1 });
+                cancel.store(true, Ordering::SeqCst);
+                power.wait_for_the_end();
+            }),
+            stop,
+        },
+    };
+    let machines = [
+        (None, End::Ok),
+        (Some(Stop::Obeys), End::Cancelled),
+        (Some(Stop::Hangs), End::Cancelled),
+        (Some(Stop::Refuses), End::Cancelled),
+    ];
+    for _ in 0..3 {
+        for (stop, the_end) in machines {
+            let (_dir, layout) = state_dir();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let vmm = FakeVmm::new([formatter(), machine(stop, cancel.clone())])
+                .lingering(Duration::from_millis(100));
+            let state = run(&vmm, &layout, GUEST, request("a"), quick(), &cancel).unwrap();
+
+            assert_eq!(state.end.as_ref().map(|ended| ended.end), Some(the_end));
+            assert_eq!((vmm.started().len(), vmm.dropped()), (2, 2), "{stop:?}");
+        }
     }
 }

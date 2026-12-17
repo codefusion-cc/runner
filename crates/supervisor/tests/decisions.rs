@@ -7,7 +7,7 @@ use cf_supervisor::dhcp::{self, Lease, Reply};
 use cf_supervisor::environment::{find_group, find_user, workload_environment};
 use cf_supervisor::firewall::{self, own_network, policy};
 use cf_supervisor::oom::{Count, Kill, Log, kills_in_events, message_of};
-use cf_supervisor::processes::{Process, Table, parse_stat};
+use cf_supervisor::processes::{Process, Table, Tree, parse_stat};
 use cf_supervisor::tell::{
     JobFacts, docker_missing, out_of_memory_line, out_of_memory_summary, size, started, stopped,
 };
@@ -301,6 +301,7 @@ fn an_offer_is_read_with_its_mask_gateway_and_name_servers() {
         gateway: Some(GATEWAY),
         dns: vec![GATEWAY],
         server: GATEWAY,
+        mtu: None,
     };
     assert_eq!(
         dhcp::parse(&server_packet(7, MAC, [192, 168, 64, 9], OFFER), 7, MAC),
@@ -316,6 +317,66 @@ fn an_offer_is_read_with_its_mask_gateway_and_name_servers() {
         dhcp::parse(&server_packet(7, MAC, [0; 4], &[53, 1, 6, 255]), 7, MAC),
         Some(Reply::Nak)
     );
+}
+
+/// The MTU an offer gives with option 26 of these bytes.
+fn offered_mtu(value: &[u8]) -> Option<u16> {
+    let mut option = vec![26, value.len() as u8];
+    option.extend_from_slice(value);
+    offered_mtu_with(&option)
+}
+
+/// The MTU an offer gives with these options after its kind, server and mask.
+fn offered_mtu_with(more: &[u8]) -> Option<u16> {
+    let mut options = vec![53, 1, 2, 54, 4, 10, 0, 2, 2, 1, 4, 255, 255, 255, 0];
+    options.extend_from_slice(more);
+    options.push(255);
+    match dhcp::parse(&server_packet(7, MAC, [10, 0, 2, 15], &options), 7, MAC) {
+        Some(Reply::Offer(lease)) => lease.mtu,
+        other => panic!("the offer was not read: {other:?}"),
+    }
+}
+
+#[test]
+fn a_lease_gives_the_mtu_the_server_names() {
+    // What pasta sends on a Linux host: its --mtu, high byte first, though the guest did not ask before.
+    assert_eq!(offered_mtu(&[0xff, 0xf0]), Some(65520));
+    assert_eq!(offered_mtu(&[0x05, 0xdc]), Some(1500));
+    assert_eq!(offered_mtu(&[0xff, 0xff]), Some(65535));
+    // The smallest taken, 576, and below it (RFC 2132's own smallest, 68, among them): the device keeps its own.
+    assert_eq!(dhcp::SMALLEST_MTU, 576);
+    assert_eq!(offered_mtu(&[0x02, 0x40]), Some(576));
+    assert_eq!(offered_mtu(&[0x02, 0x3f]), None);
+    assert_eq!(offered_mtu(&[0, 68]), None);
+    assert_eq!(offered_mtu(&[0, 0]), None);
+    // An option of another length is no MTU.
+    assert_eq!(offered_mtu(&[]), None);
+    assert_eq!(offered_mtu(&[0xff]), None);
+    assert_eq!(offered_mtu(&[0, 0xff, 0xf0]), None);
+    assert_eq!(offered_mtu(&[0, 0, 0xff, 0xf0]), None);
+    // The option twice: the first that names an MTU stands, whether the other is broken, too small or another value.
+    assert_eq!(offered_mtu_with(&[26, 2, 0xff, 0xf0, 26, 1, 0x05]), Some(65520));
+    assert_eq!(offered_mtu_with(&[26, 2, 0xff, 0xf0, 26, 2, 0, 68]), Some(65520));
+    assert_eq!(
+        offered_mtu_with(&[26, 2, 0xff, 0xf0, 26, 2, 0x05, 0xdc]),
+        Some(65520)
+    );
+    assert_eq!(offered_mtu_with(&[26, 2, 0, 68, 26, 2, 0x05, 0xdc]), Some(1500));
+    assert_eq!(offered_mtu_with(&[26, 1, 0x05, 26, 2, 0x05, 0xdc]), Some(1500));
+    // No option 26, as vmnet's DHCP on a Mac: the device keeps its own.
+    let Some(Reply::Offer(lease)) = dhcp::parse(&server_packet(7, MAC, [192, 168, 64, 9], OFFER), 7, MAC)
+    else {
+        panic!("the offer was not read");
+    };
+    assert_eq!(lease.mtu, None);
+    // An acknowledgement gives it as an offer does: the guest sets what the acknowledgement says.
+    let mut ack = OFFER[..OFFER.len() - 1].to_vec();
+    ack[2] = 5;
+    ack.extend_from_slice(&[26, 2, 0xff, 0xf0, 255]);
+    assert!(matches!(
+        dhcp::parse(&server_packet(7, MAC, [192, 168, 64, 9], &ack), 7, MAC),
+        Some(Reply::Ack(Lease { mtu: Some(65520), .. }))
+    ));
 }
 
 #[test]
@@ -387,18 +448,22 @@ fn the_packets_we_send_name_the_exchange_the_device_and_the_offer() {
     );
     assert_eq!(discover[28..34], MAC);
     assert_eq!(discover[240..243], [53, 1, 1]);
+    // It asks for the mask, the gateway, the name servers and the MTU.
+    assert_eq!(discover[252..259], [55, 4, 1, 3, 6, 26, 255]);
     let lease = Lease {
         address: [192, 168, 64, 9],
         netmask: [255, 255, 255, 0],
         gateway: None,
         dns: vec![],
         server: GATEWAY,
+        mtu: None,
     };
     let request = dhcp::request(1, MAC, &lease);
     assert_eq!(
         request[240..255],
         [53, 1, 3, 50, 4, 192, 168, 64, 9, 54, 4, 192, 168, 64, 1]
     );
+    assert_eq!(request[264..271], [55, 4, 1, 3, 6, 26, 255]);
 }
 
 proptest! {
@@ -700,19 +765,22 @@ fn the_step_of_a_process_is_its_top_ancestor_below_the_actions_runner() {
     let table = actions_runner_job();
     for victim in [20, 21, 22, 23, 24] {
         assert_eq!(
-            table.step_of(victim, 10).map(|step| step.pid),
+            table.step_of(victim, Tree::launcher(10)).map(|step| step.pid),
             Some(20),
             "{victim}"
         );
     }
-    assert_eq!(table.step_of(31, 10).map(|step| step.pid), Some(30));
+    assert_eq!(
+        table.step_of(31, Tree::launcher(10)).map(|step| step.pid),
+        Some(30)
+    );
     // The Actions runner's own processes and the container's are nobody's step.
     for own in [10, 11, 12, 13, 14, 15] {
-        assert_eq!(table.step_of(own, 10), None, "{own}");
+        assert_eq!(table.step_of(own, Tree::launcher(10)), None, "{own}");
     }
     // A process outside the container, and one that is not in the table.
-    assert_eq!(table.step_of(40, 10), None);
-    assert_eq!(table.step_of(999, 10), None);
+    assert_eq!(table.step_of(40, Tree::launcher(10)), None);
+    assert_eq!(table.step_of(999, Tree::launcher(10)), None);
 }
 
 #[test]
@@ -725,10 +793,63 @@ fn a_plain_command_has_its_children_as_steps() {
         process(13, 12, "tail"),
         process(14, 12, "head"),
     ]);
-    assert_eq!(table.step_of(13, 10).map(|step| step.pid), Some(13));
-    assert_eq!(table.step_of(12, 10), None, "the workload itself is not a step");
-    assert_eq!(table.workload(10).map(|workload| workload.pid), Some(12));
-    assert_eq!(table.workload(13), None);
+    assert_eq!(
+        table.step_of(13, Tree::launcher(10)).map(|step| step.pid),
+        Some(13)
+    );
+    assert_eq!(
+        table.step_of(12, Tree::launcher(10)),
+        None,
+        "the workload itself is not a step"
+    );
+    assert_eq!(
+        table.workload(Tree::launcher(10)).map(|workload| workload.pid),
+        Some(12)
+    );
+    assert_eq!(table.workload(Tree::launcher(13)), None);
+}
+
+#[test]
+fn in_an_engines_container_the_workload_hangs_right_below_the_supervisor() {
+    // The supervisor is the container's first process; run.sh is its child, and the Actions runner's chain and the
+    // steps below that, as in a machine.
+    let table = Table::new([
+        process(1, 0, "supervisor"),
+        process(7, 1, "run.sh"),
+        process(8, 7, "run-helper.sh"),
+        process(9, 8, "Runner.Listener"),
+        process(10, 9, "Runner.Worker"),
+        process(20, 10, "bash"),
+        process(21, 20, "cargo"),
+        process(30, 1, "zombie-parent"),
+    ]);
+    let tree = Tree::supervisor(1);
+    assert_eq!(table.workload(tree).map(|workload| workload.pid), Some(7));
+    assert_eq!(table.step_of(21, tree).map(|step| step.pid), Some(20));
+    for own in [1, 7, 8, 9, 10] {
+        assert_eq!(table.step_of(own, tree), None, "{own} is nobody's step");
+    }
+    // An orphan the supervisor took in sits where the workload does, as one in a machine's container sits under
+    // the container's first process: nobody's step, so the one step running is still the cargo build's.
+    assert_eq!(table.step_of(30, tree), None);
+    assert_eq!(table.only_step(tree).map(|step| step.pid), Some(20));
+    // A plain command's children are its steps, one level below the supervisor's child.
+    let command = Table::new([
+        process(1, 0, "supervisor"),
+        process(7, 1, "bash"),
+        process(8, 7, "tail"),
+    ]);
+    assert_eq!(command.step_of(8, tree).map(|step| step.pid), Some(8));
+    assert_eq!(
+        command.step_of(7, tree),
+        None,
+        "the workload itself is not a step"
+    );
+    // With depth 2 the same table would start the workload a level too low.
+    assert_eq!(
+        table.workload(Tree::launcher(1)).map(|workload| workload.pid),
+        Some(8)
+    );
 }
 
 #[test]
@@ -747,7 +868,7 @@ fn a_tree_lists_children_before_parents_and_survives_a_cycle() {
     // Ids reused between two reads can make a table with a cycle; it must end.
     let cycle = Table::new([process(5, 6, "a"), process(6, 5, "b")]);
     assert_eq!(cycle.tree(5).len(), 2);
-    assert_eq!(cycle.step_of(5, 10), None);
+    assert_eq!(cycle.step_of(5, Tree::launcher(10)), None);
 }
 
 #[test]
@@ -897,6 +1018,26 @@ fn an_out_of_memory_job_is_told_what_was_stopped_and_the_next_size_to_ask_for() 
     assert!(summary.contains("`node` (process 260) was stopped"));
     assert!(summary.contains("| `node` | 600 MB |\n| `Web Content` | 1.5 GB |"));
     assert!(summary.contains("cf-6g"));
+    // Only the control group's counter told of it: no name and no number to give.
+    let counted = OomEvent {
+        process: Used {
+            pid: 0,
+            name: "a process".into(),
+            memory_bytes: 0,
+        },
+        largest: Vec::new(),
+        ..oom(4026531840)
+    };
+    let summary = out_of_memory_summary(&counted);
+    assert!(
+        summary.contains("used all of it. A process was stopped.\n"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("process 0") && !summary.contains("largest"),
+        "{summary}"
+    );
+    assert!(out_of_memory_line(&counted).contains(", so a process was stopped."));
 }
 
 #[test]
@@ -989,7 +1130,7 @@ fn a_process_nobody_saw_is_of_the_one_step_that_runs() {
         );
         Table::new(all)
     };
-    let only = |table: Table| table.only_step(10).map(|step| step.pid);
+    let only = |table: Table| table.only_step(Tree::launcher(10)).map(|step| step.pid);
     // One step with what it started: a process that came and went was its.
     assert_eq!(
         only(job(&[(20, 14, "bash"), (21, 20, "sleep"), (22, 21, "node")])),

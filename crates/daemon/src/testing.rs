@@ -7,7 +7,9 @@ use std::time::Duration;
 use cf_budget::FakeHost;
 use cf_budget::{GIB, HostFacts, Millis, Mode, Settings, Size};
 use cf_ghapp::Clock;
-use cf_guest_proto::{CacheEnd, CacheFound, GuestEnd, OomEvent, Process, StopReason, Summary, Usage};
+use cf_guest_proto::{
+    CacheEnd, CacheFound, GuestEnd, OomEvent, Pressure, Process, Psi, StopReason, Summary, Usage,
+};
 use cf_vmhost::{End, Ended, JobRequest, JobState, Stage};
 
 use crate::machines::{JobReport, MachineConfig, MachineParts, Machines, Reports};
@@ -37,6 +39,8 @@ struct VmState {
     cleaned: Vec<String>,
     /// Machines that went before they said they were up.
     died_booting: usize,
+    /// How often the daemon asked them to tidy ([`Vms::tidy`]).
+    tidied: usize,
     fail_start: usize,
     slow_boot: bool,
     late_state: bool,
@@ -164,7 +168,55 @@ impl FakeVms {
                 cpu_usec: 1_000_000,
                 disk_bytes,
                 pids: 3,
+                memory_file_bytes: 0,
+                pressure: None,
+                memory_peak_no_cache_bytes: vm.state.usage.and_then(|u| u.memory_peak_no_cache_bytes),
             });
+        });
+    }
+
+    /// The guest says the job held at most this much without its droppable page cache.
+    pub fn no_cache_peak(&self, job: &str, bytes: Option<u64>) {
+        self.with(job, |vm| {
+            if let Some(usage) = &mut vm.state.usage {
+                usage.memory_peak_no_cache_bytes = bytes;
+            }
+        });
+    }
+
+    /// The job keeps this load busy (hundredths of a CPU) and stalls this much inside its machine, while the machine's
+    /// CPUs wait this much for the host's; the vm-host keeps the worst of each, as the real one does. After
+    /// [`FakeVms::usage`].
+    pub fn strain(&self, job: &str, load: u32, pressure: Pressure, host_cpu: Psi) {
+        self.with(job, |vm| {
+            let state = &mut vm.state;
+            state.usage.as_mut().expect("usage first").pressure = Some(pressure);
+            state.cpu_load = Some(load);
+            state.pressure_peak = Some(state.pressure_peak.map_or(pressure, |peak| peak.max(pressure)));
+            state.host_cpu = Some(host_cpu);
+            state.host_cpu_peak = Some(state.host_cpu_peak.map_or(host_cpu, |peak| peak.max(host_cpu)));
+        });
+    }
+
+    /// The vm-host read that the machine's vCPUs waited this much for the host's CPUs at `at` (milliseconds of the
+    /// clock the budget counts by), as a real one does at each publish.
+    pub fn host_cpu_wait(&self, job: &str, host_cpu: Psi, at: u64) {
+        self.with(job, |vm| {
+            vm.state.host_cpu = Some(host_cpu);
+            vm.state.host_cpu_at = Some(at);
+        });
+    }
+
+    /// The machine's own disks take this much of the host's disk, as a macOS machine's vm-host reads its clones.
+    pub fn scratch(&self, job: &str, bytes: u64) {
+        self.with(job, |vm| vm.state.scratch_bytes = Some(bytes));
+    }
+
+    /// The job's machines read and wrote this much of the host's disks so far.
+    pub fn disk(&self, job: &str, read_bytes: u64, written_bytes: u64) {
+        self.with(job, |vm| {
+            vm.state.disk_read_bytes = Some(read_bytes);
+            vm.state.disk_written_bytes = Some(written_bytes);
         });
     }
 
@@ -273,6 +325,11 @@ impl FakeVms {
         self.lock().killed.clone()
     }
 
+    /// How often the daemon asked the vm-hosts to tidy.
+    pub fn tidied(&self) -> usize {
+        self.lock().tidied
+    }
+
     /// Every job whose files were removed.
     pub fn cleaned(&self) -> Vec<String> {
         self.lock().cleaned.clone()
@@ -296,6 +353,9 @@ fn finish(vm: &mut FakeVm, end: End) {
         cpu_usec: 2_000_000,
         disk_bytes: 0,
         pids: 0,
+        memory_file_bytes: 0,
+        pressure: None,
+        memory_peak_no_cache_bytes: None,
     });
     let heard = !matches!(end, End::GuestLost | End::BootFailed);
     vm.state.end = Some(Ended {
@@ -313,11 +373,17 @@ fn finish(vm: &mut FakeVm, end: End) {
         }),
         at: 0,
     });
+    // A machine that is gone waits for nothing; its worst wait stays.
+    vm.state.host_cpu = None;
     vm.state.stage = Stage::Ended;
     vm.alive = false;
 }
 
 impl Vms for FakeVms {
+    fn tidy(&self) {
+        self.lock().tidied += 1;
+    }
+
     fn console_tail(&self, job: &str, bytes: usize) -> Option<String> {
         let text = self.lock().consoles.get(job).cloned()?;
         let mut from = text.len().saturating_sub(bytes);
@@ -347,13 +413,21 @@ impl Vms for FakeVms {
                 started_at: 0,
                 stage: if ready { Stage::Running } else { Stage::Booting },
                 vm_bytes: request.memory_bytes,
-                limit_bytes: request.limits().memory_bytes,
+                limit_bytes: request.limits_in(false).memory_bytes,
                 cpus: request.cpus,
                 image: request.image.clone(),
                 boots: 1,
                 boot_ms: ready.then_some(1200),
                 usage: None,
                 resident_bytes: None,
+                scratch_bytes: None,
+                cpu_load: None,
+                pressure_peak: None,
+                host_cpu: None,
+                host_cpu_at: None,
+                host_cpu_peak: None,
+                disk_read_bytes: None,
+                disk_written_bytes: None,
                 oom: None,
                 end: None,
             },
@@ -560,6 +634,8 @@ pub struct CrashingStore {
     crash: Mutex<Crash>,
     /// Every write of a record whose facts disagree ([`Record::agrees`]), as it was written.
     disagreements: Mutex<Vec<String>>,
+    /// Every write asked for, in order, and whether it was kept: what a test that fails says of a record.
+    history: Mutex<Vec<(String, String)>>,
 }
 
 #[derive(Default)]
@@ -596,6 +672,17 @@ impl CrashingStore {
         self.disagreements.lock().expect("disagreements").clone()
     }
 
+    /// The writes asked for of this job's record, in order, each with whether it was kept or died with the daemon.
+    pub fn history(&self, job: &str) -> Vec<String> {
+        self.history
+            .lock()
+            .expect("history")
+            .iter()
+            .filter(|(of, _)| of == job)
+            .map(|(_, write)| write.clone())
+            .collect()
+    }
+
     /// Writes a record as another Runner left it: an older one's write is not this one's, and is not checked.
     pub fn plant(&self, record: &Record) {
         self.records.save(record);
@@ -608,14 +695,18 @@ impl CrashingStore {
 
     /// Writes with `apply` unless the daemon is dead, counting the write towards the crash. The crash holds the
     /// lock until `on_crash` returned, so a write of another thread meanwhile finds the daemon dead.
-    fn write(&self, apply: impl FnOnce()) {
+    fn write(&self, job: &str, what: String, apply: impl FnOnce()) {
         let mut crash = self.crash.lock().expect("crash");
-        match crash.armed {
-            _ if crash.dead => {}
-            None => apply(),
+        let fate = match crash.armed {
+            _ if crash.dead => "lost: the daemon is dead",
+            None => {
+                apply();
+                "kept"
+            }
             Some((left, kept)) if left > 1 => {
                 crash.armed = Some((left - 1, kept));
                 apply();
+                "kept"
             }
             Some((_, kept)) => {
                 crash.armed = None;
@@ -626,8 +717,17 @@ impl CrashingStore {
                 if let Some(on_crash) = &crash.on_crash {
                     on_crash();
                 }
+                if kept {
+                    "kept, the daemon's last"
+                } else {
+                    "lost: the daemon died at it"
+                }
             }
-        }
+        };
+        self.history
+            .lock()
+            .expect("history")
+            .push((job.to_string(), format!("{what}: {fate}")));
     }
 }
 
@@ -640,11 +740,19 @@ impl Store for CrashingStore {
                 record.runner, record.github, record.unregistered
             ));
         }
-        self.write(|| self.records.save(record));
+        let what = format!(
+            "save id {:?}, slot {}, unregistered {}, github {:?}, ended {:?}",
+            record.runner_id,
+            record.slot.is_some(),
+            record.unregistered,
+            record.github,
+            record.ended
+        );
+        self.write(&record.job, what, || self.records.save(record));
     }
 
     fn remove(&self, job: &str) {
-        self.write(|| self.records.remove(job));
+        self.write(job, "remove".to_string(), || self.records.remove(job));
     }
 
     fn load(&self) -> Vec<Record> {
@@ -656,7 +764,9 @@ impl Store for CrashingStore {
     }
 
     fn keep_docker_failure(&self, check: Option<&crate::docker_check::DockerCheck>) {
-        self.write(|| self.records.keep_docker_failure(check));
+        self.write("", "docker failure".to_string(), || {
+            self.records.keep_docker_failure(check)
+        });
     }
 }
 
@@ -698,6 +808,11 @@ impl<A: Events, B: Events> Events for Both<A, B> {
         self.0.out_of_memory(event);
         self.1.out_of_memory(event);
     }
+
+    fn left_unstarted(&self, at: std::time::SystemTime, job: cf_console_client::LeftJob) {
+        self.0.left_unstarted(at, job.clone());
+        self.1.left_unstarted(at, job);
+    }
 }
 
 /// Collects the job events.
@@ -727,6 +842,8 @@ impl Events for EventLog {
     fn out_of_memory(&self, event: &JobEvent) {
         self.oom.lock().expect("events").push(event.clone());
     }
+
+    fn left_unstarted(&self, _at: std::time::SystemTime, _job: cf_console_client::LeftJob) {}
 }
 
 /// A settings file a test changes: what it says now, how often it was looked at, the changes written into it, and
@@ -811,6 +928,8 @@ struct UpdateScript {
     /// What each build was asked for: `None` for the head of the branch.
     asked: Vec<Option<String>>,
     installed: Vec<crate::update::Pending>,
+    /// Updates only to a commit named, as a host that takes releases.
+    commits_only: bool,
 }
 
 impl FakeUpdate {
@@ -824,6 +943,11 @@ impl FakeUpdate {
     pub fn install_gives(&self, answer: Result<(), &str>) {
         let answer = answer.map_err(str::to_string);
         self.0.lock().expect("update").installs.push_back(answer);
+    }
+
+    /// Takes no update to the head of the branch from now on, as a host that takes releases.
+    pub fn commits_only(&self) {
+        self.0.lock().expect("update").commits_only = true;
     }
 
     /// Every build takes this long.
@@ -885,5 +1009,12 @@ impl crate::update::SelfUpdate for FakeUpdate {
             script.installed.push(pending.clone());
         }
         answer
+    }
+    fn updates_from(&self) -> crate::update::UpdateFrom {
+        if self.0.lock().expect("update").commits_only {
+            crate::update::UpdateFrom::Releases
+        } else {
+            crate::update::UpdateFrom::Checkout
+        }
     }
 }

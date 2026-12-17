@@ -44,7 +44,8 @@ plutil -replace image -string "$VERSION" "$NEXT"
 plutil -replace docker_repos -json "$REPOS" "$NEXT"
 # The repositories with Docker are served too. An empty or missing `repos` already serves every private repository;
 # one named there would narrow it to that one, so only a list that names some gets them added.
-listed=$(plutil -extract repos json -o - "$NEXT" 2>/dev/null | tr -d '\\' || true)
+# An older plutil prints why it found no `repos` on standard output: only its status says the key is not there.
+if listed=$(plutil -extract repos json -o - "$NEXT" 2>/dev/null); then listed=$(printf '%s' "$listed" | tr -d '\\'); else listed=; fi
 if [ -n "$listed" ] && [ "$listed" != "[]" ]; then
   for repo in $SERVED; do
     printf '%s' "$listed" | grep -qiF "\"$repo\"" || plutil -insert repos -string "$repo" -append "$NEXT"
@@ -60,11 +61,14 @@ fi
 # Swapped in; the running Runner looks every 30 seconds.
 lines=$(wc -l < "$LOG" | tr -d ' ')
 mv "$NEXT" "$CONFIG"
-said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1; }
+# The newest new line that holds `$1`, or nothing; a line not there yet must not end the script under pipefail.
+said() { tail -n +"$((lines + 1))" "$LOG" | grep -F "$1" | tail -1 || true; }
 for minute in $(seq 1 "$WAIT_MINUTES"); do
   sleep 60
-  if [ -n "$(said 'the Runner starts')" ]; then
-    echo "done: the Runner started again on image $(plutil -extract image raw -o - "$CONFIG"), docker_repos $(plutil -extract docker_repos json -o - "$CONFIG" | tr -d '\\'), repos $(plutil -extract repos json -o - "$CONFIG" 2>/dev/null | tr -d '\\' || echo 'every private one')"
+  # The start itself: the "new settings" line also says "then the Runner starts again".
+  if [ -n "$(said 'the Runner starts version=')" ]; then
+    served=$(plutil -extract repos json -o - "$CONFIG" 2>/dev/null) && served=$(printf '%s' "$served" | tr -d '\\') || served='every private one'
+    echo "done: the Runner started again on image $(plutil -extract image raw -o - "$CONFIG"), docker_repos $(plutil -extract docker_repos json -o - "$CONFIG" | tr -d '\\'), repos $served"
     rm -f "$CONFIG.before-docker"
     exit 0
   fi

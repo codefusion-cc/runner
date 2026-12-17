@@ -88,6 +88,25 @@ pub struct ServePolicy {
     /// The host labels this host has ([`cf_workflows::is_host_label`]): a set that asks for others is left to
     /// the hosts that have them.
     pub host_labels: Vec<String>,
+    /// The host labels it keeps itself for: when not empty, only a set that asks for one of them is served.
+    pub only_labels: Vec<String>,
+    /// Labels whose scale sets' jobs go first ([`crate::first`]): before every other job in line, with room for one
+    /// machine of their size beyond the counts. Empty: none does.
+    pub first_labels: Vec<String>,
+    /// Whether this host serves the deploy sets (`cf-deploy`, `cf-deploy-4g`): every served repository gets them,
+    /// whether its workflows name them or not. Off, no set that asks for a deploy label is served, named or not: a
+    /// container host and a trusted host never serve one, since a deploy job holds deploy tokens and runs in a machine
+    /// of its own on a shared host.
+    pub deploy_sets: bool,
+    /// A trusted host's rules (`cf_trusted`): it serves their repository alone, with no scale set but one Actions
+    /// runner of the label `trusted` at a time, and its machines refuse every job the rules do not accept. None on a
+    /// shared host.
+    pub trusted: Option<cf_trusted::Policy>,
+    /// The macOS settings (`cf-macos-gpu`): none on a host that runs no macOS job.
+    pub macos: Option<cf_vmhost::macos::MacOsSettings>,
+    /// Where Linux jobs' disks go when not in the state folder (`job_disk_dir`): while that folder is not ready, no
+    /// Linux job is served.
+    pub job_disks: Option<cf_vmhost::JobDisks>,
 }
 
 impl Default for ServePolicy {
@@ -99,6 +118,12 @@ impl Default for ServePolicy {
             docker_max_jobs: 1,
             cache_bytes: 0,
             host_labels: Vec::new(),
+            only_labels: Vec::new(),
+            first_labels: Vec::new(),
+            deploy_sets: false,
+            trusted: None,
+            macos: None,
+            job_disks: None,
         }
     }
 }
@@ -110,25 +135,57 @@ impl ServePolicy {
         if repo.archived || repo.disabled {
             return false;
         }
+        if let Some(trusted) = &self.trusted {
+            // Whether it is public or private: its jobs are main's own, and the machines refuse every other.
+            return trusted
+                .repository()
+                .is_ok_and(|name| name.eq_ignore_ascii_case(&repo.full_name));
+        }
         if !repo.private && !listed(&self.public_repos, repo) {
             return false;
         }
         self.repos.is_empty() || listed(&self.repos, repo) || listed(&self.public_repos, repo)
     }
 
-    /// Whether a repository's `cf-docker` jobs are served: one the Runner serves, private, and in
+    /// Whether a repository's `cf-docker` jobs are served: on a shared host, one the Runner serves, private, and in
     /// [`ServePolicy::docker_repos`]. A public repository never is, even listed: anyone can open a pull request
     /// there, and a Docker job is the most a job can do on a machine.
     pub fn serves_docker(&self, repo: &Repo) -> bool {
-        repo.private && self.serves(repo) && listed(&self.docker_repos, repo)
+        self.trusted.is_none() && repo.private && self.serves(repo) && listed(&self.docker_repos, repo)
     }
 
-    /// Whether this host serves a label set: it has every host label the set asks for.
+    /// Whether this host serves a label set: it has every host label the set asks for, and the set asks for one it
+    /// keeps itself for, when it keeps any.
     pub fn serves_labels(&self, set: &LabelSet) -> bool {
-        set.host_labels().all(|wanted| {
-            // Both lowercase: a LabelSet's and the config's own, which takes no other.
-            self.host_labels.iter().any(|label| label == wanted)
-        })
+        self.labels_refusal(set).is_none()
+    }
+
+    /// Why this host leaves a label set to others for its host labels, or none when it serves it
+    /// ([`ServePolicy::serves_labels`]).
+    pub fn labels_refusal(&self, set: &LabelSet) -> Option<&'static str> {
+        if !self.deploy_sets
+            && set
+                .labels()
+                .iter()
+                .any(|label| cf_workflows::is_deploy_label(label))
+        {
+            return Some("this host serves no deploy jobs");
+        }
+        // Both lowercase: a LabelSet's and the config's own, which takes no other.
+        if !set
+            .host_labels()
+            .all(|wanted| self.host_labels.iter().any(|label| label == wanted))
+        {
+            return Some("it asks for host labels this host does not have");
+        }
+        if !self.only_labels.is_empty()
+            && !set
+                .host_labels()
+                .any(|wanted| self.only_labels.iter().any(|label| label == wanted))
+        {
+            return Some("it asks for none of the host labels this host is kept for");
+        }
+        None
     }
 }
 
@@ -254,6 +311,52 @@ mod tests {
     }
 
     #[test]
+    fn a_trusted_host_serves_its_one_repository_public_or_private_and_never_docker() {
+        let trusted = ServePolicy {
+            docker_repos: vec!["codefusion-cc/codefusion".into()],
+            trusted: Some(cf_trusted::Policy::defaults()),
+            ..ServePolicy::default()
+        };
+        for private in [true, false] {
+            assert!(
+                trusted.serves(&repo("Codefusion-cc/CodeFusion", private)),
+                "{private}"
+            );
+            assert!(
+                !trusted.serves_docker(&repo("codefusion-cc/codefusion", private)),
+                "{private}"
+            );
+            assert!(
+                !trusted.serves(&repo("codefusion-cc/other", private)),
+                "{private}"
+            );
+            assert!(!trusted.serves(&repo("someone/codefusion", private)), "{private}");
+        }
+        let mut archived = repo("codefusion-cc/codefusion", true);
+        archived.archived = true;
+        assert!(!trusted.serves(&archived));
+        let other = ServePolicy {
+            trusted: Some(cf_trusted::Policy::new(
+                serde_json::json!({ "repository": "org/app", "allow": {} }),
+            )),
+            ..ServePolicy::default()
+        };
+        assert!(
+            other.serves(&repo("org/app", true)),
+            "an empty allow-list still serves, to refuse"
+        );
+        assert!(!other.serves(&repo("codefusion-cc/codefusion", true)));
+        let broken = ServePolicy {
+            trusted: Some(cf_trusted::Policy::new(
+                serde_json::json!({ "repository": "no-slash" }),
+            )),
+            ..ServePolicy::default()
+        };
+        assert!(!broken.serves(&repo("codefusion-cc/codefusion", true)));
+        assert!(!broken.serves(&repo("no-slash", true)));
+    }
+
+    #[test]
     fn docker_is_for_listed_private_repositories_only() {
         let policy = ServePolicy {
             public_repos: vec!["org/public".into()],
@@ -315,5 +418,41 @@ mod tests {
         // A host with no labels serves only the sets that ask for none.
         assert!(ServePolicy::default().serves_labels(&set(&["cf-8g"])));
         assert!(!ServePolicy::default().serves_labels(&set(&["cf-8g", "cf-macos"])));
+    }
+
+    #[test]
+    fn a_host_that_keeps_itself_for_a_label_serves_only_the_sets_that_ask_for_it() {
+        let ops = ServePolicy {
+            host_labels: vec!["cf-linux".into(), "cf-ops".into()],
+            only_labels: vec!["cf-ops".into()],
+            ..ServePolicy::default()
+        };
+        let set = |labels: &[&str]| LabelSet::new(labels);
+        for labels in [
+            &["cf-2g", "cf-ops"][..],
+            &["CF-2G", "CF-OPS"],
+            &["cf-4g", "cf-linux", "cf-ops"],
+            &["self-hosted", "cf-ops"],
+        ] {
+            assert!(ops.serves_labels(&set(labels)), "{labels:?}");
+        }
+        for labels in [
+            &["cf-2g"][..],
+            &["self-hosted"],
+            &["cf-2g", "self-hosted"],
+            &["cf-2g", "cf-linux"],
+            &["cf-docker"],
+            &["cf-2g", "cf-ops", "cf-macos"],
+        ] {
+            assert!(!ops.serves_labels(&set(labels)), "{labels:?}");
+        }
+        assert_eq!(
+            ops.labels_refusal(&set(&["cf-2g"])),
+            Some("it asks for none of the host labels this host is kept for")
+        );
+        assert_eq!(
+            ops.labels_refusal(&set(&["cf-2g", "cf-ops", "cf-macos"])),
+            Some("it asks for host labels this host does not have")
+        );
     }
 }

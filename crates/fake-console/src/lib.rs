@@ -4,7 +4,7 @@
 //! order, with the same statuses and bounds.
 //!
 //! Tests drive it ([`FakeConsole::add_code`], [`FakeConsole::pause`], [`FakeConsole::queue_command`]), make it
-//! misbehave ([`FakeConsole::down`], [`FakeConsole::fail_next`], [`FakeConsole::accept_then_drop_next`],
+//! misbehave ([`FakeConsole::down`], [`FakeConsole::slow_next`], [`FakeConsole::fail_next`], [`FakeConsole::accept_then_drop_next`],
 //! [`FakeConsole::answer_next`]) and read what it saw ([`FakeConsole::reports`], [`FakeConsole::job_events`],
 //! [`FakeConsole::github_calls`]). It is written from the console's code and not
 //! from the client's types, so the client's wire format is checked against the contract and not against itself.
@@ -13,12 +13,18 @@
 //! with every answer until a result names it), and the console's history, samples and audit log.
 
 mod github;
+mod scaleset;
 mod schema;
 
 pub use github::{GithubCall, JIT_PER_MACHINE, JIT_PER_REPO, JIT_WINDOW_S, REUSE_MIN_S};
+pub use scaleset::{
+    ADMIN_REUSE_S, AuditRow, GITHUB_DEADLINE, JIT_RUNNERS_PER_WINDOW, RATE_WINDOW_S, REMOVALS_PER_WINDOW,
+    SESSIONS_PER_WINDOW, SETS_PER_WINDOW,
+};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use cf_fake_github::FakeGithub;
 use cf_fake_github::httpd::{Handler, Reply, Request, Server};
@@ -60,10 +66,18 @@ struct Pending {
 #[derive(Default)]
 struct Faults {
     down: bool,
+    /// Down for everything but the `github/…` routes.
+    reports_down: bool,
     /// Calls left, the status, and the `Retry-After` it says.
     fail: Option<(u32, u16, Option<u32>)>,
     drop_before: u32,
     drop_after: u32,
+    /// As `drop_after`, for calls other than the `github/…` ones.
+    drop_after_reports: u32,
+    /// What every scale set call is answered instead, while set.
+    scaleset: Option<Reply>,
+    /// The next scale set call to this route, and how long the console takes before it asks GitHub.
+    slow: Option<(String, Duration)>,
 }
 
 #[derive(Default)]
@@ -80,7 +94,15 @@ struct State {
     /// Commands the console stopped sending (a test run that ended or was cancelled), by id.
     withdrawn: HashSet<String>,
     calls: usize,
+    /// Calls taken and not yet answered.
+    in_flight: usize,
+    /// Scale set calls [`Faults::slow`] held.
+    slowed: usize,
     paused: bool,
+    /// The size the answers name the Mac to make room for.
+    make_room_for: Option<String>,
+    /// What the answers to a Mac say in `chase`, by the Mac's name: a Mac not named gets no `chase` key.
+    chase: HashMap<String, Value>,
     watched: bool,
     faults: Faults,
     /// The Runners App's installations, as the console reaches them with its key; none until a test attaches one.
@@ -94,6 +116,8 @@ struct State {
     override_next: Option<Reply>,
     /// A console before `refused` was read: kept read tokens are handed out again whatever a read names.
     ignore_refused: bool,
+    /// What the scale set routes keep: ownership rows, admin tokens, rate counters, the audit.
+    scalesets: scaleset::Scalesets,
 }
 
 /// A running fake console. It stops when dropped.
@@ -109,6 +133,22 @@ fn error(status: u16, message: &str) -> Reply {
 /// A refusal with the code a Runner tells it apart by (agent.ts `refusal`), such as `broker_off`.
 fn coded(status: u16, message: &str, code: &str) -> Reply {
     Reply::status_json(status, &json!({ "error": message, "code": code }))
+}
+
+/// A call the console took, counted until it is answered or its caller went away.
+struct InFlight(Arc<Mutex<State>>);
+
+impl InFlight {
+    fn new(state: &Arc<Mutex<State>>) -> InFlight {
+        state.lock().unwrap_or_else(|e| e.into_inner()).in_flight += 1;
+        InFlight(state.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight -= 1;
+    }
 }
 
 fn take(counter: &mut u32) -> bool {
@@ -304,9 +344,15 @@ impl State {
             .collect();
         // REPORT_WATCHED_S while a command waits or the page is watched, REPORT_IDLE_S otherwise.
         let quick = !commands.is_empty() || self.watched;
-        Reply::json(
-            &json!({ "paused": self.paused, "reportEvery": if quick { 5 } else { 60 }, "commands": commands }),
-        )
+        let mut answer =
+            json!({ "paused": self.paused, "reportEvery": if quick { 5 } else { 60 }, "commands": commands });
+        if let Some(size) = &self.make_room_for {
+            answer["makeRoomFor"] = json!(size);
+        }
+        if let Some(chase) = self.chase.get(&name) {
+            answer["chase"] = chase.clone();
+        }
+        Reply::json(&answer)
     }
 
     /// agent.ts `leave`: the Mac goes from the console; its token stops working with its row.
@@ -318,6 +364,7 @@ impl State {
         if let Some(at) = self.machines.iter().position(|m| m.id == machine) {
             let gone = self.machines.remove(at);
             self.left.push(gone.name);
+            self.scalesets.forget(machine);
         }
         Reply::json(&json!({ "ok": true }))
     }
@@ -330,7 +377,7 @@ impl FakeConsole {
         let shared = state.clone();
         let handler: Handler = Arc::new(move |request| {
             let state = shared.clone();
-            Box::pin(async move { FakeConsole::handle(&state, &request) })
+            Box::pin(async move { FakeConsole::handle(&state, request).await })
         });
         FakeConsole {
             state,
@@ -342,26 +389,64 @@ impl FakeConsole {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn handle(state: &Mutex<State>, request: &Request) -> Reply {
+    async fn handle(state: &Arc<Mutex<State>>, request: Request) -> Reply {
+        let _flying = InFlight::new(state);
+        let github_route = request.path.starts_with(&format!("{PREFIX}github/"));
+        let mut slow = None;
+        let step = {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.calls += 1;
+            if state.faults.down || (state.faults.reports_down && !github_route) {
+                return error(503, "The console is down");
+            }
+            if take(&mut state.faults.drop_before) {
+                return Reply::Drop;
+            }
+            if let Some((left, status, wait)) = state.faults.fail {
+                state.faults.fail = (left > 1).then_some((left - 1, status, wait));
+                let reply = error(status, "The console fails on purpose");
+                return match wait {
+                    Some(s) => reply.with_header("retry-after", &s.to_string()),
+                    None => reply,
+                };
+            }
+            if let Some(reply) = &state.faults.scaleset
+                && request.path.starts_with(scaleset::PREFIX)
+            {
+                return reply.clone();
+            }
+            match request.path.strip_prefix(scaleset::PREFIX) {
+                Some(route) if request.method == "POST" => {
+                    if state
+                        .faults
+                        .slow
+                        .as_ref()
+                        .is_some_and(|(slowed, _)| slowed == route)
+                    {
+                        slow = state.faults.slow.take().map(|(_, wait)| wait);
+                        state.slowed += 1;
+                    }
+                    state.scaleset_begin(route, &request)
+                }
+                _ => scaleset::Step::Done(state.route(&request)),
+            }
+        };
+        // GitHub is asked with no lock held.
+        let reply = match step {
+            scaleset::Step::Done(reply) => reply,
+            scaleset::Step::Call(call) => {
+                if let Some(wait) = slow {
+                    tokio::time::sleep(wait).await;
+                }
+                scaleset::run(state, *call).await
+            }
+        };
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        state.calls += 1;
-        if state.faults.down {
-            return error(503, "The console is down");
-        }
-        if take(&mut state.faults.drop_before) {
-            return Reply::Drop;
-        }
-        if let Some((left, status, wait)) = state.faults.fail {
-            state.faults.fail = (left > 1).then_some((left - 1, status, wait));
-            let reply = error(status, "The console fails on purpose");
-            return match wait {
-                Some(s) => reply.with_header("retry-after", &s.to_string()),
-                None => reply,
-            };
-        }
-        let reply = state.route(request);
         let taken = matches!(&reply, Reply::Response { status: 200, .. });
         if taken && take(&mut state.faults.drop_after) {
+            return Reply::Drop;
+        }
+        if taken && !github_route && take(&mut state.faults.drop_after_reports) {
             return Reply::Drop;
         }
         reply
@@ -398,6 +483,55 @@ impl FakeConsole {
     /// While down, every call is answered 503 before anything else is looked at.
     pub fn down(&self, down: bool) {
         self.lock().faults.down = down;
+    }
+
+    /// Whether [`FakeConsole::down`] has the console down.
+    pub fn is_down(&self) -> bool {
+        self.lock().faults.down
+    }
+
+    /// While down, every call but a `github/…` one is answered 503: reports and job events wait while the console
+    /// still gives the host its GitHub tokens and makes its scale set calls.
+    pub fn reports_down(&self, down: bool) {
+        self.lock().faults.reports_down = down;
+    }
+
+    /// While `answer` is set, every scale set call (`github/scaleset/…`) is answered it, before anything else is
+    /// looked at: [`FakeConsole::no_scaleset_calls`] for a console from before them, a 5xx for one that fails,
+    /// [`Reply::Hang`] for one that never answers. `None` serves them again.
+    pub fn scaleset_answer(&self, answer: Option<Reply>) {
+        self.lock().faults.scaleset = answer;
+    }
+
+    /// The next scale set call to `route` (such as `session/open`) waits `wait` before the console asks GitHub: a
+    /// console that is slow while the Runner that asked dies and the next one starts.
+    pub fn slow_next(&self, route: &str, wait: Duration) {
+        self.lock().faults.slow = Some((route.to_string(), wait));
+    }
+
+    /// How many scale set calls [`FakeConsole::slow_next`] held so far.
+    pub fn slowed(&self) -> usize {
+        self.lock().slowed
+    }
+
+    /// Waits until the console answered every call it took: what it still asks GitHub for a caller ends first.
+    /// Panics after a minute, as a console that never ends a call would hang the test.
+    pub async fn quiet(&self) {
+        let began = std::time::Instant::now();
+        while self.lock().in_flight > 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the console still answers {} calls after a minute",
+                self.lock().in_flight
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// What a console from before the scale set calls answers them: the 404 of a route it does not know, with no
+    /// code (agent.ts `handleAgent`).
+    pub fn no_scaleset_calls() -> Reply {
+        error(404, "Not found")
     }
 
     /// The next `n` calls are answered `status` with an `error` text, before anything else is looked at.
@@ -455,8 +589,25 @@ impl FakeConsole {
     }
 
     /// Every `github/…` call that passed the machine's token and the body checks, in order, with its answer's status.
+    /// A scale set call's route is `scaleset/<route>`, such as `scaleset/session/open`.
     pub fn github_calls(&self) -> Vec<GithubCall> {
         self.lock().github_calls.clone()
+    }
+
+    /// The audit rows of the scale set routes (`runner_scaleset_calls`), in order.
+    pub fn scaleset_audit(&self) -> Vec<AuditRow> {
+        self.lock().scalesets.audit()
+    }
+
+    /// The `Retry-After` of the scale set routes' `github_busy` when GitHub named none: the console says 30 seconds,
+    /// which a suite that makes GitHub fail on purpose shortens.
+    pub fn github_busy_wait(&self, seconds: u32) {
+        self.lock().scalesets.set_busy_wait(seconds.clamp(1, 3600));
+    }
+
+    /// Forgets the admin tokens kept for the scale set routes, as the console's prune of expired ones does.
+    pub fn forget_admin_tokens(&self) {
+        self.lock().scalesets.forget_admins();
     }
 
     /// The next `n` calls get a closed connection and nothing else, and the console does nothing with them.
@@ -470,9 +621,35 @@ impl FakeConsole {
         self.lock().faults.drop_after = n;
     }
 
+    /// As [`FakeConsole::accept_then_drop_next`], for calls other than the `github/…` ones: a report or a batch of job
+    /// events is taken and its answer lost, while the host's GitHub calls go on.
+    pub fn accept_then_drop_next_report(&self, n: u32) {
+        self.lock().faults.drop_after_reports = n;
+    }
+
     /// Whether the console says every Mac is paused in its answers.
     pub fn pause(&self, paused: bool) {
         self.lock().paused = paused;
+    }
+
+    /// The size the answers name the Mac to make room for (`makeRoomFor`), or none.
+    pub fn make_room_for(&self, size: Option<&str>) {
+        self.lock().make_room_for = size.map(String::from);
+    }
+
+    /// What the answers to the Mac named `machine` say in `chase`, as it is written here: `None` leaves the key out,
+    /// `Some(Value::Null)` is `null`, a group is `{"repo": …, "labels": [...]}`, and anything else goes as it is.
+    pub fn chase(&self, machine: &str, chase: Option<Value>) {
+        let mut state = self.lock();
+        match chase {
+            Some(chase) => state.chase.insert(machine.to_string(), chase),
+            None => state.chase.remove(machine),
+        };
+    }
+
+    /// Names the Mac `machine` for the held jobs of `repo` with these `labels` (`chase`), with no size or job.
+    pub fn chase_group(&self, machine: &str, repo: &str, labels: &[&str]) {
+        self.chase(machine, Some(json!({ "repo": repo, "labels": labels })));
     }
 
     /// Whether someone watches the console's page: `reportEvery` is 5 instead of 60.

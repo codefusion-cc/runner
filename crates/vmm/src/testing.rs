@@ -7,10 +7,11 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::{Channel, ExitCell, Vm, VmExit, VmSpec, Vmm, VmmError};
+use crate::{Channel, DiskIo, ExitCell, Owner, Psi, Vm, VmExit, VmSpec, Vmm, VmmError};
 
 /// What the guest of one scripted machine does with its end of the channel. When it returns, the machine has
 /// powered itself off.
@@ -26,6 +27,15 @@ pub enum Script {
         refuse_channel: usize,
         /// The guest.
         guest: Guest,
+        /// What [`Vm::stop`] does to the machine.
+        stop: Stop,
+    },
+    /// The machine starts and nobody talks to it, as a macOS guest that runs its job from its share.
+    Machine {
+        /// When its guest powers it off by itself; `None` for never.
+        powers_off_after: Option<Duration>,
+        /// Whether its guest shuts down when asked to ([`Vm::request_stop`]).
+        heeds_request: bool,
         /// What [`Vm::stop`] does to the machine.
         stop: Stop,
     },
@@ -76,13 +86,60 @@ pub struct FakeVmm {
     started: Mutex<Vec<VmSpec>>,
     stops: Arc<Mutex<usize>>,
     resident: Arc<Mutex<Option<u64>>>,
+    stalls: Arc<Mutex<Option<Psi>>>,
+    disks: Arc<Mutex<Option<DiskIo>>>,
+    layers: Arc<Mutex<Option<u64>>>,
+    containers: bool,
+    linger: Duration,
+    dropped: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    kills: Arc<AtomicUsize>,
+    process: Arc<Mutex<Option<Owner>>>,
 }
 
 impl FakeVmm {
+    /// How often a machine of this monitor was asked to shut down by itself ([`Vm::request_stop`]).
+    pub fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    /// How often a machine of this monitor was killed ([`Vm::kill`]).
+    pub fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
+    }
+
+    /// The process each machine of this monitor runs in from now on ([`Vm::process`]), from the start this one;
+    /// `None` for one that cannot be found.
+    pub fn run_in(&self, process: Option<Owner>) {
+        *self.process.lock().unwrap() = process;
+    }
+
+    /// The same monitor, as an engine whose machines are containers ([`Vmm::containers`]).
+    #[must_use]
+    pub fn of_containers(self) -> Self {
+        Self {
+            containers: true,
+            ..self
+        }
+    }
+
+    /// The same monitor, whose machines take `linger` to be let go of, as a container and its network take to be
+    /// removed.
+    #[must_use]
+    pub fn lingering(self, linger: Duration) -> Self {
+        Self { linger, ..self }
+    }
+
+    /// How many of this monitor's machines were let go of (dropped) so far.
+    pub fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
     /// A monitor that will start these machines, in this order.
     pub fn new(scripts: impl IntoIterator<Item = Script>) -> Self {
         Self {
             scripts: Mutex::new(scripts.into_iter().collect()),
+            process: Arc::new(Mutex::new(Owner::this())),
             ..Self::default()
         }
     }
@@ -102,9 +159,31 @@ impl FakeVmm {
     pub fn hold(&self, bytes: Option<u64>) {
         *self.resident.lock().unwrap() = bytes;
     }
+
+    /// How long each machine of this monitor waits for the host's CPUs from now on ([`Vm::cpu_pressure`]); `None`,
+    /// the start, when it cannot be told.
+    pub fn stall(&self, share: Option<Psi>) {
+        *self.stalls.lock().unwrap() = share;
+    }
+
+    /// What each machine of this monitor read and wrote since it started, from now on ([`Vm::disk_io`]); `None`,
+    /// the start, when it cannot be told.
+    pub fn disk(&self, io: Option<DiskIo>) {
+        *self.disks.lock().unwrap() = io;
+    }
+
+    /// What each machine of this monitor holds in its writable layer from now on ([`Vm::layer_bytes`]); `None`,
+    /// the start, when it cannot be told.
+    pub fn layer(&self, bytes: Option<u64>) {
+        *self.layers.lock().unwrap() = bytes;
+    }
 }
 
 impl Vmm for FakeVmm {
+    fn containers(&self) -> bool {
+        self.containers
+    }
+
     fn start(&self, spec: &VmSpec) -> Result<Box<dyn Vm>, VmmError> {
         spec.validate()?;
         self.started.lock().unwrap().push(spec.clone());
@@ -114,20 +193,71 @@ impl Vmm for FakeVmm {
             .unwrap()
             .pop_front()
             .ok_or_else(|| VmmError::Start("the test scripted no further machine".into()))?;
-        match script {
-            Script::FailToStart(error) => Err(error),
+        let (guest, refuse_channel, stop, heeds_request) = match script {
+            Script::FailToStart(error) => return Err(error),
             Script::Boot {
                 refuse_channel,
                 guest,
                 stop,
-            } => Ok(Box::new(FakeVm {
-                power: Arc::default(),
-                guest: Mutex::new(Some(guest)),
-                refuse_channel: Mutex::new(refuse_channel),
+            } => (Some(guest), refuse_channel, stop, false),
+            Script::Machine {
+                powers_off_after,
+                heeds_request,
                 stop,
-                stops: self.stops.clone(),
-                resident: self.resident.clone(),
-            })),
+            } => {
+                let power = Arc::new(ExitCell::default());
+                if let Some(after) = powers_off_after {
+                    let power = power.clone();
+                    std::thread::spawn(move || {
+                        if power.wait(after).is_none() {
+                            power.end(VmExit::Guest);
+                        }
+                    });
+                }
+                return Ok(Box::new(self.machine(
+                    power,
+                    None,
+                    usize::MAX,
+                    stop,
+                    heeds_request,
+                )));
+            }
+        };
+        Ok(Box::new(self.machine(
+            Arc::default(),
+            guest,
+            refuse_channel,
+            stop,
+            heeds_request,
+        )))
+    }
+}
+
+impl FakeVmm {
+    fn machine(
+        &self,
+        power: Arc<ExitCell>,
+        guest: Option<Guest>,
+        refuse_channel: usize,
+        stop: Stop,
+        heeds_request: bool,
+    ) -> FakeVm {
+        FakeVm {
+            power,
+            guest: Mutex::new(guest),
+            refuse_channel: Mutex::new(refuse_channel),
+            stop,
+            heeds_request,
+            requests: self.requests.clone(),
+            kills: self.kills.clone(),
+            process: *self.process.lock().unwrap(),
+            stops: self.stops.clone(),
+            resident: self.resident.clone(),
+            stalls: self.stalls.clone(),
+            disks: self.disks.clone(),
+            layers: self.layers.clone(),
+            linger: self.linger,
+            dropped: self.dropped.clone(),
         }
     }
 }
@@ -137,8 +267,17 @@ struct FakeVm {
     guest: Mutex<Option<Guest>>,
     refuse_channel: Mutex<usize>,
     stop: Stop,
+    heeds_request: bool,
+    requests: Arc<AtomicUsize>,
+    kills: Arc<AtomicUsize>,
+    process: Option<Owner>,
     stops: Arc<Mutex<usize>>,
     resident: Arc<Mutex<Option<u64>>>,
+    stalls: Arc<Mutex<Option<Psi>>>,
+    disks: Arc<Mutex<Option<DiskIo>>>,
+    layers: Arc<Mutex<Option<u64>>>,
+    linger: Duration,
+    dropped: Arc<AtomicUsize>,
 }
 
 impl Vm for FakeVm {
@@ -185,7 +324,20 @@ impl Vm for FakeVm {
     }
 
     fn kill(&self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
         self.power.end(VmExit::Stopped);
+    }
+
+    fn request_stop(&self) -> Result<(), VmmError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.heeds_request {
+            self.power.end(VmExit::Guest);
+        }
+        Ok(())
+    }
+
+    fn process(&self) -> Option<Owner> {
+        self.process
     }
 
     fn resident(&self) -> Option<u64> {
@@ -195,11 +347,34 @@ impl Vm for FakeVm {
         }
         *self.resident.lock().unwrap()
     }
+
+    fn cpu_pressure(&self) -> Option<Psi> {
+        if self.power.wait(Duration::ZERO).is_some() {
+            return None;
+        }
+        *self.stalls.lock().unwrap()
+    }
+
+    fn disk_io(&self) -> Option<DiskIo> {
+        if self.power.wait(Duration::ZERO).is_some() {
+            return None;
+        }
+        *self.disks.lock().unwrap()
+    }
+
+    fn layer_bytes(&self) -> Option<u64> {
+        if self.power.wait(Duration::ZERO).is_some() {
+            return None;
+        }
+        *self.layers.lock().unwrap()
+    }
 }
 
 impl Drop for FakeVm {
     fn drop(&mut self) {
         self.power.end(VmExit::Stopped);
+        std::thread::sleep(self.linger);
+        self.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 

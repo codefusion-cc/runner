@@ -50,8 +50,11 @@ ran, each in a machine that was gone when the job ended. What is there:
   `docker compose` work as on GitHub's runners. Its containers, privileged ones too, reach what the job reaches and
   nothing more, and are root of the sandbox, not of the machine. One Docker job at a time per Mac
   (`docker_max_jobs`); `docs/docker.md` says how and why,
-- a cache per repository for every job, npm's cache, pnpm's store and Docker's data, that only its default branch
+- a cache per repository for private Linux VM jobs, npm's cache, pnpm's store and Docker's data, that only its default branch
   writes; jobs at once each write a copy of their own (`docs/cache.md`),
+- macOS for a job that asks for it with `cf-macos-gpu`, on a Mac with `macos` settings: a macOS machine with a GPU
+  (Apple's paravirtualized one, 1920x1080), from an image in a store of its own. Apple lets a Mac run two macOS
+  machines at once, so a Mac runs one or two such jobs (`macos.max_jobs`). See "macOS jobs" below,
 - host labels, for a job that must run on a kind of host: `runs-on: [cf-8g, cf-macos]` runs only on a host whose
   `labels` has `cf-macos`. A host label is `cf-` and a name that is no label jobs ask for by itself (a size,
   `cf-docker`); alone it names no size, so it goes beside a size or `self-hosted`. Each host has its system's by default (`cf-macos`, `cf-linux`).
@@ -81,7 +84,6 @@ A configuration file says what the Mac is:
 {
   "machine": "mac-a-vm",
   "state_dir": "/Users/someone/Library/Application Support/codefusion-runner",
-  "app_dir": "/Users/someone/.config/codefusion-runner",
   "image": "image-2026.10.10-21",
   "console": "https://console.example",
   "use": "dedicated"
@@ -90,17 +92,58 @@ A configuration file says what the Mac is:
 
 - `machine` names the Mac at GitHub and at the console. Its scale sets and Actions runners carry it, so no other
   Runner may have the same name.
-- `state_dir` holds everything the Runner keeps and is on the Mac's own disk. `app_dir` holds the GitHub App's
-  `app.json` and `app.pem` (0600); `scripts/runner-app.ts` in `codefusion-cc/codefusion` makes the App and writes them.
-  Without `app_dir`, the Mac gets its GitHub tokens from the console it is enrolled with, which holds the Runners
-  App's key: read tokens renewed at half their life, and a registration token or a one-job runner when it needs one.
-  With both, the console's tokens serve once the owner turns them on on the machine's page, and the key until then.
+- `state_dir` holds everything the Runner keeps and is on the Mac's own disk.
+- `console` is the console the Mac enrols with. It alone holds the Runners App's key: the Mac gets read tokens from
+  it, renewed at half their life, and asks it for its scale sets, sessions and one-job Actions runners. No machine
+  holds the key, a registration token or the Actions service's admin token. The console's tokens serve once the owner
+  turns them on on the machine's page.
 - `use` is `dedicated` for a Mac nobody works on and `workstation` for someone's own.
 - Optional: `repos` (serve only these), `public_repos` (public ones, on purpose), `deadline_minutes` (360),
   `github_api`, `build_folder` (see the update below), `docker_repos` (the private repositories whose `cf-docker`
-  jobs get Docker), `docker_max_jobs` (1), `cache_gb` (30; 0 for no cache) and `labels` (the host labels this
-  host has, 8 at most; `["cf-macos"]` on a Mac, `["cf-linux"]` on Linux). Without `console` the Mac reports to none.
-- The file names where the App's key and the console's token go, so one that others can write is refused
+  jobs get Docker), `docker_max_jobs` (1), `cache_gb` (30; 0 for no cache), `labels` (the host labels this host has, 8 at most; `["cf-macos"]`
+  on a Mac, `["cf-linux"]` on Linux) and `only_labels` (labels of `labels` the host is kept for: it then serves only
+  the jobs that ask for one of them, so a host with `"labels": ["cf-linux", "cf-ops"], "only_labels": ["cf-ops"]`
+  is always free for `runs-on: [cf-2g, cf-ops]`, and the tests go elsewhere).
+- Optional: `macos` (`{"store": "/Volumes/External/codefusion-runner/macos", "image": "v1",
+  "image_sha256": "<sha256>"}`) for macOS jobs, below.
+- Optional: `first_labels` (`["cf-ops"]`): host labels whose jobs go first. A job that asks for one starts before
+  every job in line and, when the host's slots are full, on one machine beyond `max_machines` and the memory and CPU
+  caps. It never stops a running job and never takes the memory the Mac keeps for itself. `[]` turns it off.
+- Optional: `hold_seconds` (120; 0 to 300): how long a job GitHub assigned that cannot start yet holds the host.
+  Until then nothing starts past it and room is made for it; after, other jobs start beside it while it keeps its
+  place in line and starts first once room comes. 0 holds nothing; above 300, GitHub takes the job back anyway. A
+  job put first (`first_labels`) holds a host that does not overcommit its CPUs until it fits, and a deploy
+  (`cf-deploy`, `cf-deploy-4g`) holds every host until it fits: `hold_seconds` does not apply to it. On a host that
+  overcommits, a deploy that lacks only CPUs holds nobody, as any job there. Once jobs of one size
+  have been passed for 10 minutes, room is made for that size again until one starts, for 30 minutes at most, then
+  none for 30 minutes. Its place still counts in what the host offers GitHub then, though it is past 10 minutes. A
+  job GitHub takes back and hands here again within 10 minutes loses neither; the cost is that room made for a job
+  that never comes back holds the other sizes back for those 10 minutes. So a job that
+  smaller ones keep passing starts within the hold, 10 minutes and one smaller job's length, about 22 minutes with
+  10-minute jobs, plus however long GitHub takes to hand it back. Main-branch jobs too: they wait up to
+  the hold, 10 minutes and one job's length, where they used to hold the host until they fit. A restart forgets
+  the 10 minutes and may add one more such wait. The console's report carries the value in force as `holdSeconds`.
+  A Runner older than this one refuses a configuration file that names `hold_seconds`: set it only once the host
+  runs this version, and take it out before going back. `codefusion-runner status` and the console's report
+  (`waitingJobs`) name each job in line: its size, since when it waits, what it lacks, and whether it holds the host.
+- Optional, for a host with a small disk, in GB of 2^30 bytes at the file system of `state_dir`: `disk_hold_gb` (no
+  job starts with less free; 25), `disk_stop_gb` (with less free the job that wrote the most is stopped, and no job
+  starts even when what the system would free meets the hold; 5, and never above `disk_hold_gb`, which lowers it when
+  set alone) and `job_disk_gb` (each job's disk, 4 to 512; 40). A hold the file system can never meet, or a job's disk
+  larger than it, is refused. `check` prints the disk line.
+- Optional, on a Mac whose own disk is small: `job_disk_dir` (`"/Volumes/External/codefusion-runner/jobs"`), the folder
+  Linux jobs' disks and their templates go in instead of `state_dir`. It must be absolute, without `..`, reached through
+  no link, on APFS (a job's disk is a free clone of its template), and this user's alone (`chmod 700`), on a volume that
+  does not ignore ownership, as external disks often do (`sudo diskutil enableOwnership /Volumes/External` turns that
+  off); the Runner makes it when the volume is there. It may not hold or be inside `state_dir` or the macOS store.
+  `job_disk_gb` is checked against that volume when the Runner starts with it mounted, and `disk_hold_gb` and
+  `disk_stop_gb` hold for both volumes: the free disk is the less free of the two. `install` refuses while the volume is
+  not there, since none of these checks can run. While the folder is not ready (the volume is not mounted, say), the
+  Runner runs but offers no Linux job, and the console's page says why; it looks again every 30 seconds and offers them
+  once the folder is back, with no restart. A job whose disk goes away with its volume ends as failed, with the reason
+  in its record and log, and its machine is stopped. `check` prints where the disks go and the volume's free space, or
+  why no Linux job would run. On Linux, put `state_dir` where the disks should go instead: the setting is refused there.
+- The file names where the console's token goes, so one that others can write is refused
   (`chmod go-w` it). Keep it in a folder that stays and is not `state_dir` (which `--purge` deletes): the agent
   reads it at every start.
 - A running Runner takes up a changed file by itself, as an update does: it looks every 30 seconds, and when a
@@ -110,6 +153,10 @@ A configuration file says what the Mac is:
   `install` changes) changes nothing; a wait that outlasts the update's limit (50 minutes) gives up on that version
   of the file, and the Runner takes jobs again. Both stay on the console's page (`settingsError`) until the file
   changes. So `image install` the image first, then name it here; `scripts/docker-rollout-mac.sh` does both.
+- `scripts/settings-mac.sh key=<json> ...` changes settings this way on a Mac, such as
+  `scripts/settings-mac.sh disk_stop_gb=10 job_disk_gb=24` (`key=` removes one): it changes a copy, has `check` accept
+  it, swaps it in and waits for the Runner to start again on it. A file the Runner would not start on goes back, unless
+  the console changed it again meanwhile. Settings the file already holds change nothing.
 
 The Mac needs Rust to build the Runner (below) and nothing else. Images are public, so a Mac without `gh` fetches a
 release with `curl -fLO https://github.com/codefusion-cc/runner/releases/download/<v>/<file>` for `Image`,
@@ -120,8 +167,8 @@ An x86_64 Linux host takes the amd64 release of the same build instead, `amd64-i
 
 ```sh
 codefusion-runner image install <folder> --version <v> --state-dir <state_dir>
-codefusion-runner check --config <file> --github   # what is missing, and what GitHub shows this Mac
 codefusion-runner enroll --config <file>           # the console's one-time code on standard input
+codefusion-runner check --config <file> --github   # what is missing, and what GitHub shows this Mac
 codefusion-runner install --config <file>
 ```
 
@@ -156,9 +203,9 @@ the console's Add a machine shows, made for exactly this `machine`. Do not put i
 …` stays in the shell's history); a script hands it over on standard input from where it keeps it.
 
 The state folder (images, scratch disks, machine files, the Runner's copy) is marked as skipped by Time Machine, the way
-`tmutil addexclusion <folder>` does it, by the daemon at every start and by `enroll`, `install` and `image install`. A
-Mac that cannot set the mark logs a line and goes on. A cache folder the Runner makes later goes through
-`cf_host_macos::exclude_from_backup` as it is made.
+`tmutil addexclusion <folder>` does it, by the daemon at every start and by `enroll`, `install` and `image install`;
+so is `job_disk_dir`, by the daemon each time it finds the folder ready. A Mac that cannot set the mark logs a line and
+goes on. A cache folder the Runner makes later goes through `cf_host_macos::exclude_from_backup` as it is made.
 
 One Runner works over a state folder at a time: a second `daemon` over the same one ends at once and says so.
 
@@ -171,9 +218,42 @@ update fetches `main`, checks it out at its commit and builds it while jobs run.
 40 lowercase hex characters) builds that commit instead, only when it is on the `main` just fetched and has the commit
 that runs; a commit of a branch or a pull request, one older than the running one, or a short name of more than one
 object is refused. Both take no new job until no machine stands and no slot promised to GitHub is left, then
-install and start again. A new program that does not stay up for a minute three times is replaced by the one before,
-and the console hears why; a start that ends as asked (a signal, `restart`) does not count. `restart` ends the Runner
-at once and launchd (systemd on Linux) starts it again; machines that run go on and are adopted.
+install and start again. A machine whose Actions runner still waits for a job 2 minutes after it started is not
+waited for: its registration's removal is asked for, and it stops when GitHub takes it. The 2 minutes let a job GitHub
+handed out before the wait reach it. One that got a job in that moment keeps it, and the update waits for that job. A
+lost answer to the removal is read as a job that ran (`docs/job-state.md`, "What stays open"). New settings wait the
+same way. A new program that does not stay up for a minute three times is replaced by the one before, and the console
+hears why; a start that ends as asked (a signal, `restart`) does not count. `restart` ends the Runner at once and
+launchd (systemd on Linux) starts it again; machines that run go on and are adopted. A Runner that has not ended 55
+seconds after a SIGTERM or SIGINT (a call that never returns holds its loop) ends at once, under launchd's 60 and
+systemd's 90, and says so in its log.
+
+A Linux Runner installed from a release (`host-setup.sh --version`, no `build_folder`) builds nothing: it lists only
+`update-to`, and the console names the commit. It takes that commit's release of this repository, `runner-<version>`
+(`0.1.0-<12 hex>`), from GitHub's API with no token: the release must be published by `github-actions[bot]`, made at
+the whole commit, on `main` and newer than the commit that runs (GitHub's compare). It fetches `SHA256SUMS` and
+`codefusion-runner-linux-amd64` or `-arm64` for its own architecture, checks the program against its line, asks it its
+`version`, which must run on this host and name the commit, and then drains, installs and checks the start as a build
+does. A commit whose release is not out yet is waited for up to 45 minutes, asked every 3; a commit with no release,
+an older one, a checksum that does not match, a missing file, a program of another architecture or a disk with no
+room leaves the running program as it was and says why. GitHub answers 60 reads an hour to an address without a
+token; a used-up limit is waited out, at most 15 minutes a read. Releases are not signed: the checksum guards against a
+broken download, HTTPS against anyone between the host and GitHub, and the publisher's name against a release someone
+made by hand; anyone with write access to this repository can still publish or replace one. "Runner release" puts out
+a commit only once its push's CI, Image when it made one, and "Runner build" are green on main
+(`scripts/release-gate.sh`), the rule the console rolls out by, plus the build; a commit whose build failed has no
+release, and its `update-to` is refused. A Runner installed from a release before this could not update itself: one
+`host-setup.sh install --version` of a newer release puts in one that can.
+
+A configuration written before the console held the App's key names `app_dir`, a folder with the key (`app.pem`)
+beside `app.json`. While the key file is there the Runner signs with it and makes its scale set calls itself, as before,
+and at each look at GitHub asks the console's scale set calls for its scale sets of a repository it serves. Once one
+answered, it deletes `<app_dir>/app.pem` (a link alone, not what it points to), takes `app_dir` out of the file, keeps
+the rest, and starts again through the console. Until then the console's report says why the key stays
+(`appKeyKept`): a console from before those calls, GitHub through the console off for the host, a console that fails
+or does not answer. A host whose file names no console, or that holds no token for it, keeps the key. A key file still
+there afterwards (one that could not be deleted, or what a link pointed to) is named in the report (`appKeyFile`) until
+it is gone.
 
 `test-run` runs a developer's test suite in one machine of the image CI jobs get, instead of on their laptop. The Runner
 takes it like a main-branch job GitHub assigned: before the CI jobs that wait, never stopping one that runs, waiting for
@@ -181,6 +261,13 @@ room as long as the command's `waitS` allows, and `busy: …` while the Mac take
 machine runs the agent embedded in the Runner (`crates/daemon/src/test_run/agent.mjs`), which fetches the commit from the
 console as git bundles, runs the suite and sends its output to the console itself. The console's page and job events
 show it as a job of workflow `test-remote` on a machine named `tr-…`; nothing of it is registered at GitHub.
+
+`log-tail` (`{"lines": 1 to 500, "contains": "<text>"}`) sends the console the newest lines of the Runner's own log,
+`<state>/logs/runner.log`, at most 64 KiB of them. Before anything leaves the host, every secret the Runner holds or
+held in the last day, every value of its environment variables named `*_TOKEN`, `*_KEY`, `*_SECRET` or `*_PASSWORD`,
+and the shapes of secrets it knows (GitHub's tokens, JWTs, `Authorization` values) are replaced with `[removed]`;
+`contains` is matched after that. Neither the Runner nor a process it starts leaves a core dump, which would put its
+secrets on disk.
 
 Before anything Docker comes to a host, the Runner checks that Docker starts in its job machines: at its start, once
 the budget gives a slot, it boots one machine of the smallest size with Docker, which waits two minutes for `docker
@@ -193,8 +280,116 @@ passes; a pass is not kept, so the Runner checks again at every start. The conso
 "2026-10-18T08:00:00Z", "why": "docker info did not answer in 2 minutes (exit 1); cf-supervisor: the Docker sandbox
 ended: exit status: 70"}`, `{"ok": true, "checkedAt": "…"}` after a pass, and nothing before the first check ended.
 
+### macOS jobs
+
+`runs-on: [self-hosted, cf-8g, cf-macos-gpu]` runs a job in a macOS machine of its own: Apple's Virtualization
+framework with its GPU, a display of 1920x1080 that no window shows, NAT, a keyboard and a pointer. `cf-macos-gpu`
+alone is a machine of 8 GB. Each job boots from APFS clones of the image's disk and auxiliary storage, with a new
+machine identifier, so nothing of one job is in the next. The guest gets one read-only shared folder with two files,
+each 0400: `jitconfig`, the job's one-job registration, and `blocked`, the IPv4 networks the job may not reach, one
+`a.b.c.d/n` a line: the private and special ranges a Linux guest blocks, then `127.0.0.0/8`, then the networks this
+host is in (a local network, a VPN). The image's root LaunchDaemon loads a firewall that blocks each before the job's
+user logs in, and a guest without the file runs no job. The job's user is a standard one without sudo. The image
+starts GitHub's Actions runner with `jitconfig` at log-in and powers the machine off when the job is done. At the
+deadline or a stop the guest is asked to shut down, stopped after 20 s (a Linux job's grace) and its process killed
+after 10 s more, before the daemon's own kill. A machine that does not start (Apple's two machines taken by something
+else, an image this Mac cannot run) fails the job with the framework's reason, once.
+
+```json
+"macos": { "store": "/Volumes/External/codefusion-runner/macos", "image": "v1",
+           "image_sha256": "<shasum -a 256 manifest.json>", "max_jobs": 1, "cpus": 4 }
+```
+
+- `store`: an absolute folder on an APFS volume, which may be another volume than `state_dir`'s. It holds
+  `images/<version>/` and each running job's `jobs/<job>/`. The disk settings hold for its volume too: each clone
+  may grow to its image's whole size, so a macOS job starts only with that much free above the hold, besides what
+  running ones may still grow by, and its vm-host reports the blocks its clones own (APFS's private size, not those
+  still shared with the image), so the job that fills the volume is the one stopped.
+- `image`: the image every macOS job runs. `image_sha256`: the SHA-256 of that image's `manifest.json`, which names
+  every other file's: the owner's word for which image it is. `max_jobs`: 1 or 2 (1).
+- `cpus`: each macOS machine's vCPUs, whatever its size: from 2 to the CPUs CI may use on the host (`ci_cpus`, or
+  the default), 4 when left out. The budget counts them against those CPUs as it counts a Linux machine's, so a
+  Linux job that would take the sum past them waits while a macOS job runs. A larger or smaller number is refused
+  when the settings load.
+- The host adds `cf-macos-gpu` to its `labels` itself, and offers it only while the store's volume is mounted, the
+  store is the Runner user's alone (0700), and the image is installed, verified, the one `image_sha256` names and no
+  newer than the Mac's macOS.
+  It looks every 30 seconds; while something is missing the console's report says what in `status.macosGpu`
+  (`{"ok": false, "why": "the volume /Volumes/External of the macOS store is not mounted"}`, `{"ok": true, "image":
+  "v1 (macOS 26.1)"}` once offered). Each look has a thread of its own that the Runner does not wait for: macOS
+  holds every open on a removable volume until the Runner's program is allowed there, and asks only at the Mac's
+  screen. A look that has not ended after 30 seconds is a store that does not answer: until it ends, `cf-macos-gpu` is
+  not offered, the report says so, no other look starts, and Linux jobs and reports go on. Allow
+  `codefusion-runner` under Privacy & Security, Files and Folders, at the Mac. macOS knows a program signed ad hoc by
+  its hash, so a store on a removable volume may ask again after each update; a store on the Mac's own disk never asks.
+  A host that keeps a code-signing identity of its own (a self-signed one will do) names it in
+  `~/.config/codefusion-runner/signing.json` (`{"identity", "keychain", "keychain_password_file"}`, the last two
+  optional): `cargo xtask build`, and so each update, then signs with it and the identifier `cc.codefusion.runner`,
+  and one grant holds across updates. The build signs a test copy before compiling. A locked keychain is unlocked in
+  the build's own process (the password goes on no command line) for each `codesign` alone and locked right after; one
+  already unlocked stays so. Without `keychain`, the identity must be in a keychain that stays unlocked. The password
+  file must be mode 0600, and the key must let codesign use it without a dialog (`security set-key-partition-list -S
+  apple-tool:,apple: -s <keychain>`). A config, password or key that cannot sign fails the build at its start rather
+  than signing ad hoc.
+- At every look, whether the image passes or not, the Runner ends a macOS machine whose vm-host is gone (by its
+  process, only while that very process runs) and removes that job's folder with its clones and registration, while
+  the store is the Runner user's alone; the daemon does the same for a job the moment it sees its vm-host gone. A
+  machine whose process cannot be written into its folder is killed at once and its job fails.
+- A stop gives the guest the grace it names to shut down; the deadline gives it 20 seconds. A guest that writes more than
+  16 MiB to its console is stopped by force and its job lost, as a Linux one is.
+
+An image is a folder with `disk.img`, `aux.img`, `hardware-model.bin` and `manifest.json`: `{"version", "macos_version",
+"macos_build", "runner_version", "files": {"<name>": {"sha256", "size"}}}`; other fields are read past.
+`macos-image install` refuses a manifest whose SHA-256 is not the settings' `image_sha256`, then clones each file
+into the store when the folder is on the same volume and copies it otherwise, checking its size and SHA-256 as it
+goes. It refuses a file the manifest does not name, one missing, a link, a mismatch and an image newer than the Mac.
+One install runs at a time.
+
+```sh
+codefusion-runner macos-image install <folder> --version v1 --config <file>
+```
+
+`scripts/macos-rollout-mac.sh <bundle folder> <version> [cpus]` does both on a Mac: it installs the bundle, adds the
+`macos` settings with the manifest's SHA-256 with `scripts/settings-mac.sh`, and waits until the Runner says whether
+it offers macOS jobs.
+
 `uninstall` stops the agent and every machine, removes every scale set and registration at GitHub and says what it
 could not remove; `--leave` also tells the console the Mac is gone, `--purge` deletes the state folder with its images.
+
+### Deploy jobs
+
+Two size labels are for deploys: `cf-deploy` (a `cf-2g` machine) and `cf-deploy-4g` (a `cf-4g` machine, with a
+host's `vcpus` for `cf-4g`). A deploy job runs in a machine of its own, as any job does, and it goes first: before
+every job in line but those of `first_labels`, and a job of another size that waits never holds the host against a
+deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host until
+it fits, on every host: `hold_seconds` does not apply to it. On a host that overcommits its CPUs, while all it lacks is
+CPUs it holds nobody, as any job there; once others take its memory it holds the host again until it fits. A deploy size passed for 10 minutes has room made for it again, as any size does. Room
+made for another size never takes a machine kept for deploys. Its scale set offers room before the others'
+once the Runner has read that a deploy is queued.
+Until then its offer costs the other sets no room, so a repository whose queue is not read, or cannot be, is always
+offered up to one machine more than there is room for: a deploy and another job assigned at once leave one waiting.
+
+Every shared host whose jobs run in machines, and that `only_labels` keeps for no other labels, serves both labels for
+every private repository it serves, whether a workflow names them yet or not. A public repository gets neither: a
+fork's pull request could name them and go ahead of every job. Its workflows or queue naming one is a problem line in
+the report, and a fork's queued deploy job counts for nothing. A repository that turns public loses its deploy sets at
+the next look. A container host (`"sandbox": "container"`) and a trusted host serve neither, even when a workflow
+names one: a deploy job holds deploy tokens, so it never runs beside the host's kernel. An idle deploy set costs a
+host, per repository, two more scale sets, each with a session and a long poll held open, and no REST call: the queue
+is read once per repository.
+
+A workflow moves a job onto them through a repository variable that falls back to today's label, so nothing waits for
+a host while the fleet updates:
+
+```yaml
+runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'cf-2g' }}
+```
+
+Set `CI_RUNNER_DEPLOY` to `cf-deploy` only once every host runs a Runner that knows the labels. A job on a label no host
+serves waits at GitHub, and an older Runner reads `cf-deploy` as a host label it does not have.
+
+Jobs of the trusted runner group (production deploys, npm publish) stay where they are: these labels change nothing
+for them, and no host serves a runner group or trust level it does not serve today.
 
 ## Run it on Linux
 
@@ -209,7 +404,19 @@ cloud-hypervisor for it. On a cloud VM KVM means nested virtualization: on Googl
 made with `--enable-nested-virtualization` (AMD and Arm machines there offer none), and `check` says so when
 `/dev/kvm` is missing.
 
-Once, as root (Ubuntu 24.04 also needs the line about user namespaces):
+A fresh host does all of this unattended with `scripts/host-setup.sh`, as root from a clone of this repository, with
+the one-time code the console's Add a machine shows in a file only root reads. It takes its GitHub tokens from the
+console, so no App key goes on it; run again (a reboot's startup script), it only makes sure the service runs.
+
+```sh
+sudo scripts/host-setup.sh --machine <name> --console <url> --code-file <file>
+```
+
+The script's head lists its options (`--home`, `--image`, `--ref`, `--version`, `--check`). It reads GitHub's API for
+the image with `GITHUB_TOKEN` when that is set, and waits out GitHub's rate limit as the answer says. A `--version` is
+a minimum: an enrolled host whose Runner updated itself to a newer commit of main keeps it, and the run says so;
+when GitHub cannot say which is newer, the run fails and changes nothing. By hand, once, as root (Ubuntu 24.04
+also needs the line about user namespaces):
 
 ```sh
 sudo apt install passt git curl build-essential pkg-config libssl-dev
@@ -230,15 +437,14 @@ git clone https://github.com/codefusion-cc/runner ~/runner && cd ~/runner && git
 cargo xtask build
 ```
 
-The configuration is the Mac's without `use`, in `~/.config/codefusion-runner/config.json`, with the App's
-`app.json` and `app.pem` beside it (`app_dir` `~/.config/codefusion-runner`), `state_dir`
+The configuration is the Mac's without `use`, in `~/.config/codefusion-runner/config.json`, `state_dir`
 `~/.local/state/codefusion-runner` and `build_folder` `~/runner`, each as an absolute path. Then, with the image
 fetched as above:
 
 ```sh
 target/release/codefusion-runner image install <folder> --version <v> --state-dir <state_dir>
-target/release/codefusion-runner check --config <file> --github
 target/release/codefusion-runner enroll --config <file>
+target/release/codefusion-runner check --config <file> --github
 target/release/codefusion-runner install --config <file>
 ```
 
@@ -254,6 +460,11 @@ printf '[Service]\nEnvironment=PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin\n
   > ~/.config/systemd/user/codefusion-runner.service.d/pasta.conf
 systemctl --user daemon-reload && systemctl --user restart codefusion-runner
 ```
+
+A job's machine on Linux has a network device with an MTU of 65520, not Ethernet's 1500: its link ends at pasta on
+the same host, and large frames keep downloads fast on a busy host. TCP is not affected by it. A job that sizes UDP
+packets by the device's MTU has to set one itself: `wg-quick` without `MTU =` would pick 65440, so give a WireGuard
+tunnel in a job `MTU = 1420`.
 
 `check` lists what Linux needs and the command that brings what is missing: `/dev/kvm` open to the user, lingering,
 memory and pids handed on to the user's systemd, user namespaces, pasta, a state folder that may run programs, and a
@@ -271,12 +482,81 @@ journalctl --user -u codefusion-runner     # when systemd started and stopped it
 
 `uninstall`, `update` and `restart` work as on a Mac.
 
+A host without KVM runs each job in a container of its own instead (`docs/containers.md`): `--sandbox container`
+sets up the Runner user's rootless Podman and its image, and the host takes only private repositories' `cf-container`
+jobs, with no Docker.
+
+```sh
+sudo scripts/host-setup.sh --machine <name> --console <url> --code-file <file> --sandbox container
+```
+
+## Experimental settings
+
+Each is off unless the configuration file sets it, and with it off the Runner does what it did before it.
+
+- `cpu_overcommit_percent` (100 to 200, off at 100): the vCPUs of all machines may add up to that share of the CPUs CI
+  may use, rounded down (`"cpu_overcommit_percent": 150` lets 6 CPUs carry 9 vCPUs); one machine still never has more
+  vCPUs than those CPUs. A machine that takes the sum past the CPUs starts only while the cores the host was busy with
+  over the last 10 seconds (`/proc/stat` across all its cores, time a cloud hypervisor took counted busy), with every
+  vCPU of that machine and of the machines started in those 10 seconds counted as half a busy core, stay within 90% of
+  the CPUs CI may use: on 8 CPUs a 2-vCPU machine starts up to 77% busy and a 4-vCPU one up to 65%. Otherwise it
+  waits, and the console's sizes say `cpus-busy`. On such a host a job GitHub assigned that waits only for CPUs, its
+  memory there, does not stop other sizes from starting, as long as they leave it that memory for the hold, and for
+  2 minutes at least; it starts the moment the cores let it, before anything newer. A job that waits for memory
+  holds the host as on any other, for `hold_seconds` at most. No running job is ever stopped for CPU. The cost: jobs
+  on a fuller host run slower, and timing-sensitive tests may fail; setting 100 brings back the behavior before the
+  overcommit. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
+  and a trusted host refuse it. The report carries the value in force as `cpuOvercommitPercent` (100 where it is off).
+  Still missing: the console's `settings` command does not set it and its pages show
+  `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
+  host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before
+  going back to one.
+- `deploy_reserve` (`{"cf-deploy-4g": 1}`, off when empty or left out): machines kept for deploy jobs. Their memory
+  and vCPUs count as taken for every other job, which waits with `kept-for-deploys` when only they are in its way; a
+  size they always keep out is not offered at all. A running deploy books a kept machine first. A `cf-deploy` may use a
+  kept `cf-deploy-4g` machine, and the rest of it stays kept; a `cf-deploy-4g` never counts on a kept `cf-deploy`. Kept
+  vCPUs count as machines about to start on a host that overcommits its CPUs, and kept machines count against
+  `max_machines`. Counts go from 0 to 8. A reserve the host could never hold at once is refused at start with the
+  numbers, and so is one beside which a size the host runs would never fit, or that leaves no machine for other jobs.
+  A container host or a trusted host refuses it. The console's sizes and `status` name the kept machines and how many
+  are free. A full host whose only room is a kept machine reads GitHub's queue every 10 minutes, not every minute: a
+  deploy goes to its set's polls without a read, but one of labels no workflow on main names, or one GitHub holds
+  back, needs one. Still missing: the console's `settings` command does not set it.
+
+  The way back: an older Runner refuses a file that names `deploy_reserve`, and it cannot read a deploy machine's
+  record, so it would kill a deploy that runs. The console's `update-to` never installs a commit older than the running
+  one, and every update waits for all machines to end first, deploys too. To go back by hand: take `deploy_reserve`
+  out of the host file, pause the host and let its deploy jobs end, then install the older build.
+- `overcommit_wait_percent` (10 to 100, 40 unless set): with `cpu_overcommit_percent` above 100, a machine that takes
+  the vCPUs past the CPUs also waits while the running machines' vCPUs waited for the host's CPUs more than this share
+  of the time. Each vm-host reads its machine's wait from the kernel (`cpu.pressure` of its cgroup, the share of the
+  last 10 seconds) about every 10 seconds; each machine counts with the mean of its readings of the last 30 seconds,
+  once it has two, and the machines are weighed by their vCPUs. A machine in its first 10 seconds is left out, and so
+  is what it reads in its first 20 (its boot's stall). The figure counts only while the machines that said have at
+  least half the vCPUs of the others: a reading that is missing or older than 30 seconds stops nothing, and with no
+  machine running nothing is stopped. Once over the limit, the host opens again only when the figure falls 5 points
+  under it, so a wait that hovers at the limit does not open and close it at every look; with no figure it is open.
+  A container host's machines (`"sandbox": "container"`) read no wait yet, so there it stops nothing. Both this and
+  the 90% busy rule must allow a start. A job put first (`first_labels`) and a deploy (`cf-deploy`, `cf-deploy-4g`, on a kept machine or not) are held to the busy rule only; main-branch jobs wait on it like any other. A job that
+  waits for it keeps its place, holds no other size back, and starts at the first look after the wait falls to the
+  reopen figure, 5 points under the limit; a change of settings keeps a closed host closed unless it changes this
+  limit or ends the overcommit. The console's sizes say `cpus-waiting`, and the host's report carries the figure
+  (`host.cpuWait`, in hundredths of a percent, with why and where it opens again while it is over the limit) and the
+  limit (`status.overcommitWaitPercent`, 100 where the host does not overcommit). 100 stops nothing. 40 is a first
+  figure, to be corrected from `host.cpuWait` beside the jobs each host runs at once. Of 2,550 job records, 290 Google
+  jobs have an OVH baseline; by each job's peak wait over its life, under 30% they took 1.03 times the OVH median, 30
+  to 45% 1.34, 45 to 60% 1.40 with 7% not green, 60 to 75% 1.88 with 15% not green, over 75% 2.1 with two of three
+  failed. The rule judges a 30-second mean across the running machines, which can never pass the highest of their
+  peaks and usually runs under it, so the limit sits under the bucket where jobs slow down. Without an overcommit it
+  changes nothing, so going back to 100 needs no other edit; a trusted host refuses it. An older Runner refuses a
+  file that names it, so take it out before going back to one.
+
 ## Build and try it
 
 You need an Apple silicon Mac and Rust (`rustup`).
 
 ```sh
-cargo xtask build     # guest image, release binary, ad hoc signed with the virtualization entitlement
+cargo xtask build     # guest image, release binary, signed with the virtualization entitlement
 target/release/codefusion-runner boot-proof
 ```
 

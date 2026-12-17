@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use cf_workflows::{
-    DOCKER_LABEL, LabelSet, MAX_LABEL_BYTES, MAX_SET_LABELS, POOL_LABEL, SizeError, is_host_label,
-    self_hosted, self_hosted_with, size_gb,
+    DOCKER_LABEL, LabelSet, MACOS_GPU_LABEL, MAX_LABEL_BYTES, MAX_SET_LABELS, POOL_LABEL, SizeError,
+    TRUSTED_LABEL, is_host_label, is_trusted_label, self_hosted, self_hosted_with, size_gb,
 };
 use proptest::prelude::*;
 
@@ -490,11 +490,33 @@ fn a_reusable_workflow_input_and_a_list_item_read_variables_too() {
     assert_eq!(keys(&set), ["cf-2g", "cf-4g,heyhubs"]);
 }
 
+// added: heimforge's ci.yml (2026-11-21) sends its heavy jobs to the Macs unless a variable names another Actions
+// runner; with the variable at the pool's label they ask for [cf-4g, cf-macos] and [cf-2g, cf-macos], and those are
+// the sets, not the pool's label.
+#[test]
+fn a_runs_on_that_falls_back_unless_a_variable_names_another_runner_is_its_fallback() {
+    let wf = files(&[(
+        "ci.yml",
+        "jobs:\n  check-build:\n    runs-on: ${{ vars.CI_RUNNER_HEAVY != 'self-hosted' && vars.CI_RUNNER_HEAVY || fromJSON('[\"cf-4g\",\"cf-macos\"]') }}\n  check:\n    runs-on: ${{ vars.CI_RUNNER_HEAVY != 'self-hosted' && vars.CI_RUNNER_HEAVY || fromJSON('[\"cf-2g\",\"cf-macos\"]') }}\n",
+    )]);
+    assert_eq!(
+        keys(&self_hosted_with(
+            &wf,
+            &vars(&[("CI_RUNNER_HEAVY", "self-hosted")])
+        )),
+        ["cf-2g,cf-macos", "cf-4g,cf-macos"]
+    );
+    assert_eq!(
+        keys(&self_hosted_with(&wf, &vars(&[("CI_RUNNER_HEAVY", "cf-8g")]))),
+        ["cf-8g"]
+    );
+}
+
 #[test]
 fn an_expression_the_evaluator_cannot_read_still_stands_for_the_pool_label() {
     let wf = files(&[(
         "ci.yml",
-        "jobs:\n  a:\n    runs-on: ${{ vars.A && vars.B }}\n  b:\n    runs-on: ${{ format('{1}', vars.CI_RUNNER) }}\n",
+        "jobs:\n  a:\n    runs-on: ${{ vars.A < vars.B }}\n  b:\n    runs-on: ${{ format('{1}', vars.CI_RUNNER) }}\n",
     )]);
     assert_eq!(
         keys(&self_hosted_with(
@@ -933,4 +955,115 @@ proptest! {
             }
         }
     }
+}
+
+// The trusted class: a pull request may write `runs-on: [trusted, cf-8g]` or set it through a variable; a shared
+// host must never take such a job, for a trusted host's job carries production tokens.
+#[test]
+fn no_shared_host_serves_a_set_with_the_trusted_label() {
+    for labels in [
+        &[TRUSTED_LABEL][..],
+        &["self-hosted", "trusted"],
+        &["cf-8g", "Trusted"],
+        &["cf-docker", " TRUSTED "],
+        &["cf-2g", "cf-linux", "trusted"],
+    ] {
+        assert_eq!(LabelSet::served(labels.iter().copied()), None, "{labels:?}");
+    }
+    let wf = files(&[(
+        "deploy.yml",
+        "jobs:\n  a:\n    runs-on: [self-hosted, trusted]\n  b:\n    runs-on: ${{ vars.CI_RUNNER_TRUSTED }}\n  c:\n    runs-on: [cf-4g]\n",
+    )]);
+    assert_eq!(
+        keys(&self_hosted_with(&wf, &vars(&[("CI_RUNNER_TRUSTED", "trusted")]))),
+        ["cf-4g"]
+    );
+}
+
+// GitHub matches labels without regard to case, and a capital of a letter outside ASCII can be an ASCII one: the
+// long s `ſ` is `S` in capitals. A shared Actions runner registered as `truſted` could then be handed main's deploy,
+// which asks for `trusted`, though lowercasing alone never turns it into the trusted label.
+#[test]
+fn no_shared_host_serves_a_set_whose_label_is_trusted_in_another_case() {
+    for labels in [&["self-hosted", "tru\u{17f}ted"][..], &["cf-8g", "TRU\u{17f}TED"]] {
+        assert_eq!(LabelSet::served(labels.iter().copied()), None, "{labels:?}");
+    }
+    // Another word with a long s is no trusted label.
+    assert_eq!(
+        LabelSet::served(["cf-2g", "tru\u{17f}\u{17f}"]).map(|set| set.key()),
+        Some("cf-2g,tru\u{17f}\u{17f}".to_string())
+    );
+    assert!(is_trusted_label("tru\u{17f}ted"));
+    assert!(is_trusted_label(" Trusted "));
+    assert!(!is_trusted_label("trusted-x"));
+    assert!(!is_trusted_label("tru\u{17f}\u{17f}"));
+    let wf = files(&[(
+        "deploy.yml",
+        "jobs:\n  a:\n    runs-on: [self-hosted, \"tru\u{17f}ted\"]\n  b:\n    runs-on: ${{ fromJSON(vars.CI_RUNNER_TRUSTED) }}\n  c:\n    runs-on: [cf-4g]\n",
+    )]);
+    assert_eq!(
+        keys(&self_hosted_with(
+            &wf,
+            &vars(&[("CI_RUNNER_TRUSTED", "[\"cf-8g\", \"TRU\u{17f}TED\"]")])
+        )),
+        ["cf-4g"]
+    );
+}
+
+// added: GitHub's own images name a platform with a version (`macos-latest`, `windows-2022`); a job asking for one
+// beside a label of ours is left to other Actions runners, as one asking for the bare platform is. A label that only
+// starts with the same letters is not a platform.
+#[test]
+fn a_platform_with_a_version_is_another_platform() {
+    for platform in [
+        "macos-latest",
+        "macos-14",
+        "macos-13-xlarge",
+        "MacOS-Latest",
+        "windows-latest",
+        "windows-2022",
+        "osx-arm64",
+        "x64-large",
+        "arm-v7",
+    ] {
+        assert_eq!(
+            LabelSet::served(["self-hosted", "cf-2g", platform]),
+            None,
+            "{platform}"
+        );
+    }
+    for ours in ["macosx", "armada", "x86ish", "windowsill", "cf-macos", "os-x"] {
+        assert!(
+            LabelSet::served(["self-hosted", "cf-2g", ours]).is_some(),
+            "{ours}"
+        );
+    }
+}
+
+#[test]
+fn cf_macos_gpu_is_a_host_label_that_asks_for_a_macos_machine_and_nothing_else_does() {
+    assert_eq!(MACOS_GPU_LABEL, "cf-macos-gpu");
+    assert!(is_host_label(MACOS_GPU_LABEL));
+    // GitHub matches without case, so any spelling asks for it; alone it names no size and is not served.
+    let set = LabelSet::served(["CF-6G", "Cf-MacOS-GPU"]).expect("served beside a size");
+    assert!(set.macos_gpu());
+    assert_eq!(set.host_labels().collect::<Vec<_>>(), ["cf-macos-gpu"]);
+    assert!(
+        LabelSet::served([MACOS_GPU_LABEL]).is_none(),
+        "a host label alone names no machine"
+    );
+    // Every other set stays a Linux job: a size, Docker, another host label, a near miss.
+    for labels in [
+        vec!["cf-6g"],
+        vec!["self-hosted"],
+        vec!["cf-docker"],
+        vec!["cf-4g", "cf-macos"],
+        vec!["cf-4g", "cf-macos-gpus"],
+        vec!["cf-4g", "cf-gpu"],
+    ] {
+        let set = LabelSet::served(&labels).expect("served");
+        assert!(!set.macos_gpu(), "{labels:?}");
+    }
+    // GitHub's own macOS labels stay another platform's; ours is no such label.
+    assert!(LabelSet::served(["cf-6g", "macos-gpu"]).is_none());
 }

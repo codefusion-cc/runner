@@ -11,6 +11,8 @@ cf-budget = { path = "../budget" }
 cf-guest-proto = { path = "../guest-proto" }
 cf-lifecycle = { path = "../lifecycle" }
 cf-vmhost = { path = "../vmhost" }
+cf-vmm-oci = { path = "../vmm-oci" }
+base64.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -18,11 +20,12 @@ cf-console-client = { path = "../console-client" }
 cf-ghapp = { path = "../ghapp" }
 cf-scaleset = { path = "../scaleset" }
 cf-secret = { path = "../secret" }
+cf-trusted = { path = "../trusted" }
 cf-workflows = { path = "../workflows" }
 rand = "0.9"
 sha2.workspace = true
 thiserror.workspace = true
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 tracing = "0.1"
 
@@ -33,8 +36,12 @@ cf-host-macos = { path = "../host-macos" }
 cf-host-linux = { path = "../host-linux" }
 
 [dev-dependencies]
+cf-secret = { path = "../secret", features = ["watch"] }
+cf-test-program = { path = "../test-program" }
 cf-fake-console = { path = "../fake-console" }
 cf-fake-github = { path = "../fake-github" }
+cf-harness = { path = "../harness" }
+cf-vmm = { path = "../vmm" }
 proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -1,4 +1,4 @@
-use cf_budget::{Battery, HostError, HostReading, Millis, Now, Pressure, Thermal};
+use cf_budget::{Battery, CPU_WINDOW, HostError, HostReading, Millis, Now, Pressure, Thermal};
 
 use crate::parse::{CpuTicks, Meminfo, Psi, Swap};
 
@@ -244,16 +244,57 @@ pub fn reading(at: Now, raw: &Raw) -> Result<HostReading, HostError> {
         on_battery: on_battery_of(&raw.supplies),
         disk_free_bytes: raw.disk_free_bytes,
         disk_reclaimable_bytes: 0,
+        cpu_busy_percent: None,
     })
+}
+
+/// How busy the cores were over the last [`CPU_WINDOW`], from counts of `/proc/stat` taken at each reading
+/// ([`HostReading::cpu_busy_percent`](cf_budget::HostReading::cpu_busy_percent)). Unknown until the counts span at
+/// least half the window, again after a gap in them longer than the window (the host did not read, or `/proc/stat`
+/// would not say), and whenever the newest count is missing.
+#[derive(Clone, Debug, Default)]
+pub struct CpuWindow {
+    counts: std::collections::VecDeque<(Millis, CpuTicks)>,
+}
+
+impl CpuWindow {
+    /// Takes the count read at `at` (`None` when Linux would not say) and answers the busy share over the window,
+    /// in whole percent rounded up.
+    pub fn see(&mut self, at: Millis, ticks: Option<CpuTicks>) -> Option<u32> {
+        while self
+            .counts
+            .front()
+            .is_some_and(|(then, _)| at.since(*then) > CPU_WINDOW || *then > at)
+        {
+            self.counts.pop_front();
+        }
+        let ticks = ticks?;
+        self.counts.push_back((at, ticks));
+        let (first, before) = *self.counts.front()?;
+        if at.since(first) < Millis(CPU_WINDOW.0 / 2) {
+            return None;
+        }
+        // In whole ticks, so an exact share stays itself: 7 of 100 is 7, where 7.000000000000001 rounded up was 8.
+        let (busy, all) = between(before, ticks)?;
+        let percent = (u128::from(busy) * 100).div_ceil(u128::from(all));
+        Some(u32::try_from(percent.min(100)).unwrap_or(100))
+    }
 }
 
 /// The share of the CPUs' time that was not idle between two counts of
 /// [`LinuxHost::cpu_ticks`](crate::LinuxHost::cpu_ticks), in percent; `None` when no time passed between them or a
 /// count went back (the host started again).
 pub fn cpu_percent(before: CpuTicks, now: CpuTicks) -> Option<f64> {
-    let busy = now.busy.checked_sub(before.busy)?;
-    let idle = now.idle.checked_sub(before.idle)?;
-    let all = busy.checked_add(idle).filter(|all| *all > 0)?;
+    let (busy, all) = between(before, now)?;
     #[allow(clippy::cast_precision_loss)]
     Some(busy as f64 / all as f64 * 100.0)
+}
+
+/// The busy ticks and all ticks between two counts; `None` when none passed or a count went back.
+fn between(before: CpuTicks, now: CpuTicks) -> Option<(u64, u64)> {
+    let busy = now.busy.checked_sub(before.busy)?;
+    let all = busy
+        .checked_add(now.idle.checked_sub(before.idle)?)
+        .filter(|all| *all > 0)?;
+    Some((busy, all))
 }

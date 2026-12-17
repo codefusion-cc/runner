@@ -61,6 +61,7 @@ fn a_laptop_under_pressure_reads_as_vm_stat_and_sysctl_show_it() {
             on_battery: false,
             disk_free_bytes: 1_893_123_923_968,
             disk_reclaimable_bytes: 0,
+            cpu_busy_percent: None,
         }
     );
 }

@@ -7,7 +7,7 @@ mod support;
 use cf_daemon::caches::WorkflowRun;
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
-use cf_daemon::{Claim, EventKind, Slots};
+use cf_daemon::{Capped, Claim, EventKind, Slots};
 use cf_vmhost::End;
 use support::world::{REPO_ID, SIZE, World};
 use support::*;
@@ -21,7 +21,9 @@ async fn job(w: &mut World) -> String {
 
 /// A Docker job on a machine of its own, started with a promise: its Actions runner's name.
 async fn docker_job(w: &mut World) -> String {
-    let ticket = w.m.reserve_docker(SIZE).expect("room for a Docker job");
+    let ticket =
+        w.m.reserve_capped(SIZE, Capped::Docker)
+            .expect("room for a Docker job");
     let Claim::Start(ticket) = w.m.claim(SIZE, Some(ticket)) else {
         panic!("the promise is claimed");
     };

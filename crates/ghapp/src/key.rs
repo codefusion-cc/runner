@@ -6,11 +6,13 @@ use cf_secret::Secret;
 use reqwest::Method;
 use serde::Deserialize;
 
+use crate::calls::{Call, Credential, Group};
 use crate::client::{DEFAULT_RUNNER_GROUP, Installation, PlainJit};
+use crate::clock::Clock;
 use crate::credentials::{AppCredentials, AppKey};
 use crate::error::Error;
 use crate::http::{Http, Response};
-use crate::jwt::{Clock, Signer};
+use crate::jwt::Signer;
 use crate::rest::{Installed, MAX_PAGES, Rest, decode, token_from};
 use crate::source::{Pending, TokenSource};
 
@@ -28,6 +30,10 @@ type TokenSlot = Arc<tokio::sync::Mutex<Option<CachedToken>>>;
 /// GitHub's time learned from its `Date` header), installation tokens with every permission of the App (cached until
 /// five minutes before they expire, one request at a time per installation), and the registration tokens and
 /// one-job Actions runners those make.
+///
+/// Only for a host that still holds the key while the console's scale set calls have not answered it yet (rollout
+/// step 3 of the console's `docs/RUNNERS.md`): the Runner deletes the key once they did, and this goes with the last
+/// host that held one.
 pub struct KeyTokens {
     signer: Signer,
     rest: Rest,
@@ -67,14 +73,25 @@ impl KeyTokens {
         self.signer.token()
     }
 
-    /// A call authenticated as the App. A 401 whose `Date` header shows the machine's clock is off is tried once
-    /// more with a token signed by GitHub's time.
-    async fn as_app(&self, method: Method, path: &str) -> Result<Response, Error> {
+    /// A call in `group` authenticated as the App. A 401 whose `Date` header shows the machine's clock is off is tried
+    /// once more with a token signed by GitHub's time.
+    async fn as_app(&self, group: Group, method: Method, path: &str) -> Result<Response, Error> {
         let url = self.rest.url(path);
         let mut learned = false;
         loop {
             let jwt = self.jwt()?;
-            match self.rest.request(method.clone(), &url, &jwt, None, None).await {
+            match self
+                .rest
+                .request(
+                    Call::new(Credential::App, group),
+                    method.clone(),
+                    &url,
+                    &jwt,
+                    None,
+                    None,
+                )
+                .await
+            {
                 Err(Error::Status(s)) if s.status == 401 && !learned => {
                     learned = true;
                     match s.server_time {
@@ -106,7 +123,7 @@ impl KeyTokens {
             if pages == MAX_PAGES {
                 return Err(Rest::too_many_pages(first));
             }
-            let response = self.as_app(Method::GET, &page).await?;
+            let response = self.as_app(Group::Tokens, Method::GET, &page).await?;
             next = self.rest.next_page(&response);
             pages += 1;
             all.extend(decode::<Vec<Installation>>("installations", &response)?);
@@ -125,6 +142,7 @@ impl KeyTokens {
         }
         let response = self
             .as_app(
+                Group::Tokens,
                 Method::POST,
                 &format!("/app/installations/{installation}/access_tokens"),
             )
@@ -149,7 +167,7 @@ impl KeyTokens {
 
     async fn find_installation(&self, repo: &str) -> Result<i64, Error> {
         let response = self
-            .as_app(Method::GET, &format!("/repos/{repo}/installation"))
+            .as_app(Group::Tokens, Method::GET, &format!("/repos/{repo}/installation"))
             .await?;
         Ok(decode::<Installation>("repository installation", &response)?.id)
     }
@@ -162,12 +180,15 @@ impl KeyTokens {
         }
     }
 
-    async fn registration(&self, installation: i64, repo: &str) -> Result<Secret<String>, Error> {
+    /// A token that registers Actions runners with `repo`, which the scale set client of a host with the key trades
+    /// for the Actions service's own.
+    pub async fn registration_token(&self, installation: i64, repo: &str) -> Result<Secret<String>, Error> {
         let path = format!("/repos/{repo}/actions/runners/registration-token");
         let response = self
             .rest
             .as_installation(
                 self.installed(installation, repo),
+                Group::Runners,
                 Method::POST,
                 &path,
                 None,
@@ -203,6 +224,7 @@ impl KeyTokens {
         let response = once
             .as_installation(
                 self.installed(installation, repo),
+                Group::Runners,
                 Method::POST,
                 &path,
                 None,
@@ -236,10 +258,6 @@ impl TokenSource for KeyTokens {
 
     fn repo_installation<'a>(&'a self, repo: &'a str) -> Pending<'a, i64> {
         Box::pin(self.find_installation(repo))
-    }
-
-    fn registration_token<'a>(&'a self, installation: i64, repo: &'a str) -> Pending<'a, Secret<String>> {
-        Box::pin(self.registration(installation, repo))
     }
 
     fn generate_jit_config<'a>(

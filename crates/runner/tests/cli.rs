@@ -34,6 +34,7 @@ fn a_release_signed_by_a_key_that_is_not_the_trusted_one_is_refused() {
             kernel: &src.path().join("Image"),
             initramfs: &src.path().join("initramfs"),
             rootfs: None,
+            rootfs_kind: Default::default(),
             max_part: 100,
         },
         &SigningKey::from_bytes(&[9; 32]),
@@ -109,4 +110,33 @@ fn a_boot_proof_takes_no_time_that_no_clock_can_add() {
         assert!(text.contains("usage:"), "{timeout}: {text}");
         assert!(!text.contains("panicked"), "{timeout}: {text}");
     }
+}
+
+/// A vm-host is told of the job disks' folder once, and of nothing it does not know; both are refused before it
+/// reads a request.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_vm_host_takes_one_job_disk_dir_and_no_other_option() {
+    let state = tempfile::tempdir().unwrap();
+    let state = state.path().to_str().unwrap();
+    let (ok, text) = runner(&[
+        "vm",
+        "--state-dir",
+        state,
+        "--job-disk-dir",
+        "/Volumes/External/jobs",
+        "--job-disk-dir",
+        "/Volumes/Other/jobs",
+    ]);
+    assert!(!ok);
+    assert!(text.contains("--job-disk-dir is given twice"), "{text}");
+    let (ok, text) = runner(&[
+        "vm",
+        "--state-dir",
+        state,
+        "--job-disks",
+        "/Volumes/External/jobs",
+    ]);
+    assert!(!ok);
+    assert!(text.contains("usage:"), "{text}");
 }

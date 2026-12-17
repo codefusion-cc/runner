@@ -5,7 +5,8 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{RequestBuilder, StatusCode, Url};
 
-use crate::error::{Error, StatusError};
+use crate::calls::{Call, GithubCalls};
+use crate::error::{Error, RateBudget, StatusError};
 
 /// The largest response body that is read. GitHub's answers to these calls are a few kilobytes, a workflow file at
 /// most 512 KiB before its encoding; anything longer is refused instead of held in memory.
@@ -41,8 +42,15 @@ pub fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// The client every call goes through: a user agent, a connect timeout, a whole-request timeout, and redirects
-/// followed only to the same scheme, host and port, so no answer can send a request and its token elsewhere.
+/// What every client of GitHub has: a user agent and a connect timeout.
+fn builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("codefusion-runner/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+}
+
+/// The client every call goes through: a whole-request timeout, and redirects followed only to the same scheme, host
+/// and port, so no answer can send a request and its token elsewhere.
 fn client(timeout: Duration) -> reqwest::Client {
     let redirects = Policy::custom(|attempt| {
         let stays = attempt
@@ -55,10 +63,26 @@ fn client(timeout: Duration) -> reqwest::Client {
             attempt.stop()
         }
     });
-    reqwest::Client::builder()
-        .user_agent(concat!("codefusion-runner/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
+    builder()
         .timeout(timeout)
+        .redirect(redirects)
+        .build()
+        .expect("a client with these settings builds")
+}
+
+/// The client of a public release's files, which never carries a token: GitHub sends the address on to its storage,
+/// on another host, so redirects are followed to any HTTPS address. A file read too slowly (`read_timeout` without
+/// a byte) is dropped, however long it takes whole.
+pub(crate) fn file_client(read_timeout: Duration) -> reqwest::Client {
+    let redirects = Policy::custom(|attempt| {
+        if attempt.previous().len() <= MAX_REDIRECTS && is_safe_address(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    builder()
+        .read_timeout(read_timeout)
         .redirect(redirects)
         .build()
         .expect("a client with these settings builds")
@@ -118,16 +142,30 @@ pub struct Http {
     client: reqwest::Client,
     retry: RetryPolicy,
     max_body: usize,
+    calls: GithubCalls,
 }
 
 impl Http {
-    /// A client whose requests take at most `timeout` each (a single request may ask for longer: the long poll).
+    /// A client whose requests take at most `timeout` each (a single request may ask for longer: the long poll). Its
+    /// REST calls count into the process's [`GithubCalls::process`].
     pub fn new(timeout: Duration, retry: RetryPolicy) -> Http {
         Http {
             client: client(timeout),
             retry,
             max_body: MAX_BODY_BYTES,
+            calls: GithubCalls::process(),
         }
+    }
+
+    /// Counts its REST calls into `calls` instead.
+    pub fn counting_into(mut self, calls: GithubCalls) -> Http {
+        self.calls = calls;
+        self
+    }
+
+    /// Where its REST calls are counted.
+    pub fn calls(&self) -> &GithubCalls {
+        &self.calls
     }
 
     /// Reads at most this much of an answer instead of [`MAX_BODY_BYTES`].
@@ -151,21 +189,38 @@ impl Http {
     /// `Retry-After` are tried again after a wait with jitter (the header's wait when there is one); a status
     /// outside 2xx that is not retried comes back as [`Error::Status`]. A body that ends early is a
     /// [`Error::Transport`]; an address a token may not go to and a body over the limit are [`Error::Refused`].
+    /// Counts nothing: GitHub's REST calls go through [`Http::send_rest`].
     pub async fn send(&self, build: impl Fn(&reqwest::Client) -> RequestBuilder) -> Result<Response, Error> {
+        self.send_counted(None, build).await
+    }
+
+    /// [`Http::send`] for a call of GitHub's REST API, each try counted under `call` by its answer
+    /// ([`GithubCalls`]).
+    pub(crate) async fn send_rest(
+        &self,
+        call: Call,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> Result<Response, Error> {
+        self.send_counted(Some(call), build).await
+    }
+
+    async fn send_counted(
+        &self,
+        call: Option<Call>,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> Result<Response, Error> {
         let mut attempt = 0u32;
         loop {
             let result = self.once(build(&self.client)).await;
+            if let Some(call) = call {
+                self.calls.heard(call, &result);
+            }
             let error = match result {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             };
-            if attempt >= self.retry.retries || !error.is_transient() {
+            let Some(wait) = self.retry.wait_after(&error, attempt) else {
                 return Err(error);
-            }
-            let wait = match error.retry_after() {
-                Some(asked) if asked > self.retry.max_retry_after => return Err(error),
-                Some(asked) => asked,
-                None => backoff(self.retry.base, self.retry.cap, attempt),
             };
             tracing::debug!(attempt, ?wait, "trying a GitHub call again");
             tokio::time::sleep(wait).await;
@@ -226,27 +281,83 @@ impl Http {
         let text = String::from_utf8_lossy(&body[..body.len().min(512)])
             .trim()
             .to_string();
-        Err(Error::Status(StatusError {
+        Err(Error::Status(status_error(
             method,
             path,
-            status: status.as_u16(),
-            body: text,
-            retry_after: retry_after(&headers),
-            server_time: server_time(&headers),
-        }))
+            status.as_u16(),
+            text,
+            &headers,
+        )))
     }
 }
 
-/// The wait `Retry-After` asks for, in whole seconds. (GitHub sends seconds; a date is not read.)
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    headers
-        .get(RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
+/// An answer's refusal, with what its headers say of waits, GitHub's clock and its rate limit.
+pub(crate) fn status_error(
+    method: String,
+    path: String,
+    status: u16,
+    body: String,
+    headers: &HeaderMap,
+) -> StatusError {
+    let rate = rate_budget(headers);
+    StatusError {
+        method,
+        path,
+        status,
+        body,
+        retry_after: retry_after(headers, rate),
+        server_time: server_time(headers),
+        rate: rate.map(Box::new),
+    }
+}
+
+/// What an answer says of the rate limit its call counts against: `x-ratelimit-remaining`, `x-ratelimit-limit` and
+/// `x-ratelimit-reset`. None unless the calls left and the reset are both whole numbers that fit; a limit that is
+/// none is left out.
+pub fn rate_budget(headers: &HeaderMap) -> Option<RateBudget> {
+    Some(RateBudget {
+        remaining: header_number(headers, "x-ratelimit-remaining")?,
+        limit: header_number(headers, "x-ratelimit-limit"),
+        reset: i64::try_from(header_number(headers, "x-ratelimit-reset")?).ok()?,
+    })
+}
+
+/// A header that holds a whole number, read as one; none when it is missing or holds anything else.
+fn header_number(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok()
+}
+
+/// The wait an answer asks for: `Retry-After` in whole seconds (GitHub sends seconds; a date is not read), else, for
+/// a rate limit used up (`rate`, read from the same headers, with no call left), until its reset by the answer's own
+/// clock (`Date`), at least a second.
+fn retry_after(headers: &HeaderMap, rate: Option<RateBudget>) -> Option<Duration> {
+    if let Some(seconds) = header_number(headers, RETRY_AFTER.as_str()) {
+        return Some(Duration::from_secs(seconds));
+    }
+    let rate = rate.filter(|rate| rate.remaining == 0)?;
+    let now = server_time(headers).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
+    });
+    Some(Duration::from_secs(
+        u64::try_from(rate.reset.saturating_sub(now)).unwrap_or(0).max(1),
+    ))
+}
+
+impl RetryPolicy {
+    /// The wait before trying again after try `attempt` (from 0) failed with `error`, or `None` when the call ends
+    /// with it: no tries left, an error that another try does not mend, or a `Retry-After` over the longest wait.
+    pub(crate) fn wait_after(&self, error: &Error, attempt: u32) -> Option<Duration> {
+        if attempt >= self.retries || !error.is_transient() {
+            return None;
+        }
+        match error.retry_after() {
+            Some(asked) if asked > self.max_retry_after => None,
+            Some(asked) => Some(asked),
+            None => Some(backoff(self.base, self.cap, attempt)),
+        }
+    }
 }
 
 /// An exponential wait with jitter: between half and the whole of `base * 2^attempt`, at most `cap`.

@@ -2,7 +2,7 @@
 //! forever. No clock, no thread and no file here: [`crate::run`] feeds it and does what it says.
 
 use crate::state::{End, Ended, Stage};
-use cf_guest_proto::{GuestEnd, GuestMessage, OomEvent, PROTOCOL, StopReason, Summary, Usage};
+use cf_guest_proto::{GuestEnd, GuestMessage, OomEvent, PROTOCOL, Pressure, StopReason, Summary, Usage};
 use std::time::Duration;
 
 /// How long a vm-host waits at each stage.
@@ -28,6 +28,9 @@ pub struct Limits {
     pub publish: Duration,
     /// The most a job's machines write to the console log on the Mac; a machine that writes more is stopped.
     pub console_bytes: u64,
+    /// How often a container's writable layer is measured against the job's scratch size. Each look is a walk
+    /// of the layer's files by the engine.
+    pub layer_look: Duration,
 }
 
 impl Limits {
@@ -44,6 +47,7 @@ impl Limits {
             boots: 2,
             publish: Duration::from_secs(10),
             console_bytes: 16 << 20,
+            layer_look: Duration::from_secs(2),
         }
     }
 
@@ -83,6 +87,13 @@ pub enum Event {
     },
     /// The machines of this job wrote more to the console than [`Limits::console_bytes`].
     ConsoleFull,
+    /// A container's writable layer holds this many bytes now.
+    Layer(u64),
+    /// A container's writable layer holds more than the job's disk of this many bytes would.
+    DiskFull(u64),
+    /// The job's disk is no longer where it was made, for this reason: its volume went away. What the machine writes
+    /// fails from now on, so it is not waited for.
+    DiskGone(String),
     /// Time went by.
     Tick,
 }
@@ -111,7 +122,11 @@ pub enum Action {
     Finish,
 }
 
-const CONSOLE_FULL: &str = "the machine wrote more to its console than a job's log may hold";
+pub(crate) const CONSOLE_FULL: &str = "the machine wrote more to its console than a job's log may hold";
+
+fn disk_full(most: u64) -> String {
+    format!("the job wrote more than its disk of {} MiB holds", most >> 20)
+}
 
 /// One job's state machine. Times are since the vm-host started.
 #[derive(Debug)]
@@ -128,7 +143,13 @@ pub struct Machine {
     stop: Option<(StopReason, Duration)>,
     boot_ms: Option<u64>,
     usage: Option<Usage>,
+    /// The guest's CPU time at its last heartbeat, and when that came.
+    cpu_at: Option<(u64, Duration)>,
+    cpu_load: Option<u32>,
+    pressure_peak: Option<Pressure>,
     oom: Option<OomEvent>,
+    /// What a container's layer holds at the last look, and the most it held.
+    layer: Option<(u64, u64)>,
     end: Option<(End, Option<String>, Option<Summary>)>,
 }
 
@@ -146,7 +167,11 @@ impl Machine {
             stop: None,
             boot_ms: None,
             usage: None,
+            cpu_at: None,
+            cpu_load: None,
+            pressure_peak: None,
             oom: None,
+            layer: None,
             end: None,
         };
         (machine, vec![Action::Publish, Action::Boot])
@@ -170,6 +195,17 @@ impl Machine {
     /// What the job used at the guest's last heartbeat.
     pub fn usage(&self) -> Option<&Usage> {
         self.usage.as_ref()
+    }
+
+    /// The CPUs the job kept busy over the last [`Limits::publish`] or a little more, in hundredths of a CPU: 150 is
+    /// one and a half. `None` until the guest's heartbeats span that long.
+    pub fn cpu_load(&self) -> Option<u32> {
+        self.cpu_load
+    }
+
+    /// The worst of each stall the guest reported over the job.
+    pub fn pressure_peak(&self) -> Option<Pressure> {
+        self.pressure_peak
     }
 
     /// The first out-of-memory stop the guest reported.
@@ -249,8 +285,39 @@ impl Machine {
         }
     }
 
-    fn summary(&mut self, summary: Summary, now: Duration) -> Vec<Action> {
-        self.usage = Some(summary.usage);
+    /// Keeps what the job uses, the CPUs it kept busy and its worst stalls. The load is over at least
+    /// [`Limits::publish`], as long as each state file lasts and the kernel's own 10 s averages of the stalls: a
+    /// heartbeat's 2 s would show a burst or a pause as the whole picture.
+    fn heartbeat(&mut self, mut usage: Usage, now: Duration) {
+        // A container's guest sees no disk of its own: what it has on the host's is its layer.
+        if let Some((bytes, _)) = self.layer {
+            usage.disk_bytes = bytes;
+        }
+        match self.cpu_at {
+            // A fresh guest after a reboot counts its CPU time from zero again: a window starts there.
+            Some((before, _)) if usage.cpu_usec < before => self.cpu_at = Some((usage.cpu_usec, now)),
+            Some((before, at)) => {
+                let elapsed = now.saturating_sub(at);
+                if elapsed >= self.limits.publish && !elapsed.is_zero() {
+                    let used = u128::from(usage.cpu_usec - before);
+                    self.cpu_load = u32::try_from(used * 100 / elapsed.as_micros()).ok();
+                    self.cpu_at = Some((usage.cpu_usec, now));
+                }
+            }
+            None => self.cpu_at = Some((usage.cpu_usec, now)),
+        }
+        if let Some(pressure) = usage.pressure {
+            self.pressure_peak = Some(self.pressure_peak.map_or(pressure, |peak| peak.max(pressure)));
+        }
+        self.usage = Some(usage);
+    }
+
+    fn summary(&mut self, mut summary: Summary, now: Duration) -> Vec<Action> {
+        if let Some((bytes, peak)) = self.layer {
+            summary.usage.disk_bytes = bytes;
+            summary.disk_peak_bytes = summary.disk_peak_bytes.max(peak);
+        }
+        self.heartbeat(summary.usage, now);
         if self.oom.is_none() {
             self.oom = summary.oom.clone();
         }
@@ -339,6 +406,30 @@ impl Machine {
             (Stage::Done, Event::ConsoleFull) => self.kill(now),
             (Stage::Killing, Event::ConsoleFull) => Vec::new(),
 
+            (_, Event::Layer(bytes)) => {
+                let peak = self.layer.map_or(bytes, |(_, peak)| peak.max(bytes));
+                self.layer = Some((bytes, peak));
+                if let Some(usage) = &mut self.usage {
+                    usage.disk_bytes = bytes;
+                }
+                Vec::new()
+            }
+            (Stage::Booting, Event::DiskFull(most)) => self.give_up(End::BootFailed, disk_full(most), now),
+            (Stage::Running | Stage::Stopping, Event::DiskFull(most)) => {
+                self.give_up(End::Failed, disk_full(most), now)
+            }
+            (Stage::Done, Event::DiskFull(_)) => self.kill(now),
+            (Stage::Killing, Event::DiskFull(_)) => Vec::new(),
+            // Another boot would meet no disk either.
+            (Stage::Booting, Event::DiskGone(why)) => self.give_up(End::BootFailed, why, now),
+            // Under a stop the end is the stop's, as a full console's is.
+            (Stage::Running | Stage::Stopping, Event::DiskGone(why)) => {
+                let end = self.stop.map_or(End::Failed, |(reason, _)| End::of_stop(reason));
+                self.give_up(end, why, now)
+            }
+            (Stage::Done, Event::DiskGone(_)) => self.kill(now),
+            (Stage::Killing, Event::DiskGone(_)) => Vec::new(),
+
             (_, Event::Tick) => self.tick(now),
         }
     }
@@ -369,7 +460,7 @@ impl Machine {
             }
             GuestMessage::Ready { .. } => Vec::new(),
             GuestMessage::Heartbeat(usage) => {
-                self.usage = Some(usage);
+                self.heartbeat(usage, now);
                 if now.saturating_sub(self.published) >= self.limits.publish {
                     self.published = now;
                     vec![Action::Publish]
@@ -421,6 +512,13 @@ impl Machine {
                     .is_some_and(|ready| now.saturating_sub(ready) >= self.limits.deadline) =>
             {
                 self.stop(StopReason::Timeout, self.limits.deadline_grace, now)
+            }
+            // What the host reads of a running machine at a publish, how long its vCPUs waited for the host's CPUs,
+            // is read on time even while the guest is too starved or stuck to send a heartbeat: the budget holds
+            // machines past the CPUs by it, and a reading that stopped would read as no word.
+            Stage::Running if now.saturating_sub(self.published) >= self.limits.publish => {
+                self.published = now;
+                vec![Action::Publish]
             }
             Stage::Done if waited >= self.limits.done => self.kill(now),
             // A machine that does not obey a forced stop goes with this process.

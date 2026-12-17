@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use cf_secret::Secret;
 
+use crate::Pressure;
+
 /// What the host sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -66,6 +68,15 @@ pub struct Job {
     /// Docker job, its daemon's data.
     #[serde(default)]
     pub cache: bool,
+    /// On a host of the trusted class, its rules: the supervisor puts the gate in front of the Actions runner's Worker
+    /// (`cf_supervisor::gate`), which refuses every job they do not let run before any step of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<cf_trusted::Policy>,
+    /// The longest the job may run, in milliseconds from its workload's start, after which the guest ends it by
+    /// itself: past it the host, which would have stopped it and killed it by then, hangs or is gone. A machine
+    /// ends with its vm-host and gets none; a container, which an engine keeps, does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_by_ms: Option<u64>,
 }
 
 /// A job's limits, enforced by the guest kernel on the job's control group.
@@ -230,6 +241,20 @@ pub struct Usage {
     pub disk_bytes: u64,
     /// Processes and threads of the job.
     pub pids: u32,
+    /// The part of `memory_bytes` that is file-backed, `file` of the cgroup's `memory.stat`: page cache, which the
+    /// kernel takes back before it stalls the job, and `shmem` (tmpfs and shared memory), which it cannot.
+    #[serde(default)]
+    pub memory_file_bytes: u64,
+    /// What the job stalled on; `None` from a kernel without pressure stall information.
+    #[serde(default)]
+    pub pressure: Option<Pressure>,
+    /// The most memory the job held without the page cache the kernel can drop, from the start up to this reading:
+    /// `memory.current` less `active_file` and `inactive_file` of `memory.stat` at each heartbeat
+    /// (`cf_supervisor::memory`). Shared memory and the kernel's own memory stay counted. Sampled, unlike
+    /// `memory_peak_bytes`: a spike that comes and goes between two heartbeats is missed. `None` when no reading had
+    /// both files, and from a guest before it.
+    #[serde(default)]
+    pub memory_peak_no_cache_bytes: Option<u64>,
 }
 
 /// One process stopped for memory, and who held the memory at that moment.

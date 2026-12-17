@@ -11,7 +11,7 @@ use cf_budget::{Size, Turn};
 use cf_daemon::names::job_name;
 use cf_daemon::test_run::{self, Admission, TestRun, Waited};
 use cf_daemon::testing::pass;
-use cf_daemon::{Claim, EndKind, EventKind, JobReport, Slots, job_event};
+use cf_daemon::{Capped, Claim, EndKind, EventKind, JobReport, Slots, job_event};
 use cf_guest_proto::Workload;
 use cf_vmhost::End;
 use serde_json::{Value, json};
@@ -274,6 +274,9 @@ async fn an_urgent_test_run_goes_before_a_ci_job_that_waited_longer() {
             urgent: false,
             repo: "org/other".into(),
             refusable: false,
+            first: false,
+            macos: false,
+            pool: false,
         },
     ) else {
         panic!("the CI job got room");
@@ -540,7 +543,9 @@ async fn a_run_takes_room_only_under_the_limits_of_a_mac_in_use() {
 #[tokio::test]
 async fn a_docker_run_past_the_macs_docker_jobs_is_busy() {
     let w = World::new(3);
-    let held = w.m.reserve_docker(Size::G2).expect("a Docker job's promise");
+    let held =
+        w.m.reserve_capped(Size::G2, Capped::Docker)
+            .expect("a Docker job's promise");
     let admission = test_run::admit(&*w.m, &run(json!({"docker": true})), None);
     assert_eq!(admission, Admission::Busy("docker-full".into()));
     assert_eq!(w.slots(), 1);
@@ -561,17 +566,18 @@ async fn a_docker_run_holds_its_docker_room_while_it_waits() {
         panic!("no place in line");
     };
     assert_eq!(
-        w.m.docker_room(),
+        w.m.capped_room(Capped::Docker),
         0,
         "a waiting Docker run left its Docker room to others"
     );
     assert_eq!(
-        w.m.reserve_docker(Size::G2).map_err(|refusal| refusal.0),
+        w.m.reserve_capped(Size::G2, Capped::Docker)
+            .map_err(|refusal| refusal.0),
         Err("docker-full".to_string())
     );
     // Given up, its room is everyone's again.
     w.m.withdraw(ticket);
-    assert_eq!(w.m.docker_room(), 1);
+    assert_eq!(w.m.capped_room(Capped::Docker), 1);
 }
 
 #[test]
@@ -626,12 +632,14 @@ async fn the_token_shows_in_no_debug_print_of_the_machines_request() {
         name: request.job.clone(),
         host: request.host.clone(),
         workload: request.workload.clone(),
-        limits: request.limits(),
+        limits: request.limits_in(false),
         env: request.env.clone(),
         oom_grace_ms: 0,
+        end_by_ms: None,
         blocked: Vec::new(),
         docker: false,
         cache: false,
+        trusted: None,
     };
     assert!(!format!("{message:?}").contains(run.token.expose().as_str()));
     // On the wire it is there, as before: the vm-host and the guest read it.
@@ -639,5 +647,25 @@ async fn the_token_shows_in_no_debug_print_of_the_machines_request() {
     assert!(
         wire.contains(&format!(r#"["CF_RUN_TOKEN","{}"]"#, run.token.expose())),
         "{wire}"
+    );
+}
+
+#[test]
+fn the_runs_address_and_time_stay_readable_in_the_log_tail_and_its_token_does_not() {
+    let run = run(json!({}));
+    let env = run.env(Duration::from_secs(3600));
+    let url = env[0].1.expose().clone();
+    assert!(url.ends_with(RUN), "{url}");
+    let held = cf_daemon::log_tail::Held::new(cf_daemon::log_tail::held_values());
+    // The address is the console's and the run's, which the Runner's own lines name too: removing its pieces would
+    // cut every console address and run in the answer, for a day.
+    let line = format!("a test run started run={RUN} console={CONSOLE}/agent/runners/runs timeout=2700");
+    assert_eq!(cf_daemon::log_tail::filter(&line, &held), line);
+    let token = format!("token={}", run.token.expose());
+    assert_eq!(cf_daemon::log_tail::filter(&token, &held), "token=[removed]");
+    let bare = format!("the token is {} here", run.token.expose());
+    assert_eq!(
+        cf_daemon::log_tail::filter(&bare, &held),
+        "the token is [removed] here"
     );
 }

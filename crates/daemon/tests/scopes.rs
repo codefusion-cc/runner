@@ -127,6 +127,9 @@ mod linux {
             deadline_s: 60,
             docker: false,
             cache: None,
+            trusted: None,
+            guest: Default::default(),
+            macos_store: None,
         })
         .expect("started");
         let found_at = state.join(FOUND);

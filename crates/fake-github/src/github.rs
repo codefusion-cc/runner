@@ -13,7 +13,7 @@ use crate::keys::test_key;
 /// How the fake behaves.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The App's client ID, the `iss` of its tokens.
+    /// The App's client ID, the `iss` of the tokens a host that holds the App's key signs.
     pub client_id: String,
     /// How long a long poll waits before it answers 202.
     pub poll_timeout: Duration,
@@ -173,7 +173,17 @@ pub struct Logged {
     pub max_capacity: Option<String>,
     /// The `lastMessageId` of polls.
     pub last_message_id: Option<String>,
+    /// Whether the request bore an admin token of the Actions service ([`FakeGithub::mint_admin_token`]) that
+    /// was good when it came.
+    pub admin: bool,
+    /// Whether the request said it came from the fake console ([`CONSOLE_MARK`]).
+    pub from_console: bool,
+    /// The `If-None-Match` header: the ETag of an answer the caller already has.
+    pub if_none_match: Option<String>,
 }
+
+/// The header the fake console sends with each of its own requests, so a test can tell them from the Runner's.
+pub const CONSOLE_MARK: &str = "x-cf-fake-console";
 
 /// A scale set as the service has it.
 #[derive(Debug, Clone)]
@@ -190,6 +200,10 @@ pub struct ScaleSetInfo {
     pub has_session: bool,
     /// Messages waiting in its queue.
     pub queued_messages: usize,
+    /// The capacity of its newest poll and of the one before, which GitHub hands jobs by the smaller of.
+    pub capacity: (Option<usize>, Option<usize>),
+    /// The jobs it was handed that it has not finished.
+    pub assigned: usize,
 }
 
 /// A scale set's job counts.
@@ -210,6 +224,8 @@ struct State {
     next: u32,
     /// The number the newest repository got.
     repo_ids: u64,
+    /// The length of the read tokens [`FakeGithub::mint_read_token`] makes; 0 for the short ones.
+    read_token_len: usize,
     repos: BTreeMap<String, Repo>,
     /// token -> expires_at (epoch seconds)
     installation_tokens: HashMap<String, i64>,
@@ -256,6 +272,9 @@ struct State {
     not_modified: usize,
     /// The runs of a pull request from a fork.
     forks: BTreeSet<i64>,
+    /// What every REST answer of an installation's says of its rate limit (`x-ratelimit-remaining`, `-limit` and
+    /// `-reset`, as written), when set ([`FakeGithub::set_rate_headers`]).
+    rate_headers: Option<[String; 3]>,
 }
 
 struct Inner {
@@ -339,13 +358,38 @@ impl State {
         Some((token, exp))
     }
 
+    /// A new admin token of the Actions service for `repo`: where the service is, the token, when it expires.
+    fn admin_token(&mut self, repo: String) -> (String, String, i64) {
+        let exp = self.now() + self.opts.admin_token_ttl.as_secs() as i64;
+        self.next += 1;
+        let payload = json!({"exp": exp, "n": self.next}).to_string();
+        let admin = format!(
+            "{}.{}.{}",
+            b64url(br#"{"alg":"RS256"}"#),
+            b64url(payload.as_bytes()),
+            "sig"
+        );
+        self.admin_tokens.insert(admin.clone(), (exp, repo));
+        let url = self
+            .service_at
+            .clone()
+            .unwrap_or_else(|| format!("{}/svc", self.base));
+        (url, admin, exp)
+    }
+
     fn scale_set(&mut self, id: i64) -> Option<&mut ScaleSet> {
         self.scale_sets.iter_mut().find(|s| s.id == id && !s.deleted)
     }
 
     fn offers_room(&self, repo: &str) -> bool {
+        self.offers_room_to(repo, &[])
+    }
+
+    /// [`State::offers_room`] of the scale sets a job of `labels` may be handed to.
+    fn offers_room_to(&self, repo: &str, labels: &[String]) -> bool {
         self.scale_sets.iter().any(|s| {
             s.repo == repo
+                && matches(&s.labels, labels)
                 && !s.deleted
                 && s.session.is_some()
                 && s.capacity
@@ -434,12 +478,11 @@ impl State {
         v
     }
 
-    /// A run's status as its REST view says it: `queued` while every job waits, `completed` once all ended,
-    /// `in_progress` between.
-    /// When a run last changed, as its REST view says: a time that moves whenever the status of one of its jobs
-    /// does. (GitHub's moves with more; what counts is that it moves with that.)
+    /// When a run last changed, as its REST view says: a time that moves with the run's own status, not with each
+    /// job's. GitHub's stays put while a run under way starts or ends one of its jobs (run 42595725821: 09:45:03
+    /// while its jobs started until 09:46:12), so a reader cannot tell from it that the jobs changed.
     fn run_updated(&self, run_id: i64, created: i64) -> i64 {
-        let digest = sha_of(&self.run_states(run_id).join(","));
+        let digest = sha_of(self.run_status(run_id));
         created + 1 + i64::from_str_radix(&digest[..5], 16).unwrap_or(0)
     }
 
@@ -452,14 +495,17 @@ impl State {
             .collect()
     }
 
+    /// A run's status as its REST view says it: `completed` once all its jobs ended, `in_progress` while one runs,
+    /// and `queued` while none runs and one waits, also after others ended: GitHub's run 44852909274 read `queued`,
+    /// `updated_at` 01:55:00, while its jobs ran until 03:56 and three more were queued at 03:51.
     fn run_status(&self, run_id: i64) -> &'static str {
         let states = self.run_states(run_id);
-        if states.iter().all(|s| *s == "queued") {
-            "queued"
-        } else if states.iter().all(|s| *s == "completed") {
+        if states.iter().all(|s| *s == "completed") {
             "completed"
-        } else {
+        } else if states.contains(&"in_progress") {
             "in_progress"
+        } else {
+            "queued"
         }
     }
 
@@ -514,6 +560,7 @@ impl FakeGithub {
                 clock_offset: 0,
                 next: 0,
                 repo_ids: 0,
+                read_token_len: 0,
                 repos: BTreeMap::new(),
                 installation_tokens: HashMap::new(),
                 read_only: BTreeSet::new(),
@@ -543,6 +590,7 @@ impl FakeGithub {
                 assignments: 0,
                 not_modified: 0,
                 forks: BTreeSet::new(),
+                rate_headers: None,
             }),
             notify: Notify::new(),
         });
@@ -591,7 +639,7 @@ impl FakeGithub {
         );
     }
 
-    /// Makes a repository public or private; it keeps its number.
+    /// Makes a repository private or public, as its owner does in its settings.
     pub fn set_private(&self, full_name: &str, private: bool) {
         if let Some(repo) = self.lock().repos.get_mut(full_name) {
             repo.private = private;
@@ -676,6 +724,12 @@ impl FakeGithub {
             .map(|j| j.run_id)
     }
 
+    /// Makes each read token [`FakeGithub::mint_read_token`] makes from now on `len` characters long, as GitHub's
+    /// longer installation tokens are; 0 goes back to the short ones.
+    pub fn set_read_token_length(&self, len: usize) {
+        self.lock().read_token_len = len;
+    }
+
     /// Takes the fake down: every request is dropped unanswered and changes nothing, as for a client whose process
     /// died. Up again with `false`.
     pub fn set_down(&self, down: bool) {
@@ -699,7 +753,10 @@ impl FakeGithub {
     /// expires.
     pub fn mint_read_token(&self) -> (String, i64) {
         let mut st = self.lock();
-        let token = st.token("ghs");
+        let mut token = st.token("ghs");
+        while token.len() < st.read_token_len {
+            token.push('x');
+        }
         let exp = st.now() + st.opts.installation_token_ttl.as_secs() as i64;
         st.installation_tokens.insert(token.clone(), exp);
         st.read_only.insert(token.clone());
@@ -710,6 +767,26 @@ impl FakeGithub {
     /// for a repository the App lacks.
     pub fn mint_registration_token(&self, repo: &str) -> Option<(String, i64)> {
         self.lock().registration_token(repo)
+    }
+
+    /// The Actions service's address and an admin token for `repo`, with when it expires, as the console gets them with
+    /// a registration token of its own (`POST /actions/runner-registration`), made here without a request reaching
+    /// the fake; none for a repository the App lacks. The address is where [`FakeGithub::send_the_service_to`] sent
+    /// the service, if anywhere.
+    pub fn mint_admin_token(&self, repo: &str) -> Option<(String, String, i64)> {
+        let mut st = self.lock();
+        let repo = st.repos.keys().find(|r| r.eq_ignore_ascii_case(repo))?.clone();
+        Some(st.admin_token(repo))
+    }
+
+    /// An installation token with every permission of the console's App (Administration among them), made as the
+    /// console makes one with its key, with when it expires (no request reaches the fake).
+    pub fn mint_installation_token(&self) -> (String, i64) {
+        let mut st = self.lock();
+        let token = st.token("ghs");
+        let exp = st.now() + st.opts.installation_token_ttl.as_secs() as i64;
+        st.installation_tokens.insert(token.clone(), exp);
+        (token, exp)
     }
 
     /// An Actions runner for one job of `repo`, registered as the console registers one: its ID and configuration,
@@ -1034,8 +1111,8 @@ impl FakeGithub {
 
     /// Every scale set that exists.
     pub fn scale_sets(&self) -> Vec<ScaleSetInfo> {
-        self.lock()
-            .scale_sets
+        let st = self.lock();
+        st.scale_sets
             .iter()
             .filter(|s| !s.deleted)
             .map(|s| ScaleSetInfo {
@@ -1045,6 +1122,8 @@ impl FakeGithub {
                 labels: s.labels.clone(),
                 has_session: s.session.is_some(),
                 queued_messages: s.queue.len(),
+                capacity: (s.capacity, s.previous_capacity),
+                assigned: st.stats(s.id).assigned,
             })
             .collect()
     }
@@ -1052,6 +1131,11 @@ impl FakeGithub {
     /// The names of the Actions runners currently registered.
     pub fn runners(&self) -> Vec<String> {
         self.lock().runners.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// The ID of the Actions runner registered under this name now.
+    pub fn runner_id(&self, name: &str) -> Option<i64> {
+        self.lock().runners.iter().find(|r| r.name == name).map(|r| r.id)
     }
 
     /// The Actions runners currently registered outside any scale set, each with its repository and labels.
@@ -1075,20 +1159,36 @@ impl FakeGithub {
         self.lock().offers_room(repo)
     }
 
-    /// Whether this job waits in the queue while a scale set of its repository offers room
+    /// Whether this job waits in the queue while a scale set of its repository it may be handed to offers room
     /// ([`FakeGithub::offers_room`]): GitHub's next look hands it out.
     pub fn offers_room_for(&self, request_id: i64) -> bool {
         let st = self.lock();
         st.jobs
             .iter()
             .find(|j| j.request_id == request_id)
-            .is_some_and(|j| j.state == JobState::Available && st.offers_room(&j.repo))
+            .is_some_and(|j| j.state == JobState::Available && st.offers_room_to(&j.repo, &j.labels))
+    }
+
+    /// Whether a scale set of `repo` that a job of `labels` may be handed to offers room: GitHub hands such a job
+    /// out at once when it is queued. [`FakeGithub::offers_room`] may hold through another set's polls alone.
+    pub fn offers_room_to(&self, repo: &str, labels: &[&str]) -> bool {
+        let labels: Vec<String> = labels.iter().map(|label| label.to_lowercase()).collect();
+        self.lock().offers_room_to(repo, &labels)
     }
 
     /// How often a job was handed to a scale set: once per job, and once more for each take-back that was handed out
     /// again.
     pub fn assignments(&self) -> usize {
         self.lock().assignments
+    }
+
+    /// Every job: its request, its labels and its state.
+    pub fn jobs(&self) -> Vec<(i64, Vec<String>, JobState)> {
+        self.lock()
+            .jobs
+            .iter()
+            .map(|j| (j.request_id, j.labels.clone(), j.state.clone()))
+            .collect()
     }
 
     /// A job's state.
@@ -1111,6 +1211,13 @@ impl FakeGithub {
         {
             st.forks.insert(run);
         }
+    }
+
+    /// From now on every answer to a REST call of a repository or an installation (`/repos/...`, `/installation/...`)
+    /// says this of the installation's rate limit, as GitHub's do: `x-ratelimit-remaining`, `x-ratelimit-limit` and
+    /// `x-ratelimit-reset`, written as given (a test may send what is no number). `None` sends none, as before.
+    pub fn set_rate_headers(&self, headers: Option<[&str; 3]>) {
+        self.lock().rate_headers = headers.map(|h| h.map(str::to_string));
     }
 
     /// How many conditional requests were answered 304 Not Modified so far.
@@ -1137,13 +1244,22 @@ impl FakeGithub {
         let line = req.line();
         let hook = {
             let mut st = self.lock();
+            let authorization = req.header("authorization").map(String::from);
+            let admin = authorization
+                .as_deref()
+                .and_then(|a| a.strip_prefix("Bearer "))
+                .and_then(|token| st.admin_tokens.get(token))
+                .is_some_and(|(exp, _)| *exp > st.now());
             st.log.push(Logged {
                 line: line.clone(),
                 query: req.query.clone(),
-                authorization: req.header("authorization").map(String::from),
+                authorization,
                 body: String::from_utf8_lossy(&req.body).to_string(),
                 max_capacity: req.header("x-scalesetmaxcapacity").map(String::from),
                 last_message_id: req.query("lastMessageId").map(String::from),
+                admin,
+                from_console: req.header(CONSOLE_MARK).is_some(),
+                if_none_match: req.header("if-none-match").map(String::from),
             });
             st.hooks
                 .iter()
@@ -1177,6 +1293,7 @@ impl FakeGithub {
                 return st.faults[i].reply.clone();
             }
         }
+        let rest = req.path.starts_with("/repos/") || req.path.starts_with("/installation/");
         let reply = self.route(req).await;
         {
             let mut st = self.lock();
@@ -1185,8 +1302,20 @@ impl FakeGithub {
                 return Reply::Drop;
             }
         }
-        let date = http_date(self.lock().now());
-        reply.with_header("date", &date)
+        let (date, rate) = {
+            let st = self.lock();
+            (http_date(st.now()), st.rate_headers.clone())
+        };
+        let mut reply = reply.with_header("date", &date);
+        if let Some([remaining, limit, reset]) = rate
+            && rest
+        {
+            reply = reply
+                .with_header("x-ratelimit-remaining", &remaining)
+                .with_header("x-ratelimit-limit", &limit)
+                .with_header("x-ratelimit-reset", &reset);
+        }
+        reply
     }
 
     async fn route(&self, req: Request) -> Reply {
@@ -1207,6 +1336,16 @@ impl FakeGithub {
                     Reply::status_json(201, &json!({"token": token, "expires_at": rfc3339(exp)}))
                 })
             }
+            ("GET", ["repos", owner, repo, "installation"]) => {
+                let name = format!("{owner}/{repo}");
+                self.with_jwt(&req, |st| {
+                    if st.repos.contains_key(&name) {
+                        Reply::json(&json!({"id": 1}))
+                    } else {
+                        Reply::status_json(404, &json!({"message": "Not Found"}))
+                    }
+                })
+            }
             ("GET", ["installation", "repositories"]) => self.with_installation(&req, |st| {
                 let repos: Vec<Value> = st
                     .repos
@@ -1219,26 +1358,22 @@ impl FakeGithub {
                     .collect();
                 Reply::json(&json!({"total_count": repos.len(), "repositories": repos}))
             }),
-            ("GET", ["repos", owner, repo, "installation"]) => {
-                let name = format!("{owner}/{repo}");
-                self.with_jwt(&req, |st| {
-                    if st.repos.contains_key(&name) {
-                        Reply::json(&json!({"id": 1}))
-                    } else {
-                        Reply::status_json(404, &json!({"message": "Not Found"}))
-                    }
-                })
-            }
             ("GET", ["repos", owner, repo, "contents", ".github", "workflows"]) => {
                 let name = format!("{owner}/{repo}");
-                self.with_installation(&req, |st| match st.repos.get(&name) {
-                    Some(r) if !r.workflows.is_empty() => Reply::json(&Value::Array(
-                        r.workflows
-                            .iter()
-                            .map(|(file, content)| json!({"name": file, "type": "file", "sha": sha_of(content), "size": content.len()}))
-                            .collect(),
-                    )),
-                    _ => Reply::status_json(404, &json!({"message": "Not Found"})),
+                // With an ETag, and 304 to a request that names it, as GitHub does.
+                self.with_installation(&req, |st| {
+                    let listing = st.repos.get(&name).filter(|r| !r.workflows.is_empty()).map(|r| {
+                        Value::Array(
+                            r.workflows
+                                .iter()
+                                .map(|(file, content)| json!({"name": file, "type": "file", "sha": sha_of(content), "size": content.len()}))
+                                .collect(),
+                        )
+                    });
+                    match listing {
+                        Some(listing) => st.conditional(&req, &listing),
+                        None => Reply::status_json(404, &json!({"message": "Not Found"})),
+                    }
                 })
             }
             ("GET", ["repos", owner, repo, "git", "blobs", sha]) => {
@@ -1262,16 +1397,19 @@ impl FakeGithub {
             }
             ("GET", ["repos", owner, repo, "actions", "variables"]) => {
                 let name = format!("{owner}/{repo}");
-                self.with_installation(&req, |st| match st.repos.get(&name) {
-                    Some(r) => {
-                        let vars: Vec<Value> = r.variables.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
-                        Reply::json(&json!({"total_count": vars.len(), "variables": vars}))
+                self.with_installation(&req, |st| {
+                    let vars: Option<Vec<Value>> = st
+                        .repos
+                        .get(&name)
+                        .map(|r| r.variables.iter().map(|(k, v)| json!({"name": k, "value": v})).collect());
+                    match vars {
+                        Some(vars) => st.conditional(&req, &json!({"total_count": vars.len(), "variables": vars})),
+                        None => Reply::status_json(404, &json!({"message": "Not Found"})),
                     }
-                    None => Reply::status_json(404, &json!({"message": "Not Found"})),
                 })
             }
             ("GET", ["repos", _, _, "actions", "organization-variables"]) => {
-                self.with_installation(&req, |_| Reply::json(&json!({"total_count": 0, "variables": []})))
+                self.with_installation(&req, |st| st.conditional(&req, &json!({"total_count": 0, "variables": []})))
             }
             // The REST view of workflow runs and their jobs, newest first, one page; each answer carries an ETag, and a
             // request that names it in If-None-Match is answered 304 with no body, as GitHub does.
@@ -1474,20 +1612,7 @@ impl FakeGithub {
             Some((exp, repo)) if *exp > st.now() => repo.clone(),
             _ => return Reply::status_json(401, &json!({"message": "Bad credentials"})),
         };
-        let exp = st.now() + st.opts.admin_token_ttl.as_secs() as i64;
-        st.next += 1;
-        let payload = json!({"exp": exp, "n": st.next}).to_string();
-        let admin = format!(
-            "{}.{}.{}",
-            b64url(br#"{"alg":"RS256"}"#),
-            b64url(payload.as_bytes()),
-            "sig"
-        );
-        st.admin_tokens.insert(admin.clone(), (exp, repo));
-        let url = st
-            .service_at
-            .clone()
-            .unwrap_or_else(|| format!("{}/svc", st.base));
+        let (url, admin, _) = st.admin_token(repo);
         Reply::json(&json!({"url": url, "token": admin}))
     }
 
@@ -1917,7 +2042,9 @@ fn create_session(st: &mut State, id: i64, req: &Request) -> Reply {
     let now = st.now();
     let ttl = st.opts.session_token_ttl.as_secs() as i64;
     let token = st.token("mq");
-    let sid = st.token("sess");
+    // GitHub names sessions by GUID.
+    st.next += 1;
+    let sid = format!("5e55{:04x}-0000-4000-8000-{:012x}", st.next & 0xffff, st.next);
     let Some(set) = st.scale_set(id) else {
         return json_error(404, "RunnerScaleSetNotFoundException", "scale set not found");
     };

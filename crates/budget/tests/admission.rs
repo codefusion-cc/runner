@@ -195,7 +195,10 @@ fn every_bad_setting_is_refused_by_name() {
     );
     assert_eq!(
         bad(|s| s.disk_evict_bytes = s.disk_hold_bytes + 1),
-        SettingsError::DiskLimitsCrossed
+        SettingsError::DiskLimitsCrossed {
+            evict_bytes: 25 * GIB + 1,
+            hold_bytes: 25 * GIB
+        }
     );
     let durations: [fn(&mut Settings); 8] = [
         |s| s.idle_after = Millis::ZERO,
@@ -303,6 +306,18 @@ fn the_cap_is_met_exactly_and_missed_by_one_size() {
     assert!(matches!(budget.claim(now, Size::G6), Err(Refusal::Full { .. })));
     budget.claim(now, Size::G4).unwrap();
     assert!(matches!(budget.claim(now, Size::G2), Err(Refusal::Full { .. })));
+}
+
+#[test]
+fn room_offered_for_jobs_not_assigned_yet_counts_as_held() {
+    // 10 cores, 8 for CI: a cf-4g offered takes half the vCPUs, so two cf-2g or one larger machine fit beside it.
+    let budget = open(dedicated());
+    let now = secs(60);
+    assert_eq!(budget.free_beside(now, &[]), budget.free(now));
+    assert_eq!(budget.free_beside(now, &[Size::G4]), Free([2, 1, 1, 1]));
+    assert_eq!(budget.free_beside(now, &[Size::G4, Size::G4]), Free::default());
+    // Nothing is held by it: the budget grants what it did before.
+    assert_eq!(budget.free(now), Free([4, 2, 2, 1]));
 }
 
 #[test]

@@ -6,15 +6,17 @@ use super::net::Network;
 use super::sys::{self, context, say};
 use super::{cache as disk_cache, docker};
 use cf_guest_proto::{
-    CacheEnd, CacheFound, GuestEnd, GuestMessage, HostMessage, Job, OomEvent, Process as Used, StopReason,
-    Summary, Usage, Workload,
+    CacheEnd, CacheFound, GuestEnd, GuestMessage, HostMessage, Job, OomEvent, Pressure, Process as Used,
+    StopReason, Summary, Usage, Workload,
 };
 use cf_supervisor::cache::{self as plan, MOUNT};
 use cf_supervisor::disks::overlay_options;
 use cf_supervisor::environment::{find_user, groups_of, workload_environment};
+use cf_supervisor::gate::{self, GateConfig};
+use cf_supervisor::memory;
 use cf_supervisor::oom::{self, Kill};
 use cf_supervisor::outcome::{REPORT_BYTES, workload_end};
-use cf_supervisor::processes::{Process, Table, parse_stat};
+use cf_supervisor::processes::{Process, Table, Tree, parse_stat};
 use cf_supervisor::tell::{self, JobFacts};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -138,18 +140,45 @@ pub(super) fn image_tool(argv: &[String]) -> Result<std::process::ExitStatus, St
 }
 
 fn usage() -> Usage {
-    let cpu = fs::read_to_string(format!("{CGROUP}/cpu.stat")).unwrap_or_default();
+    usage_of(CGROUP, Some(SCRATCH))
+}
+
+/// What the job in this control group uses, its disk the file system at `disk` where it has one of its own. Its
+/// `memory_peak_no_cache_bytes` is this one reading's; a [`Watch`] keeps the peak over the job's.
+pub(super) fn usage_of(cgroup: &str, disk: Option<&str>) -> Usage {
+    let cpu = fs::read_to_string(format!("{cgroup}/cpu.stat")).unwrap_or_default();
+    let current = sys::read_number(format!("{cgroup}/memory.current"));
+    let stat = fs::read_to_string(format!("{cgroup}/memory.stat")).ok();
     Usage {
-        memory_bytes: sys::number(format!("{CGROUP}/memory.current")),
-        memory_peak_bytes: sys::number(format!("{CGROUP}/memory.peak")),
+        memory_bytes: current.unwrap_or(0),
+        memory_peak_bytes: sys::number(format!("{cgroup}/memory.peak")),
         cpu_usec: cpu
             .lines()
             .find_map(|line| line.strip_prefix("usage_usec "))
             .and_then(|text| text.trim().parse().ok())
             .unwrap_or(0),
-        disk_bytes: sys::disk_used(SCRATCH),
-        pids: sys::number(format!("{CGROUP}/pids.current")) as u32,
+        disk_bytes: disk.map_or(0, sys::disk_used),
+        pids: sys::number(format!("{cgroup}/pids.current")) as u32,
+        memory_file_bytes: stat
+            .as_deref()
+            .and_then(|stat| memory::stat_value(stat, "file"))
+            .unwrap_or(0),
+        pressure: pressure(cgroup),
+        memory_peak_no_cache_bytes: current
+            .zip(stat)
+            .and_then(|(current, stat)| memory::without_cache(current, &stat)),
     }
+}
+
+/// What the job's cgroup stalled on, from its pressure files; `None` when the kernel keeps no such account.
+fn pressure(cgroup: &str) -> Option<Pressure> {
+    let read =
+        |name: &str| cf_guest_proto::psi(&fs::read_to_string(format!("{cgroup}/{name}.pressure")).ok()?);
+    Some(Pressure {
+        memory: read("memory")?,
+        cpu: read("cpu")?,
+        io: read("io")?,
+    })
 }
 
 fn limits(job: &Job) -> Result<(), String> {
@@ -224,7 +253,12 @@ fn job_gone(longest: Duration) -> bool {
 }
 
 fn share(name: &str, text: &str, mode: u32) -> Result<(), String> {
-    let path = format!("{SHARED}/{name}");
+    share_in(SHARED, name, text, mode)
+}
+
+/// Puts a file in the folder the workload sees at `/run/codefusion`, whole or not at all.
+pub(super) fn share_in(folder: &str, name: &str, text: &str, mode: u32) -> Result<(), String> {
+    let path = format!("{folder}/{name}");
     let temporary = format!("{path}.new");
     context(
         &path,
@@ -232,6 +266,65 @@ fn share(name: &str, text: &str, mode: u32) -> Result<(), String> {
             .and_then(|()| fs::set_permissions(&temporary, fs::Permissions::from_mode(mode)))
             .and_then(|()| fs::rename(&temporary, &path)),
     )
+}
+
+/// Puts the gate (`cf_supervisor::gate`) in the place of the image's Worker, so the listener of a trusted job
+/// starts the gate with the job's message, and the gate starts the Worker only for a job its rules accept.
+fn install_gate(home: &str, policy: &cf_trusted::Policy) -> Result<(), String> {
+    let bin = format!("{ROOT}{home}/bin");
+    let worker = format!("{bin}/Runner.Worker");
+    let kind = context(&worker, fs::symlink_metadata(&worker))?.file_type();
+    if !kind.is_file() {
+        return Err(format!("{worker} is not the image's Worker but a {kind:?}"));
+    }
+    context(
+        &worker,
+        fs::rename(&worker, format!("{bin}/{}", gate::REAL_WORKER)),
+    )?;
+    context(
+        &worker,
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&worker)
+            .and_then(|mut file| {
+                file.write_all(b"#!/bin/sh\nexec /run/codefusion/supervisor worker-gate \"$@\"\n")
+            })
+            .and_then(|()| fs::set_permissions(&worker, fs::Permissions::from_mode(0o755))),
+    )?;
+    // A verdict the image came with is not this job's.
+    let _ = fs::remove_file(format!("{ROOT}{home}/{}", gate::VERDICT));
+    let config = GateConfig {
+        policy: policy.clone(),
+        worker: format!("{home}/bin/{}", gate::REAL_WORKER),
+        verdict: format!("{home}/{}", gate::VERDICT),
+    };
+    share(
+        gate::CONFIG,
+        &serde_json::to_string(&config).map_err(|error| error.to_string())?,
+        0o644,
+    )
+}
+
+/// What the gate said of the job, read without following a link the job may have put in its place.
+fn read_verdict(path: &str) -> String {
+    let mut bytes = Vec::new();
+    let read = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|file| {
+            if file.metadata()?.file_type().is_file() {
+                file.take(gate::VERDICT_MAX as u64).read_to_end(&mut bytes)
+            } else {
+                Err(std::io::Error::other("not a file"))
+            }
+        });
+    match read {
+        Ok(_) => gate::read_back(&String::from_utf8_lossy(&bytes)),
+        Err(error) => format!("no verdict ({error}): the Actions runner started no Worker"),
+    }
 }
 
 /// Runs a job to its end.
@@ -244,6 +337,12 @@ pub fn run(
 ) -> Result<Summary, Failure> {
     let disks = |error| ("disks", error);
     let began = sys::uptime_ms();
+    if job.trusted.is_some() && (job.docker || !matches!(job.workload, Workload::ActionsRunner { .. })) {
+        return Err((
+            "container",
+            "a trusted job runs GitHub's Actions runner only, without Docker".into(),
+        ));
+    }
     if !job.docker {
         // What only a Docker job loads goes at once: the machine's memory is the job's.
         let _ = fs::remove_dir_all(docker::MODULE_DIR);
@@ -278,10 +377,14 @@ pub fn run(
         .map_err(|error| ("network", error))?;
     let [a, b, c, d] = network.address;
     say(&format!(
-        "network up in {} ms after {} DHCP questions, address {a}.{b}.{c}.{d}",
+        "network up in {} ms after {} DHCP questions, address {a}.{b}.{c}.{d} and MTU {}",
         network.took.as_millis(),
-        network.questions
+        network.questions,
+        network.mtu
     ));
+    if let Some(refused) = &network.mtu_refused {
+        say(refused);
+    }
 
     let container = |error| ("container", error);
     let name = host_name(&job);
@@ -378,13 +481,28 @@ pub fn run(
             }
         }
     }
-    let argv = match &job.workload {
-        Workload::ActionsRunner { jit_config } => vec![
+    let verdict = job
+        .trusted
+        .as_ref()
+        .map(|_| format!("{ROOT}{home}/{}", gate::VERDICT));
+    let argv = match (&job.workload, &job.trusted) {
+        (Workload::ActionsRunner { jit_config }, None) => vec![
             format!("{home}/run.sh"),
             "--jitconfig".to_string(),
             jit_config.expose().to_string(),
         ],
-        Workload::Command { argv } => argv.clone(),
+        // The listener itself, not `run.sh`: an update it took would be started by `run.sh`, past the gate, and
+        // without it the update ends the job instead.
+        (Workload::ActionsRunner { jit_config }, Some(policy)) => {
+            install_gate(&home, policy).map_err(container)?;
+            vec![
+                format!("{home}/bin/Runner.Listener"),
+                "run".to_string(),
+                "--jitconfig".to_string(),
+                jit_config.expose().to_string(),
+            ]
+        }
+        (Workload::Command { argv }, _) => argv.clone(),
     };
     let spec = Spec {
         root: ROOT.into(),
@@ -432,30 +550,27 @@ pub fn run(
         network.took.as_millis()
     ));
 
-    // SAFETY: sysconf takes no pointers.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-    let mut watch = Watch {
-        job: &job,
+    let mut watch = Watch::new(
+        &job,
         host,
-        launcher,
-        started: Instant::now(),
+        Sandbox {
+            tree: Tree::launcher(launcher),
+            cgroup: CGROUP,
+            shared: SHARED,
+            disk: Some(SCRATCH),
+            kill: kill_job,
+            gone: sys::power_off,
+        },
         kernel_log,
-        log: oom::Log::new(page),
-        previous: Table::new([]),
-        oom: None,
-        count: oom::Count::default(),
-        own_limit: oom::OwnLimit::default(),
-        step: None,
-        stop: None,
-        killed: false,
-        disk_peak: 0,
-        heartbeat: Instant::now(),
-    };
+    );
     let ended = watch.until_the_end(events);
     // A process the kernel stopped in the job's last half second, which a workload that died of it ends with, was
     // not looked for yet.
     watch.last_look();
-    let summary_usage = usage();
+    if let Some(path) = &verdict {
+        say(&format!("trusted gate: {}", read_verdict(path)));
+    }
+    let summary_usage = watch.at_the_end(usage());
     // A Docker job's cache is kept only when its daemon wrote down its state and stopped by itself, before the rest
     // goes. One the host stopped is never kept and its end must reach the host within the stop's slack, so nothing
     // waits for it. A daemon that never started (the image lacks a tool) says nothing of the cache: a cache is
@@ -512,8 +627,20 @@ fn launch(spec: &Spec, sender: Sender<Event>) -> Result<(u32, std::os::fd::Owned
     // While the end the launcher got is open here too, the pipe never ends.
     drop(status_write);
     let launcher = child.id();
+    forward_output(output_read);
     std::thread::spawn(move || {
-        let mut output = File::from(output_read);
+        if let Ok(status) = child.wait() {
+            let _ = sender.send(Event::Ended(status));
+        }
+    });
+    Ok((launcher, status_read))
+}
+
+/// Copies what the workload writes to the console, up to [`OUTPUT_CAP`]; the rest is read and dropped, so the
+/// workload never waits on a full pipe.
+pub(super) fn forward_output(output: std::os::fd::OwnedFd) {
+    std::thread::spawn(move || {
+        let mut output = File::from(output);
         let (mut buffer, mut written) = (vec![0u8; 65536], 0usize);
         while let Ok(read @ 1..) = output.read(&mut buffer) {
             if written < OUTPUT_CAP {
@@ -525,12 +652,6 @@ fn launch(spec: &Spec, sender: Sender<Event>) -> Result<(u32, std::os::fd::Owned
             }
         }
     });
-    std::thread::spawn(move || {
-        if let Ok(status) = child.wait() {
-            let _ = sender.send(Event::Ended(status));
-        }
-    });
-    Ok((launcher, status_read))
 }
 
 fn processes() -> Table {
@@ -551,43 +672,86 @@ fn processes() -> Table {
     )
 }
 
-struct Watch<'a> {
+/// Where a job runs, as the watch over it needs to know: in a machine's container or in an engine's.
+pub(super) struct Sandbox {
+    /// The job's processes.
+    pub tree: Tree,
+    /// The control group the job's limits and accounts are in.
+    pub cgroup: &'static str,
+    /// The folder the workload sees at `/run/codefusion`.
+    pub shared: &'static str,
+    /// The job's own file system, when it has one.
+    pub disk: Option<&'static str>,
+    /// Stops every process of the job at once.
+    pub kill: fn(),
+    /// What is left to do when nobody is there to tell how the job ends: end everything.
+    pub gone: fn() -> !,
+}
+
+pub(super) struct Watch<'a> {
     job: &'a Job,
     host: &'a Host,
-    launcher: u32,
-    started: Instant,
+    sandbox: Sandbox,
+    pub started: Instant,
     kernel_log: Option<File>,
     log: oom::Log,
     /// The processes at the last look, where one the kernel has since stopped is still found.
     previous: Table,
-    oom: Option<OomEvent>,
+    pub oom: Option<OomEvent>,
     /// The stops the kernel counted for the job against those its log named.
     count: oom::Count,
     /// A Docker job's stops that are its containers' own, apart from the job's.
     own_limit: oom::OwnLimit,
     /// The step whose processes go when its time to fail by itself is over.
     step: Option<(Instant, Process)>,
-    stop: Option<(StopReason, Instant)>,
+    pub stop: Option<(StopReason, Instant)>,
     killed: bool,
-    disk_peak: u64,
+    pub disk_peak: u64,
+    /// The most the job held without its droppable page cache, over the readings so far.
+    no_cache_peak: memory::Peak,
     heartbeat: Instant,
 }
 
-impl Watch<'_> {
-    fn until_the_end(&mut self, events: &Receiver<Event>) -> std::process::ExitStatus {
+impl<'a> Watch<'a> {
+    /// The watch of a job that has just started in `sandbox`.
+    pub fn new(job: &'a Job, host: &'a Host, sandbox: Sandbox, kernel_log: Option<File>) -> Self {
+        // SAFETY: sysconf takes no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        Self {
+            job,
+            host,
+            sandbox,
+            started: Instant::now(),
+            kernel_log,
+            log: oom::Log::new(page),
+            previous: Table::new([]),
+            oom: None,
+            count: oom::Count::default(),
+            own_limit: oom::OwnLimit::default(),
+            step: None,
+            stop: None,
+            killed: false,
+            disk_peak: 0,
+            no_cache_peak: memory::Peak::default(),
+            heartbeat: Instant::now(),
+        }
+    }
+
+    pub fn until_the_end(&mut self, events: &Receiver<Event>) -> std::process::ExitStatus {
         let mut looked = Instant::now();
         loop {
             match events.recv_timeout(TICK.saturating_sub(looked.elapsed())) {
                 Ok(Event::Ended(status)) => return status,
-                Ok(Event::Host(HostMessage::Stop(stop))) => {
-                    self.stop(stop.reason, Duration::from_millis(stop.grace_ms))
+                Ok(Event::Host(message)) => {
+                    if let HostMessage::Stop(stop) = *message {
+                        self.stop(stop.reason, Duration::from_millis(stop.grace_ms));
+                    }
                 }
-                Ok(Event::Host(HostMessage::Start(_))) => {}
                 Ok(Event::HostGone) | Err(RecvTimeoutError::Disconnected) => {
                     // Nobody is left to tell how the job ends, and nothing of it may outlive its host.
                     say("the host is gone");
-                    kill_job();
-                    sys::power_off();
+                    (self.sandbox.kill)();
+                    (self.sandbox.gone)();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -605,20 +769,30 @@ impl Watch<'_> {
             return;
         }
         self.stop = Some((reason, deadline));
-        let _ = share(
+        let _ = share_in(
+            self.sandbox.shared,
             "stop.json",
             &serde_json::to_string(&reason).unwrap_or_default(),
             0o644,
         );
         say(&tell::stopped(reason, &self.job.host));
-        if let Some(workload) = processes().workload(self.launcher) {
+        if let Some(workload) = processes().workload(self.sandbox.tree) {
             sys::kill(workload.pid, libc::SIGTERM);
+        }
+    }
+
+    /// The usage a summary reports, read after the workload ended, when its own memory is already free: its peak
+    /// without page cache is the heartbeats' readings', never this late one.
+    pub fn at_the_end(&self, usage: Usage) -> Usage {
+        Usage {
+            memory_peak_no_cache_bytes: self.no_cache_peak.get(),
+            ..usage
         }
     }
 
     /// The look the job's end cuts short: what the kernel stopped since the last one, believing its counter at
     /// once, since there is no later look to confirm it.
-    fn last_look(&mut self) {
+    pub fn last_look(&mut self) {
         let table = processes();
         for kill in self.kernel_kills(true) {
             self.out_of_memory(kill, &table);
@@ -644,12 +818,13 @@ impl Watch<'_> {
         }
         if !self.killed && self.stop.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
             self.killed = true;
-            kill_job();
+            (self.sandbox.kill)();
         }
         if self.heartbeat.elapsed() >= HEARTBEAT {
             self.heartbeat = Instant::now();
-            let usage = usage();
+            let mut usage = usage_of(self.sandbox.cgroup, self.sandbox.disk);
             self.disk_peak = self.disk_peak.max(usage.disk_bytes);
+            usage.memory_peak_no_cache_bytes = self.no_cache_peak.see(usage.memory_peak_no_cache_bytes);
             self.host.send(&GuestMessage::Heartbeat(usage));
         }
         self.previous = table;
@@ -663,12 +838,13 @@ impl Watch<'_> {
             let reader = &mut self.log;
             oom::read_records(log, |message| kills.extend(reader.line(message)));
         }
+        let cgroup = self.sandbox.cgroup;
         let mut counted =
-            oom::kills_in_events(&fs::read_to_string(format!("{CGROUP}/memory.events")).unwrap_or_default());
+            oom::kills_in_events(&fs::read_to_string(format!("{cgroup}/memory.events")).unwrap_or_default());
         if self.job.docker {
             // The job's limits are set on the job's group and on its container's; a container of the daemon's
             // that reached a limit of its own reached neither.
-            let reached: u64 = [CGROUP.to_string(), format!("{CGROUP}/run")]
+            let reached: u64 = [cgroup.to_string(), format!("{cgroup}/run")]
                 .iter()
                 .map(|group| {
                     oom::limit_reached(
@@ -696,17 +872,19 @@ impl Watch<'_> {
     }
 
     fn out_of_memory(&mut self, kill: Kill, table: &Table) {
-        say(&format!(
-            "out of memory: the kernel stopped {} (process {})",
-            kill.process.name, kill.process.pid
-        ));
+        // A kill only the control group's counter told of has no process number.
+        let which = match kill.process.pid {
+            0 => kill.process.name.clone(),
+            pid => format!("{} (process {pid})", kill.process.name),
+        };
+        say(&format!("out of memory: the kernel stopped {which}"));
         if self.step.is_none() {
             let step = self
                 .previous
-                .step_of(kill.process.pid, self.launcher)
-                .or_else(|| table.step_of(kill.process.pid, self.launcher))
+                .step_of(kill.process.pid, self.sandbox.tree)
+                .or_else(|| table.step_of(kill.process.pid, self.sandbox.tree))
                 // A process that lived and died between two looks is in neither table.
-                .or_else(|| table.only_step(self.launcher));
+                .or_else(|| table.only_step(self.sandbox.tree));
             if step.is_none() {
                 say("no step to stop for it: its process is gone and no single step runs");
             }
@@ -723,7 +901,8 @@ impl Watch<'_> {
                 limit_bytes: self.job.limits.memory_bytes,
                 largest: kill.largest,
             };
-            let _ = share(
+            let _ = share_in(
+                self.sandbox.shared,
                 "oom.json",
                 &serde_json::to_string(&event).unwrap_or_default(),
                 0o644,

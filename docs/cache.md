@@ -8,6 +8,8 @@ can, ext4 cannot) keeps none either.
 
 ## What a job gets
 
+- Only Linux virtual machines on untrusted hosts can attach cache disks. Trusted jobs, macOS guests and containers
+  get none.
 - Only a private repository's jobs get a cache, and only when GitHub named its number and default branch
   (`cf_daemon::caches::CacheRepo::of`). A public repository's get none: anyone may open a pull request there, and
   the Runner gives a machine its disk at boot, before GitHub says which job it runs, so it cannot tell a pull request

@@ -1,5 +1,5 @@
-//! GitHub through the console (protocol 1, `/agent/runners/github/{read,registration,jit}`): the console holds the
-//! Runners App's key and hands a machine the tokens it needs, each with how long it lasts. The console answers 403
+//! GitHub through the console (protocol 1, `/agent/runners/github/{read,jit}`): the console holds the Runners App's
+//! key and hands a machine the tokens it needs, each with how long it lasts. The console answers 403
 //! with the code `broker_off` ([`Error::GithubOff`]) while the owner has not turned GitHub tokens on for the machine;
 //! any other 403 is a refusal of the call itself ([`Error::Refused`]).
 
@@ -22,12 +22,11 @@ pub const LABEL_MAX: usize = 100;
 pub const JIT_NAME_MAX: usize = 64;
 /// The most installations one read answer may list; more is not the console's.
 pub const READ_INSTALLATIONS_MAX: usize = 1000;
-/// The longest token taken from the console.
+/// The longest token taken from the console, and the longest refused one a read names (`githubReadSchema`). GitHub
+/// documents no fixed length, and its installation tokens grew past 255 characters.
 pub const TOKEN_MAX: usize = 4096;
 /// The most refused tokens one read names (`githubReadSchema`).
 pub const REFUSED_MAX: usize = 20;
-/// The longest refused token a read names (`githubReadSchema`); a longer one is not the console's to replace.
-pub const REFUSED_TOKEN_MAX: usize = 255;
 /// A token given with less than this left is not taken: it would end before a call made with it does.
 pub const MIN_TOKEN_LIFE: Duration = Duration::from_secs(120);
 /// The longest a token is held for, whatever the console says: GitHub's tokens last an hour.
@@ -108,7 +107,7 @@ pub fn is_runner_of(machine: &str, name: &str) -> bool {
 }
 
 /// A token as the console sends it: non-empty, at most [`TOKEN_MAX`], visible ASCII only (it becomes a header).
-fn token_of(what: &str, token: String) -> Result<Secret<String>, Error> {
+pub(crate) fn token_of(what: &str, token: String) -> Result<Secret<String>, Error> {
     if token.is_empty() || token.len() > TOKEN_MAX || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(Error::Protocol(format!("{what}: not a token")));
     }
@@ -128,7 +127,7 @@ fn life_of(what: &str, seconds: u64) -> Result<Duration, Error> {
     Ok(life.min(MAX_TOKEN_LIFE))
 }
 
-fn refuse(why: &str) -> Error {
+pub(crate) fn refuse(why: &str) -> Error {
     Error::Protocol(why.to_string())
 }
 
@@ -136,7 +135,7 @@ impl Client {
     /// `github/read`: per installation of the console's Runners App, a token that only reads (runners, Actions runs,
     /// variables, contents). `refused` names tokens of the console's that GitHub refused (401): the console hands out
     /// none of them again, makes a new one in its place and revokes it. At most [`REFUSED_MAX`] are named, the last
-    /// ones of `refused`, and none over [`REFUSED_TOKEN_MAX`], which the console would refuse the whole call for.
+    /// ones of `refused`, and none over [`TOKEN_MAX`], which the console would refuse the whole call for.
     /// Tried again on a dropped connection, a 429 or a 5xx, as the client's [`cf_ghapp::Http`] says.
     /// [`Error::GithubOff`] is the console's switch for this machine being off.
     pub async fn github_read(&self, refused: &[Secret<String>]) -> Result<Vec<InstallationToken>, Error> {
@@ -156,7 +155,7 @@ impl Client {
         let named: Vec<&str> = refused
             .iter()
             .map(|t| t.expose().as_str())
-            .filter(|t| (1..=REFUSED_TOKEN_MAX).contains(&t.len()))
+            .filter(|t| (1..=TOKEN_MAX).contains(&t.len()))
             .collect();
         let named = &named[named.len().saturating_sub(REFUSED_MAX)..];
         let message = if named.is_empty() {
@@ -180,10 +179,6 @@ impl Client {
                         "the read tokens' answer: an installation ID that is not one, or twice",
                     ));
                 }
-                // One the console could not be asked to replace, were GitHub to refuse it.
-                if wire.token.len() > REFUSED_TOKEN_MAX {
-                    return Err(refuse("the read tokens' answer: a token over 255 characters"));
-                }
                 Ok(InstallationToken {
                     id: wire.id,
                     account: wire.account,
@@ -194,8 +189,9 @@ impl Client {
             .collect()
     }
 
-    /// `github/registration`: a token that registers Actions runners with `repo` (`owner/name`). A name the console
-    /// would refuse is refused here as [`Error::Protocol`], unsent. Tried again as [`Client::github_read`] is.
+    /// `github/registration`: a token that registers Actions runners with `repo` (`owner/name`), for a console older
+    /// than its `github/scaleset/*` calls: the Runner then makes the scale set administrator's calls itself with it.
+    /// A name the console would refuse is refused here as [`Error::Protocol`], unsent.
     pub async fn github_registration(&self, repo: &str) -> Result<RegistrationToken, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]

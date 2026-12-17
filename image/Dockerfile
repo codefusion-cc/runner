@@ -12,12 +12,17 @@ ARG TARGETARCH
 ARG NODE_VERSION=24.21.0
 ARG NODE_SHA256_arm64=6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2
 ARG NODE_SHA256_amd64=fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6
-# Only for the system libraries browsers need; each repository still installs its own Playwright and browsers.
-ARG PLAYWRIGHT_VERSION=1.63.0
+# Only for the system libraries browsers need; each repository still installs its own Playwright and browsers. Kept
+# at the version codefusion uses: a job whose browsers load a library this image lacks runs apt for it, which a slow
+# archive.ubuntu.com once stretched past the job's step.
+ARG PLAYWRIGHT_VERSION=1.65.0
 # Docker Compose for `cf-docker` jobs; the Actions runner image has the engine, the CLI and buildx already.
 ARG COMPOSE_VERSION=5.6.0
 ARG COMPOSE_SHA256_arm64=733ec76717ceb59052a9609b9dadfb523b2df8eab57a54212872d10a58078ea2
 ARG COMPOSE_SHA256_amd64=40343e21ca777173e69cff5dbafeb37c6f81f3b0d57d9e597f036e95eb63e76a
+# Every download tries again: nodejs.org once dropped an HTTP/2 stream 13 minutes in and failed the build. A transfer
+# that stalls under 1 kB/s for a minute counts as failed, so it is tried again rather than waited on.
+ARG CURL="curl --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --speed-limit 1024 --speed-time 60"
 
 USER root
 
@@ -28,12 +33,22 @@ RUN case "${TARGETARCH}" in \
       *) echo "no image is pinned for '${TARGETARCH}'" >&2; exit 1 ;; \
     esac > /tmp/arch.env
 
+# amd64's Ubuntu packages come from Azure's mirror of archive.ubuntu.com, the one GitHub's own runners use, for this
+# build and for each job's apt: on 2026-11-23 archive.ubuntu.com sent 6-60 kB/s, and an amd64 build that takes 4
+# minutes was cancelled at its 60. arm64's come from ports.ubuntu.com, which Azure doesn't mirror. apt gives up on a
+# mirror that stops answering after 20 s and retries each download.
+RUN for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+      if [ -f "$file" ]; then sed -i -E 's#https?://(archive|security)\.ubuntu\.com/#http://azure.archive.ubuntu.com/#g' "$file"; fi; \
+    done \
+ && printf 'Acquire::Retries "3";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' > /etc/apt/apt.conf.d/80-retries \
+ && if [ "${TARGETARCH}" = amd64 ]; then grep -rqs 'azure.archive.ubuntu.com' /etc/apt/sources.list /etc/apt/sources.list.d/; fi
+
 # Tools workflows call directly, and a compiler for npm packages with native parts.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential ca-certificates gnupg lsof procps psmisc xz-utils zip zstd \
  && mkdir -p -m 755 /etc/apt/keyrings \
- && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+ && $CURL -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [arch=${TARGETARCH} signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends gh \
@@ -45,7 +60,7 @@ RUN apt-get update \
 ENV RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
 RUN . /tmp/arch.env \
  && node=/opt/hostedtoolcache/node/${NODE_VERSION}/${NODE_ARCH} \
- && curl -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
+ && $CURL -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
  && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
  && mkdir -p "$node" \
  && tar -xJf /tmp/node.tar.xz -C "$node" --strip-components=1 --exclude CHANGELOG.md --exclude LICENSE --exclude README.md \
@@ -54,8 +69,8 @@ RUN . /tmp/arch.env \
  && rm /tmp/node.tar.xz \
  && node --version
 
-# The libraries Chromium, Firefox and WebKit load. `playwright install --with-deps` then finds them installed and
-# only downloads the browsers.
+# The libraries Chromium, Firefox and WebKit load. A job's browser install checks them with ldd and runs apt only
+# for one that is missing (codefusion's .github/actions/playwright-browsers).
 RUN npx -y "playwright@${PLAYWRIGHT_VERSION}" install-deps chromium firefox webkit \
  && rm -rf /var/lib/apt/lists/* /root/.npm
 
@@ -66,7 +81,7 @@ RUN . /tmp/arch.env \
  && apt-get update \
  && apt-get install -y --no-install-recommends iptables passt \
  && rm -rf /var/lib/apt/lists/* \
- && curl -fsSLo /usr/local/lib/docker/cli-plugins/docker-compose \
+ && $CURL -fsSLo /usr/local/lib/docker/cli-plugins/docker-compose \
       "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-${COMPOSE_ARCH}" \
  && echo "${COMPOSE_SHA256}  /usr/local/lib/docker/cli-plugins/docker-compose" | sha256sum -c - \
  && chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose \

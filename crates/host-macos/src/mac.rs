@@ -302,6 +302,8 @@ fn has_every_field_read(words: u32) -> bool {
 pub struct MacHost {
     host_port: u32,
     disk: CString,
+    /// Other volumes jobs write to (the macOS store's): the free space read is the least of them all.
+    also: Vec<CString>,
     thermal_token: c_int,
     /// When the capacity for important use was last asked for ([`IMPORTANT_EVERY`]), and how far it was above the
     /// free space then: what macOS would free, which changes slowly, where the free space does not.
@@ -332,9 +334,36 @@ impl MacHost {
         Ok(MacHost {
             host_port: mach_host_self(),
             disk,
+            also: Vec::new(),
             thermal_token,
             important: Mutex::new(None),
         })
+    }
+
+    /// Watches another volume jobs write to as well, `folder` being on it: each reading's free space is the least
+    /// of the job disks' volume's and this one's, so the disk settings hold for both. A volume not there (not
+    /// mounted) counts for nothing until it is: no job writes to it then.
+    #[must_use]
+    pub fn also_watching(mut self, folder: &Path) -> MacHost {
+        if let Ok(path) = CString::new(folder.as_os_str().as_bytes()) {
+            self.also.push(path);
+        }
+        self
+    }
+
+    /// The least free space of the other volumes watched, those that are there.
+    fn also_free_bytes(&self) -> Option<u64> {
+        self.also
+            .iter()
+            .filter_map(|path| {
+                let mut stats = MaybeUninit::<libc::statfs>::zeroed();
+                // SAFETY: the path ends with a NUL and `stats` is a statfs this call may write.
+                let status = unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) };
+                // SAFETY: the call succeeded, so it filled the struct in.
+                (status == 0).then(|| unsafe { stats.assume_init() })
+            })
+            .map(|stats| stats.f_bavail.saturating_mul(stats.f_bsize.into()))
+            .min()
     }
 
     /// What macOS answers now, before anything is made of it.
@@ -351,7 +380,13 @@ impl MacHost {
             what: "sysconf(_SC_PAGESIZE)",
             code: errno(),
         })?;
-        let disk_free_bytes = self.disk_free_bytes()?;
+        let own_free = self.disk_free_bytes()?;
+        let mut disk_important_bytes = self.disk_important_bytes(own_free);
+        let mut disk_free_bytes = own_free;
+        if let Some(also) = self.also_free_bytes() {
+            disk_free_bytes = disk_free_bytes.min(also);
+            disk_important_bytes = disk_important_bytes.map(|important| important.min(also));
+        }
         Ok(Raw {
             page_bytes,
             free_pages: memory.free_count.into(),
@@ -373,7 +408,7 @@ impl MacHost {
             thermal_level: self.thermal_level()?,
             power_remaining_secs: IOPSGetTimeRemainingEstimate(),
             disk_free_bytes,
-            disk_important_bytes: self.disk_important_bytes(disk_free_bytes),
+            disk_important_bytes,
         })
     }
 

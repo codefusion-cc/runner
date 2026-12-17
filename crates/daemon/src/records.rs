@@ -2,6 +2,7 @@
 //! machine, each registration and each job it still has to report.
 
 use cf_budget::Size;
+use cf_guest_proto::{Pressure, Psi};
 use cf_lifecycle::{End, Event, Limits, Phase, Saved, Slot};
 
 use crate::EndKind;
@@ -49,12 +50,29 @@ pub struct Ending {
     pub boot_ms: Option<u64>,
     /// The most memory the job held.
     pub memory_peak_bytes: Option<u64>,
+    /// The most memory the job held without the page cache the kernel can drop, sampled at each heartbeat
+    /// ([`cf_guest_proto::Usage::memory_peak_no_cache_bytes`]); never more than `memory_peak_bytes` when
+    /// the guest read one, nor the machine's size.
+    #[serde(default)]
+    pub memory_peak_no_cache_bytes: Option<u64>,
     /// The most the job had on its disk.
     pub disk_peak_bytes: Option<u64>,
     /// CPU time the job used, in microseconds.
     pub cpu_usec: Option<u64>,
     /// From the workload's start to its end, in milliseconds.
     pub wall_ms: Option<u64>,
+    /// The worst of each stall the job had inside its machine.
+    #[serde(default)]
+    pub pressure_peak: Option<Pressure>,
+    /// The worst wait of the machine's vCPUs for the host's CPUs.
+    #[serde(default)]
+    pub host_cpu_peak: Option<Psi>,
+    /// What the job's machines read from the host's disks, in bytes.
+    #[serde(default)]
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them.
+    #[serde(default)]
+    pub disk_written_bytes: Option<u64>,
     /// What the vm-host said about the end, when it said something.
     pub message: Option<String>,
 }
@@ -92,6 +110,9 @@ pub struct Record {
     /// A Docker job's copy of its repository's cache, until the job is over and it was kept or thrown away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_copy: Option<crate::caches::CacheCopy>,
+    /// Whether the machine runs macOS (`cf-macos-gpu`): it counts against the Mac's macOS cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub macos: bool,
     /// The machine's memory and CPUs, and how the budget came to grant them.
     pub memory_bytes: u64,
     /// The job's own share of that memory.
@@ -172,6 +193,16 @@ pub enum Upgrade {
 pub struct Disagrees(pub Box<Record>);
 
 impl Record {
+    /// The capped kind of the machine's job, which counts against its cap from the start to the machine's end.
+    pub fn capped(&self) -> Option<crate::traits::Capped> {
+        use crate::traits::Capped;
+        match (self.macos, self.docker) {
+            (true, _) => Some(Capped::MacOs),
+            (false, true) => Some(Capped::Docker),
+            (false, false) => None,
+        }
+    }
+
     /// The machine's size.
     pub fn size(&self) -> Option<Size> {
         self.size.as_deref().and_then(Size::from_label)

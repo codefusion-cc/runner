@@ -31,7 +31,7 @@ pub enum Trouble {
     Hot,
     /// The Mac runs on its battery.
     Battery,
-    /// The disk for job disks is nearly full.
+    /// The disk for job disks is nearly full: under the hold, or under the stop ([`Settings::disk_evict_bytes`]).
     DiskLow,
 }
 
@@ -203,11 +203,7 @@ impl Watch {
         if reading.on_battery {
             self.troubles.insert(Trouble::Battery);
         }
-        if reading
-            .disk_free_bytes
-            .saturating_add(reading.disk_reclaimable_bytes)
-            < settings.disk_hold_bytes
-        {
+        if disk_low(settings, reading, 0) {
             self.troubles.insert(Trouble::DiskLow);
         }
     }
@@ -276,6 +272,23 @@ impl Watch {
             .find(|(at, _)| now.since(*at) >= window);
         start.is_some_and(|(_, used_then)| used_now.saturating_sub(*used_then) >= settings.swap_growth_bytes)
     }
+}
+
+/// Whether the disk takes no job whose disk may grow by `growth`: less free than the hold and that growth with what
+/// the system frees as soon as it is needed, or less free than the stop, under which a job is being stopped for disk
+/// whatever the system would free. A host under its stop is closed even when what it would free meets the hold.
+pub(crate) fn disk_low(settings: &Settings, reading: &HostReading, growth: u64) -> bool {
+    reading
+        .disk_free_bytes
+        .saturating_add(reading.disk_reclaimable_bytes)
+        < settings.disk_hold_bytes.saturating_add(growth)
+        || under_stop(settings, reading)
+}
+
+/// Whether the disk has less free than the stop ([`Settings::disk_evict_bytes`]), not counting what the system would
+/// free: a job is stopped for disk.
+pub(crate) fn under_stop(settings: &Settings, reading: &HostReading) -> bool {
+    reading.disk_free_bytes < settings.disk_evict_bytes
 }
 
 /// The limits in force for a reading. Without one, a workstation counts as in use.

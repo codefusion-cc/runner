@@ -4,6 +4,7 @@
 
 use cf_secret::Secret;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// The protocol version in every request. The console refuses any other.
 pub const PROTOCOL: u32 = 1;
@@ -105,6 +106,24 @@ pub struct HostStatus {
     pub boot_time: Option<String>,
     /// Seconds since the last input, -1 when unknown.
     pub idle_seconds: f64,
+    /// On a host that books more vCPUs than its CPUs, how long its running machines' vCPUs waited for its CPUs, as
+    /// the rule that starts a machine past them saw it. Left out elsewhere, while no machine says, and by a Runner
+    /// from before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_wait: Option<CpuWait>,
+}
+
+/// How long a host's machines waited for its CPUs. `Status::overcommit_wait_percent` is the owner's limit: over it,
+/// only deploys and jobs put first start past the CPUs, and a host it closed opens again only 5 points under it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CpuWait {
+    /// The share of the time the machines' vCPUs waited, the mean of each one's 10 s readings of the last 30 s, their
+    /// vCPUs weighed, in hundredths of a percent: 4550 is 45.5%.
+    pub wait: u32,
+    /// While the wait is over the limit, what that does, in plain words with both figures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A scale set of one repository and what it is doing.
@@ -133,6 +152,8 @@ pub struct ScaleSetStatus {
 
 /// The most entries of [`Status::held_jobs`].
 pub const MAX_HELD_JOBS: usize = 32;
+/// The longest key file path a report names in `app_key_file`.
+pub const KEY_FILE_PATH_MAX: usize = 1024;
 
 /// Jobs of one repository and label set that GitHub holds back from this host's scale set although its polls
 /// offered room for them: GitHub hands a job over only when it looks at its queue, and the Runner starts an Actions
@@ -148,6 +169,257 @@ pub struct HeldJobs {
     pub jobs: u32,
     /// For how many seconds the oldest of them has waited since it was queued.
     pub oldest_wait_seconds: u64,
+    /// The oldest of them, as GitHub's REST read of the queue named it: `repo` and `jobId`. Left out by a Runner from
+    /// before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_job: Option<JobRef>,
+}
+
+/// The most characters of a job's name a [`JobRef`] carries, as the console keeps of a job event's.
+pub const MAX_JOB_NAME_CHARS: usize = 300;
+
+/// What GitHub calls one job, as far as the Runner knows it where it names the job, so that the console can follow
+/// the same job across hosts and match it to GitHub's REST API and its `workflow_job` webhooks. A field the Runner
+/// does not have there is left out. The scale set service's messages name a job by its run, its name and its runner
+/// request; only GitHub's REST read of the queue names its job ID, and the two cannot be tied to each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRef {
+    /// `owner/name`: the REST API's and the webhook's `repository.full_name`.
+    pub repo: String,
+    /// The job's ID: the REST API's `id` of a workflow job (`GET /repos/{repo}/actions/jobs/{job_id}`) and the
+    /// webhook's `workflow_job.id`. Known only from the REST read of the queue, so only on held jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    /// The workflow run: the REST API's `run_id` of a workflow job and the webhook's `workflow_job.run_id`; the scale
+    /// set message's `workflowRunId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    /// The job's name as the run page shows it, matrix values included: the REST API's `name` of a workflow job and
+    /// the webhook's `workflow_job.name`; the scale set message's `jobDisplayName`. At most
+    /// [`MAX_JOB_NAME_CHARS`] characters. With `runId` it names one job of a run attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The scale set message's `runnerRequestId`, the job's request at the Actions service. No REST field or webhook
+    /// carries it: it ties together what different hosts' scale sets heard of one job. GitHub's assignment messages
+    /// leave it out (0), so it is here only when the job's offer or its end named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<i64>,
+}
+
+impl JobRef {
+    /// A job as a scale set message names it: its repository, run, name and request, each left out when the message
+    /// left it empty or 0. The name is cut to [`MAX_JOB_NAME_CHARS`] characters.
+    pub fn of_message(repo: String, run_id: i64, name: &str, request_id: i64) -> JobRef {
+        JobRef {
+            repo,
+            job_id: None,
+            run_id: (run_id > 0).then_some(run_id),
+            name: (!name.is_empty()).then(|| name.chars().take(MAX_JOB_NAME_CHARS).collect()),
+            request_id: (request_id > 0).then_some(request_id),
+        }
+    }
+
+    /// A job as GitHub's REST read of the queue names it: its repository and its job ID.
+    pub fn of_rest(repo: String, job_id: i64) -> JobRef {
+        JobRef {
+            repo,
+            job_id: Some(job_id),
+            run_id: None,
+            name: None,
+            request_id: None,
+        }
+    }
+}
+
+/// The most entries of [`Status::waiting_jobs`].
+pub const MAX_WAITING_JOBS: usize = 32;
+
+/// A job GitHub assigned to this host that waits in line for room on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingJob {
+    /// Its size's label, such as `cf-6g`.
+    pub size: String,
+    /// When it began to wait (ISO 8601).
+    pub since: String,
+    /// What keeps it out, in the words of [`SizeStatus::why`]; left out when nothing does and it starts at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacks: Option<String>,
+    /// Whether it holds the host: no machine of any size starts here past it. A job holds it for two minutes at most
+    /// unless the host's `hold_seconds` says otherwise, then keeps its place without holding it.
+    pub holds: bool,
+    /// The job this place in line stands for, as its scale set's assignment message named it (`repo`, `runId`,
+    /// `name`, and `requestId` when known). GitHub hands a scale set's jobs to its Actions runners itself, so this is
+    /// the Runner's pairing: the places in line stand for the jobs assigned here that no Actions runner of the scale
+    /// set started, oldest first, after those its waiting Actions runners take. Left out when the Runner holds no
+    /// such job for the place, and by a Runner from before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRef>,
+}
+
+/// The most entries of [`Status::left_jobs`].
+pub const MAX_LEFT_JOBS: usize = 16;
+/// The most entries of [`Status::own_runner_ends`].
+pub const MAX_OWN_RUNNER_ENDS: usize = 16;
+/// For how many seconds an entry of [`Status::left_jobs`] or [`Status::own_runner_ends`] is reported after it
+/// happened: 30 minutes. The console keeps the newest report and not the history, so it must take each entry from
+/// a report while it is there: it hears from a host every 5 s while someone watches and every 60 s otherwise, so
+/// half an hour is some thirty reports, and a console or network away for a few minutes still finds the entry.
+/// The caps bound the report on a host that sees more than that in half an hour: the oldest go first. Nothing of
+/// it is stored on disk; a Runner that starts again reports none from before.
+pub const EVIDENCE_KEPT_SECONDS: u64 = 30 * 60;
+
+/// A job GitHub assigned to this host's scale set that left it again before any Actions runner here started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftJob {
+    /// The job, as its scale set's messages named it ([`JobRef`]).
+    pub job: JobRef,
+    /// Its size's label, such as `cf-6g`: the size of the scale set it was assigned to.
+    pub size: String,
+    /// When this host's scale set was last given it (ISO 8601, by this host's clock): when the poll that carried the
+    /// assignment arrived. Left out when the Runner no longer knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_at: Option<String>,
+    /// When it left (ISO 8601, by this host's clock): when the message or the counts that said so arrived.
+    pub left_at: String,
+    /// Why, as far as the Runner can tell: `taken-back`, GitHub's `JobCompleted` `canceled` with no Actions runner
+    /// [`TAKEN_BACK_AFTER_SECONDS`] or more after it was given here, which is how GitHub takes back an assignment
+    /// no Actions runner took within five minutes (`docs/github-protocol.md`, probe J2) and queues the job again;
+    /// `cancelled`, the same message sooner, which is a cancel of the run or the job; `unknown`, the scale set's
+    /// counts dropped a job with no message that named it: the Runner cannot tell which job went, so `job` holds the
+    /// repository alone and `assignedAt` is left out. GitHub sends the same message for a take-back
+    /// and a cancel: the job's later webhooks tell them apart for certain (a job taken back is queued again and starts
+    /// elsewhere).
+    pub why: String,
+}
+
+/// How long after its assignment here a `JobCompleted` `canceled` with no Actions runner reads as GitHub's take-back
+/// in [`LeftJob::why`]: four minutes. GitHub takes an assignment back five minutes after it made it, and this host
+/// hears of the assignment up to a poll (some 50 s) after that.
+pub const TAKEN_BACK_AFTER_SECONDS: u64 = 4 * 60;
+
+/// How an Actions runner of a job's own ended: one registered outside the scale sets, with a scale set's labels, for
+/// jobs GitHub held back from it ([`HeldJobs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnRunnerEnd {
+    /// `owner/name`: the repository it was registered for.
+    pub repo: String,
+    /// Its labels, the scale set's, at most 30.
+    pub labels: Vec<String>,
+    /// Its name at GitHub: the webhook's `workflow_job.runner_name` of a job it ran.
+    pub name: String,
+    /// When it was started (ISO 8601, by this host's clock).
+    pub started: String,
+    /// When its machine was gone (ISO 8601, by this host's clock).
+    pub ended: String,
+    /// `job`: it took a job (GitHub refused its removal for one, or said it ran one); `waited-out`: no job came in
+    /// the five minutes it waits, and its removal was asked for; `queue-empty`: the read of its scale set's queue
+    /// found no job it could take, and its removal was asked for; `other`: its machine ended otherwise, as `end` says
+    /// (it did not start, the host stopped it).
+    pub outcome: String,
+    /// How its machine ended, in the words of a job event's `end`: `no-job`, `success`, `start-failed` and so on.
+    pub end: String,
+    /// The job it took, as far as the Runner heard of it ([`JobRef`]): its repository at least. Left out when it took
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRef>,
+}
+
+/// The most installations [`Status::github_rate_limits`] names.
+pub const MAX_RATE_LIMITS: usize = 16;
+
+/// What GitHub's latest answer to a REST call of one installation of the App said of the installation's rate limit,
+/// which every host of the installation and the console spend together: `x-ratelimit-remaining`, `x-ratelimit-limit`
+/// and `x-ratelimit-reset`. An answer refused for the rate limit leaves no call until the wait it names is over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubRateLimit {
+    /// The installation's ID.
+    pub installation: i64,
+    /// The calls left until the reset.
+    pub remaining: u64,
+    /// The calls the limit allows until the reset; left out when GitHub did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// When the limit resets, or a refusal's wait is over (ISO 8601, by GitHub's clock).
+    pub reset_at: String,
+}
+
+/// The most lines [`GithubCallTotals::counts`] has.
+pub const MAX_GITHUB_CALLS: usize = 64;
+
+/// How many REST calls this Runner made of GitHub since it started, per credential and group of endpoints
+/// (`cf_ghapp::GithubCalls`): totals that only grow while it runs, so the console takes the differences between
+/// reports, and begins again at 0 when `since` changes. Calls to the Actions service of the scale sets are not
+/// counted: they do not spend the REST limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubCallTotals {
+    /// When the Runner began counting, as it started (ISO 8601, by this host's clock).
+    pub since: String,
+    /// The totals, ordered by credential (installations by ID, then `app`, then `none`) and group, at most
+    /// [`MAX_GITHUB_CALLS`]; one whose totals are all 0 is left out.
+    pub counts: Vec<GithubCallCount>,
+}
+
+/// The REST calls of one credential in one group of endpoints, in [`GithubCallTotals`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubCallCount {
+    /// `installation` (a token of the installation `id`), `app` (signed as the App itself) or `none` (no token).
+    pub credential: String,
+    /// The installation's ID; left out for `app` and `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    /// `repositories`, `workflows`, `variables`, `queue`, `runners`, `tokens`, `releases`, `visibility` or `other`.
+    pub group: String,
+    /// Answers GitHub counts against the limit: any but a 304 and a refusal for the rate limit, errors included.
+    pub counted: u64,
+    /// 304 answers, which it does not count.
+    pub not_modified: u64,
+    /// Answers refused for the rate limit.
+    pub refused: u64,
+}
+
+impl GithubCallTotals {
+    /// The totals of `counts` since `since`, the first [`MAX_GITHUB_CALLS`] in their order with those all 0 left out;
+    /// none when no line is left.
+    pub fn of(since: String, counts: &[cf_ghapp::CallCount]) -> Option<GithubCallTotals> {
+        let counts: Vec<GithubCallCount> = counts
+            .iter()
+            .filter(|line| line.counts != cf_ghapp::Counts::default())
+            .take(MAX_GITHUB_CALLS)
+            .map(|line| GithubCallCount {
+                credential: line.credential.as_str().to_string(),
+                id: line.credential.id(),
+                group: line.group.as_str().to_string(),
+                counted: line.counts.counted,
+                not_modified: line.counts.not_modified,
+                refused: line.counts.refused,
+            })
+            .collect();
+        (!counts.is_empty()).then_some(GithubCallTotals { since, counts })
+    }
+}
+
+/// The most entries of [`Status::holds`].
+pub const MAX_HOLDS: usize = 8;
+
+/// A hold set on the machine itself, in [`Status::holds`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineHold {
+    /// Its name: 1 to 32 of `a`-`z`, `0`-`9` and `-`.
+    pub name: String,
+    /// Why it was set, at most 200 characters; left out when its holder said nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When it was first set, RFC 3339; left out when its file could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
 }
 
 /// The job an Actions runner has.
@@ -170,10 +442,40 @@ pub struct RunnerJob {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerUsage {
-    /// CPU in percent, -1 when unknown.
+    /// CPU in percent of one CPU (250 is two and a half), -1 when unknown.
     pub cpu_percent: f64,
     /// Memory in bytes.
     pub memory_bytes: u64,
+    /// The part of `memory_bytes` that is page cache, which the guest's kernel takes back before the job stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
+    /// What the job stalled on, inside its machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalls: Option<Stalls>,
+    /// How long the machine's CPUs waited for the host's, which the job cannot see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu: Option<Share>,
+}
+
+/// A share of the last 10 s a resource stalled work, from the kernel's pressure stall information, in hundredths of a
+/// percent: 1234 is 12.34%.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// At least one task waited.
+    pub some: u32,
+    /// Every task that wanted to run waited at once: the job made no progress.
+    pub full: u32,
+}
+
+/// What a job stalled on: memory (reclaim and pages read back in), its CPUs and the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stalls {
+    /// Memory.
+    pub memory: Share,
+    /// CPUs.
+    pub cpu: Share,
+    /// The disk.
+    pub io: Share,
 }
 
 /// An Actions runner of this host and its machine.
@@ -249,6 +551,26 @@ pub struct Status {
     /// out of the cap already.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_for_jobs_bytes: Option<u64>,
+    /// What the vCPUs of all machines may add up to, in percent of the CPUs CI may use, as the host runs with it:
+    /// 100 (no overcommit) to 200. 100 on a host that may not overcommit, a trusted one or a Mac, whatever
+    /// its file says. Read from the host's settings file at start; the console's `settings` command does not change
+    /// it. Left out by a Runner from before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_overcommit_percent: Option<u32>,
+    /// How long a job GitHub assigned that cannot start yet holds the host, in whole seconds, as the host runs with
+    /// it: the file's `hold_seconds`, 0 to 300, or 120 where it leaves it out. A job put first on a host that does not
+    /// overcommit its CPUs holds it until it fits all the same. Read from the host's settings file at start; the
+    /// console's `settings` command does not change it. Left out by a Runner from before it said it; a console from
+    /// before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_seconds: Option<u64>,
+    /// The most the running machines' vCPUs may wait for the host's CPUs, in percent of the time, under which a
+    /// machine still starts past the CPUs: 10 to 100, as the host runs with it. 100 stops nothing, and is what a
+    /// host whose vCPUs add up to no more than its CPUs says, `cpu_overcommit_percent` rounded down included. Read
+    /// from the host's settings file at start, like `cpu_overcommit_percent`. Left out by a Runner from before it
+    /// said it; a console from before ignores it. Deploys and jobs put first are not held to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overcommit_wait_percent: Option<u32>,
     /// Whether the console's pause is in effect on the host.
     pub paused: bool,
     /// The host's readings.
@@ -266,6 +588,17 @@ pub struct Status {
     /// Why the host serves no repository, when it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_serving: Option<String>,
+    /// A GitHub App key file this host still holds (an absolute path, at most [`KEY_FILE_PATH_MAX`] bytes): the console
+    /// holds the key, and the owner deletes the file. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_key_file: Option<String>,
+    /// Why this host still holds the GitHub App's key and signs with it: the console's scale set calls have not
+    /// answered it yet (an older console, GitHub through the console off for the host, a failure), or the key could
+    /// not be taken out. On a host that goes through the console, why its settings still name the key's folder: its
+    /// key file is missing and the Runner did not delete it, or the settings file could not be written once it did.
+    /// Left out on a host that goes through the console alone; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_key_kept: Option<String>,
     /// Whether the Runner's first look at GitHub since it started has not ended yet: its scale sets are not listed
     /// yet, so serving none says nothing. Left out once it ended, and by a Runner from before it said it; a console
     /// from before ignores it.
@@ -289,6 +622,11 @@ pub struct Status {
     /// What one more machine of each size meets now. Left out by a Runner that does not say it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sizes: Vec<SizeStatus>,
+    /// The machines the host keeps for deploy jobs (`deploy_reserve`), one entry a deploy label that keeps any:
+    /// while they are kept, the other sizes' `why` is `kept-for-deploys` where only they keep one more out. Left out
+    /// while none is kept, and by a Runner from before them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deploy_reserve: Vec<DeployReserve>,
     /// The kinds of [`Command`] this Runner does, so that the console offers no other. Left out by a Runner from
     /// before it said them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -298,11 +636,46 @@ pub struct Status {
     /// before it said them; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_jobs: Vec<HeldJobs>,
+    /// The jobs GitHub assigned to this host that wait in line for room on it, first in line first, at most
+    /// [`MAX_WAITING_JOBS`]. Not [`Status::held_jobs`], which GitHub holds back. Left out while none waits, and by a
+    /// Runner from before it said them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_jobs: Vec<WaitingJob>,
+    /// The jobs GitHub assigned to this host's scale sets that left again before an Actions runner here started them,
+    /// in the last [`EVIDENCE_KEPT_SECONDS`], the newest last, at most [`MAX_LEFT_JOBS`]. Left out while there are
+    /// none, and by a Runner from before it said them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_jobs: Vec<LeftJob>,
+    /// How the Actions runners of a job's own this host started for held jobs ended, in the last
+    /// [`EVIDENCE_KEPT_SECONDS`], the newest last, at most [`MAX_OWN_RUNNER_ENDS`]. Left out while there are none,
+    /// and by a Runner from before it said them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_runner_ends: Vec<OwnRunnerEnd>,
+    /// Each installation's REST rate limit as GitHub's latest answer to a call of this Runner said it, at most
+    /// [`MAX_RATE_LIMITS`]. One whose reset passed is left out. Left out before any answer said it, and by a Runner
+    /// from before it said it; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub github_rate_limits: Vec<GithubRateLimit>,
+    /// The REST calls this Runner made of GitHub since it started, per credential and group. Left out before any was
+    /// answered, and by a Runner from before it counted them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_calls: Option<GithubCallTotals>,
     /// Whether a Docker daemon starts in this host's job machines, as the Runner's own check found: while it does
     /// not, the host serves no `cf-docker` label set and answers a test run with Docker `never:`. Left out until the
     /// first check ended, and by a Runner from before it checked; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<DockerStatus>,
+    /// Whether this host runs macOS jobs (`cf-macos-gpu`) now: while it does not, it offers no `cf-macos-gpu` label
+    /// set, and `why` says what is missing (the store's volume not mounted, no verified image, an image newer than the
+    /// Mac). Left out on a host without macOS settings, and by a Runner from before them; a console from before
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_gpu: Option<MacOsStatus>,
+    /// The holds set on the machine itself (`codefusion-runner pause --hold`), by name, at most [`MAX_HOLDS`]: the
+    /// host takes no new job while any is set, whatever the console says, and the console's resume lifts none.
+    /// Left out while none is set, and by a Runner from before them; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<MachineHold>,
     /// Its scale sets, at most 500.
     pub scale_sets: Vec<ScaleSetStatus>,
     /// Its Actions runners, at most 64.
@@ -354,7 +727,8 @@ pub struct SizeStatus {
     /// How many more fit now; -1 for a size the host never runs.
     pub free: i64,
     /// Why none fits, while none does: `never`, `memory`, `full`, `cpus`, `assigned-first`, `making-room` (room is
-    /// made for a larger size), or why the host is closed (`paused`, `calming` and the like).
+    /// made for a larger size), `kept-for-deploys` (only the machines kept for deploys keep it out), or why the host
+    /// is closed (`paused`, `calming` and the like).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// For `memory`, and `full` for memory its own machines hold (not the cap): the memory the host must have available
@@ -364,6 +738,18 @@ pub struct SizeStatus {
     /// And how much of it it lacks now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_bytes: Option<u64>,
+}
+
+/// The machines of one deploy label a host keeps for deploy jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployReserve {
+    /// The deploy label, such as `cf-deploy-4g`.
+    pub size: String,
+    /// How many machines of it are kept.
+    pub kept: u32,
+    /// How many of them no deploy job holds now.
+    pub free: u32,
 }
 
 /// A power source reading.
@@ -416,6 +802,15 @@ pub struct JobLimits {
     pub min_free_memory_percent: f64,
     /// The longest a job may run, in hours.
     pub max_job_hours: f64,
+    /// The host labels it has (`cf-linux`, `cf-ops`).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// The host labels it is kept for: it serves only the jobs that ask for one of them. Empty for none.
+    #[serde(default)]
+    pub only_labels: Vec<String>,
+    /// The `owner/name` repositories it serves; empty for every private one the Runners App sees.
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 /// The settings of the cf-runners manager, which the console can change with a `settings` command. The Runner
@@ -470,7 +865,8 @@ pub enum JobKind {
     Completed,
 }
 
-/// How a job's machine was sized and what it used. The console does not read this yet.
+/// How a job's machine was sized and what it used. The console reads `limitBytes`, `memoryPeakBytes`, `stallsPeak`
+/// and `hostCpuPeak` and drops the fields it does not know; a malformed `machine` is read as not sent, never refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineInfo {
@@ -490,6 +886,12 @@ pub struct MachineInfo {
     /// The most memory the job held, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_peak_bytes: Option<u64>,
+    /// The most memory the job held without the page cache the kernel can drop (`memory.current` less
+    /// `active_file` and `inactive_file`), in bytes: what a smaller machine would have to hold. Sampled at each of
+    /// the guest's heartbeats, so a spike between two is missed, unlike `memory_peak_bytes`. Left out when unknown:
+    /// macOS machines, a guest that could not read its cgroup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_peak_no_cache_bytes: Option<u64>,
     /// The most disk the job held, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_peak_bytes: Option<u64>,
@@ -499,12 +901,18 @@ pub struct MachineInfo {
     /// Milliseconds from the workload's start to its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u64>,
+    /// The worst of each stall the job had inside its machine, each over 10 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalls_peak: Option<Stalls>,
+    /// The worst wait of the machine's CPUs for the host's, over 10 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_peak: Option<Share>,
 }
 
 /// One thing that happened to a job, kept until the console has it.
 ///
-/// The `id` names the event: the same event sent twice has the same id. `end` and `machine` are the Runner's own;
-/// the console drops them today.
+/// The `id` names the event: the same event sent twice has the same id. `end` is the Runner's own and the console
+/// drops it today; of `machine` it reads what [`MachineInfo`] says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobEvent {
@@ -563,6 +971,10 @@ pub struct CommandResult {
     pub message: String,
     /// When it was done.
     pub at: String,
+    /// A `log-tail`'s lines, filtered on the host: UTF-8, joined by `\n`, at most [`crate::LOG_MAX`] bytes, the
+    /// newest kept. Left out on a failure and for every other kind; a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
 }
 
 /// What the host tells the console every few seconds. `jobs` is filled by [`crate::Client::deliver`] from the outbox.
@@ -580,6 +992,10 @@ pub struct Report {
     /// The system the Runner runs on; left out when it is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<Os>,
+    /// The host's class, `trusted` on a host that runs only main's deploy, release and signing jobs. Left out on a
+    /// shared host and by a Runner from before classes; the console refuses a report whose class is not its record's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
     /// The settings in effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Settings>,
@@ -601,9 +1017,10 @@ pub struct Command {
     /// Its id, which the result names.
     pub id: String,
     /// `restart`, `update`, `update-to` (with `{"commit": "<7 to 40 hex>"}`, a commit of main), `rebuild-image`,
-    /// `stop-runner`, `settings` or `test-run` (a developer's test suite in one job machine: `{run, url, token, size,
-    /// docker, timeoutS, waitS, repo, label}`, answered `started <machine>`, `busy: <why>` or `never: <why>`); a kind
-    /// not known here is answered with a failed [`CommandResult`].
+    /// `stop-runner`, `settings`, `test-run` (a developer's test suite in one job machine: `{run, url, token, size,
+    /// docker, timeoutS, waitS, repo, label}`, answered `started <machine>`, `busy: <why>` or `never: <why>`) or
+    /// `log-tail` (`{lines: 1..=500, contains?}`, the newest lines of the Runner's own log with every secret removed on
+    /// the host, in the result's `log`); a kind not known here is answered with a failed [`CommandResult`].
     pub kind: String,
     /// What the kind needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -624,6 +1041,21 @@ pub struct DockerStatus {
     pub why: Option<String>,
 }
 
+/// Whether a host runs macOS jobs ([`Status::macos_gpu`]): `{ "ok": true, "image": "<version>" }`, or with
+/// `"ok": false` and `"why"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacOsStatus {
+    /// Whether the label is offered.
+    pub ok: bool,
+    /// The macOS image a job runs, and its macOS (`v1 (macOS 26.1)`), while the label is offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Why the label is not offered, at most 300 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
 /// The console's answer to a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -634,6 +1066,110 @@ pub struct Answer {
     pub report_every: u64,
     /// Commands to run. They come again with every answer until a report carries their result.
     pub commands: Vec<Command>,
+    /// The size (`cf-6g`) whose jobs no host has had room for, which the console names this host, one of many that
+    /// serve them, to make room for; left out for none. A label the Runner does not know names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make_room_for: Option<String>,
+    /// The one group of held jobs ([`HeldJobs`]) this host, one of a pool, starts Actions runners of their own for.
+    /// Left out (`None`): every host starts them for any group it sees held, as before the console chose. `null`
+    /// ([`Chase::Nothing`]): the console chooses and names this host for none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chase: Option<Chase>,
+}
+
+/// What the console's answer says in `chase` ([`Answer::chase`]), once the key is there.
+#[derive(Debug, Clone)]
+pub enum Chase {
+    /// `null`: no group of held jobs is this host's.
+    Nothing,
+    /// The group of held jobs that is this host's.
+    Group(ChaseGroup),
+    /// A value that is not `null` and not a group (a string, a number, an array, an object without `repo` or
+    /// `labels`, labels that are not all strings, a string serde cannot hold, nesting deeper than serde reads), kept
+    /// as it came: the Runner reads it as no word at all. Written back as it came, so `null` or a group written here
+    /// reads back as those.
+    Unreadable(Box<RawValue>),
+}
+
+impl PartialEq for Chase {
+    fn eq(&self, other: &Chase) -> bool {
+        match (self, other) {
+            (Chase::Nothing, Chase::Nothing) => true,
+            (Chase::Group(one), Chase::Group(other)) => one == other,
+            (Chase::Unreadable(one), Chase::Unreadable(other)) => one.get() == other.get(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Chase {}
+
+/// A group of held jobs as the console names it: `repo` and `labels` exactly as the report's [`HeldJobs`] said them.
+/// `size` and `job` are said in the log only; one that cannot be read is left out, not the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChaseGroup {
+    /// `owner/name`.
+    pub repo: String,
+    /// The labels the jobs ask for.
+    pub labels: Vec<String>,
+    /// The size the console counts the group's jobs as (`cf-4g`).
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub size: Option<String>,
+    /// The job the console has in mind.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub job: Option<JobRef>,
+}
+
+impl Serialize for Chase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Chase::Nothing => serializer.serialize_none(),
+            Chase::Group(group) => group.serialize(serializer),
+            Chase::Unreadable(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Chase {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Chase, D::Error> {
+        // Taken as text, so a value serde could not hold as a `Value` costs only itself, not the whole answer.
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        if raw.get() == "null" {
+            return Ok(Chase::Nothing);
+        }
+        // Only an object: serde reads a struct from an array of its fields too.
+        let group = raw
+            .get()
+            .starts_with('{')
+            .then(|| serde_json::from_str(raw.get()).ok());
+        Ok(group.flatten().map_or(Chase::Unreadable(raw), Chase::Group))
+    }
+}
+
+/// A key that is there is `Some`, `null` included: serde reads a `null` `Option` as `None`, which is the key left out.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Chase>, D::Error> {
+    Chase::deserialize(deserializer).map(Some)
+}
+
+/// A value that cannot be read as `T` is none.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str(raw.get()).ok())
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference

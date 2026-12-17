@@ -120,13 +120,13 @@ mod tests {
 
     #[test]
     fn a_bridge_is_made_once_with_its_name_mtu_and_kind() {
-        let (kind, flags, sequence, body) = one(&new_bridge("br0", 1500, 7));
+        let (kind, flags, sequence, body) = one(&new_bridge("br0", 65520, 7));
         assert_eq!((kind, sequence), (RTM_NEWLINK, 7));
         assert_eq!(flags, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
         assert_eq!(body[..16], ifinfomsg(0, 0, 0)[..]);
         let found = attrs(&body[16..]);
         assert_eq!(found[0], (IFLA_IFNAME, b"br0\0".to_vec()));
-        assert_eq!(found[1], (IFLA_MTU, 1500u32.to_ne_bytes().to_vec()));
+        assert_eq!(found[1], (IFLA_MTU, 65520u32.to_ne_bytes().to_vec()));
         assert_eq!(found[2].0 & !cf_netlink::NLA_F_NESTED, IFLA_LINKINFO);
         assert_eq!(attrs(&found[2].1), vec![(IFLA_INFO_KIND, b"bridge\0".to_vec())]);
     }

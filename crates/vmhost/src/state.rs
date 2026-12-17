@@ -1,7 +1,7 @@
 //! What a vm-host says about its job, in `run/<job>.json`.
 
 use crate::Layout;
-use cf_guest_proto::{GuestEnd, OomEvent, StopReason, Summary, Usage};
+use cf_guest_proto::{GuestEnd, OomEvent, Pressure, Psi, StopReason, Summary, Usage};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -122,6 +122,36 @@ pub struct JobState {
     /// or when its process could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_bytes: Option<u64>,
+    /// What the machine's own disks take of the host's disk now, by their allocated blocks, where no guest counts
+    /// it ([`JobState::usage`]): a macOS machine's clones of its image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_bytes: Option<u64>,
+    /// The CPUs the job kept busy over about the last 10 s, in hundredths of a CPU (150 is one and a half); of
+    /// [`JobState::cpus`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_load: Option<u32>,
+    /// The worst of each stall the job's guest reported, over the whole job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_peak: Option<Pressure>,
+    /// How long the machine's vCPUs waited for one of the host's CPUs, when this state was written
+    /// ([`cf_vmm::Vm::cpu_pressure`]): the guest cannot see this, it only finds its time gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu: Option<Psi>,
+    /// When [`JobState::host_cpu`] was read, in milliseconds of the host's clock that runs on through sleep
+    /// (`cf_clock::now().elapsed`, the budget's), so the daemon can tell a reading from one it saw before and one too
+    /// old to count. `None` with no reading, and from a vm-host from before it said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_at: Option<u64>,
+    /// The worst of [`JobState::host_cpu`] over the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_peak: Option<Psi>,
+    /// What the job's machines read from their disks, in bytes, over the whole job: every boot's machine added up
+    /// ([`cf_vmm::Vm::disk_io`]). `None` where the host keeps no such account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them, the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_written_bytes: Option<u64>,
     /// The first process the kernel stopped for memory, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oom: Option<OomEvent>,

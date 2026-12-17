@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cf_console_client::{
     Activity, Client, Enroll, Enrolled, HostStatus, JobEvent, JobKind, MachineInfo, Report, ScaleSetStatus,
-    Status, enroll,
+    Share, Stalls, Status, enroll,
 };
 use cf_fake_console::FakeConsole;
 use cf_ghapp::{Http, RetryPolicy};
@@ -103,20 +103,34 @@ pub fn status(machine: &str) -> Status {
             disk_total_bytes: 500 << 30,
             boot_time: Some("2026-10-01T06:00:00Z".into()),
             idle_seconds: -1.0,
+            cpu_wait: None,
         }),
         host_error: None,
         discovery_error: None,
         update: None,
         not_serving: None,
         starting: false,
+        app_key_file: None,
+        app_key_kept: None,
         settings_error: None,
         settings_error_at: None,
         idle_with_jobs_waiting_seconds: 0,
         idle_with_jobs_waiting_reason: None,
         sizes: vec![],
+        deploy_reserve: vec![],
         commands: vec![],
         held_jobs: vec![],
+        waiting_jobs: vec![],
+        left_jobs: vec![],
+        own_runner_ends: vec![],
+        github_rate_limits: vec![],
+        github_calls: None,
+        cpu_overcommit_percent: None,
+        hold_seconds: None,
+        overcommit_wait_percent: None,
         docker: None,
+        macos_gpu: None,
+        holds: vec![],
         scale_sets: vec![ScaleSetStatus {
             repo: "org/app".into(),
             name: "mac-a--app-1a2b".into(),
@@ -135,6 +149,7 @@ pub fn status(machine: &str) -> Status {
 
 pub fn report(machine: &str) -> Report {
     Report {
+        class: None,
         status: status(machine),
         activity: Activity {
             cpu_percent: 25.0,
@@ -179,9 +194,19 @@ pub fn event(n: usize) -> JobEvent {
             origin: "claimed".into(),
             boot_ms: Some(2100),
             memory_peak_bytes: None,
+            memory_peak_no_cache_bytes: None,
             disk_peak_bytes: None,
             cpu_usec: None,
             wall_ms: None,
+            stalls_peak: Some(Stalls {
+                memory: Share {
+                    some: 4210,
+                    full: 3010,
+                },
+                cpu: Share { some: 120, full: 0 },
+                io: Share { some: 0, full: 0 },
+            }),
+            host_cpu_peak: Some(Share { some: 1550, full: 0 }),
         }),
     }
 }

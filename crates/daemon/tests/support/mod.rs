@@ -1,5 +1,5 @@
-//! The scaler against the fake GitHub, with real sockets, the real GitHub App client and the real scale set client,
-//! on the real budget and lifecycle. Only the vm-hosts and the Mac's readings are stand-ins.
+//! The scaler against the fake GitHub behind the fake console, with real sockets, the real GitHub App client and the
+//! real scale set client, on the real budget and lifecycle. Only the vm-hosts and the Mac's readings are stand-ins.
 #![allow(dead_code)]
 
 pub mod world;
@@ -43,12 +43,12 @@ use cf_budget::{Size, Turn};
 use cf_daemon::names::job_name;
 use cf_daemon::testing::{Both, EventLog, FakeVms, ReportLog, TestMachines, TestParts, pass, settings_for};
 use cf_daemon::{
-    Claim, HostError, Hosts, MemoryStore, Refusal, Roster, RunnerSpec, Scaler, ScalerConfig, SetRegistry,
-    Slots, Ticket,
+    Capped, Claim, HostError, Hosts, MemoryStore, Refusal, Roster, RunnerSpec, Scaler, ScalerConfig,
+    SetRegistry, Slots, Ticket,
 };
-pub use cf_fake_github::harness::{REPO, TestClock};
-use cf_fake_github::harness::{fast, harness_with as github};
 use cf_fake_github::{FakeGithub, Options};
+pub use cf_harness::{REPO, TestClock};
+use cf_harness::{fast, harness_as as github};
 use cf_scaleset::{Message, MessageSession, ScaleSet, ScaleSetClient, Statistics};
 use cf_vmhost::OutOfMemory;
 
@@ -270,6 +270,10 @@ impl Slots for Spy {
         self.machines.set_turn(ticket, turn);
     }
 
+    fn stands_for(&self, ticket: Ticket, job: Option<cf_console_client::JobRef>) {
+        self.machines.stands_for(ticket, job);
+    }
+
     fn ready(&self, ticket: Ticket) -> bool {
         let ready = self.machines.ready(ticket);
         if ready {
@@ -283,24 +287,54 @@ impl Slots for Spy {
         self.machines.withdraw(ticket);
     }
 
-    fn open_slots(&self, size: Size) -> usize {
-        self.machines.open_slots(size)
+    fn open_slots(&self, size: Size, reach: cf_daemon::Reach) -> usize {
+        self.machines.open_slots(size, reach)
+    }
+
+    fn offer_room(
+        &self,
+        set: &cf_daemon::SetKey,
+        size: Size,
+        kind: Option<cf_daemon::Capped>,
+        reach: cf_daemon::Reach,
+    ) -> usize {
+        self.machines.offer_room(set, size, kind, reach)
+    }
+
+    fn offers_place(&self, size: Size, reach: cf_daemon::Reach) -> bool {
+        self.machines.offers_place(size, reach)
+    }
+
+    fn makes_room_again(&self, size: Size) -> bool {
+        self.machines.makes_room_again(size)
+    }
+
+    fn withdraw_offer(&self, set: &cf_daemon::SetKey) {
+        self.machines.withdraw_offer(set);
+    }
+
+    fn offer_not_sent(&self, set: &cf_daemon::SetKey) {
+        self.machines.offer_not_sent(set);
     }
 
     fn state(&self) -> (bool, String) {
         self.machines.state()
     }
 
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.machines.reserve_docker(size)
+    fn held(&self) -> bool {
+        self.machines.held()
     }
 
-    fn mark_docker(&self, ticket: Ticket) {
-        self.machines.mark_docker(ticket);
+    fn reserve_capped(&self, size: Size, kind: Capped) -> Result<Ticket, Refusal> {
+        self.machines.reserve_capped(size, kind)
     }
 
-    fn docker_room(&self) -> usize {
-        self.machines.docker_room()
+    fn mark_capped(&self, ticket: Ticket, kind: Capped) {
+        self.machines.mark_capped(ticket, kind);
+    }
+
+    fn capped_room(&self, kind: Capped) -> usize {
+        self.machines.capped_room(kind)
     }
 }
 
@@ -351,6 +385,10 @@ impl Hosts for Spy {
 
 pub struct Harness {
     pub fake: FakeGithub,
+    /// The fake console, which holds the App and asks GitHub for the machine.
+    pub console: cf_fake_console::FakeConsole,
+    /// The machine's console client.
+    pub console_client: cf_console_client::Client,
     pub app: cf_ghapp::GitHubApp,
     pub client: ScaleSetClient,
     pub clock: Arc<TestClock>,
@@ -378,18 +416,21 @@ pub async fn harness_with(machines: u32, options: Options) -> Harness {
 
 /// A machine with these budget settings.
 pub async fn harness_on(settings: cf_budget::Settings, options: Options) -> Harness {
-    let cf_fake_github::harness::Harness {
+    let cf_harness::Harness {
         fake,
+        console,
+        console_client,
         app,
         client,
         clock,
-    } = github(options, fast(), Duration::from_secs(10)).await;
+        ..
+    } = github(MACHINE, options, fast(), Duration::from_secs(10)).await;
     let labels = vec!["self-hosted".to_string(), SIZE.label().to_string()];
     let set = client
         .ensure_scale_set("mac-b--cf-2g", &labels)
         .await
         .expect("scale set");
-    let session = client.open_session(set.id, MACHINE).await.expect("session");
+    let session = client.open_session(set.id).await.expect("session");
     let roster = Arc::new(Roster::new());
     let parts = TestParts {
         vms: FakeVms::default(),
@@ -419,6 +460,8 @@ pub async fn harness_on(settings: cf_budget::Settings, options: Options) -> Harn
     });
     Harness {
         fake,
+        console,
+        console_client,
         app,
         client,
         clock,
@@ -458,13 +501,36 @@ pub fn scaler_for(parts: &Parts<'_>, repo: &str) -> TestScaler {
 
 /// A scaler of `repo`'s scale set on the parts' machines, whose jobs get Docker when `docker` says so.
 pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
+    scaler_capped(parts, repo, docker.then_some(Capped::Docker))
+}
+
+/// A scaler of `repo`'s scale set on the parts' machines, whose jobs are of the capped kind.
+pub fn scaler_capped(parts: &Parts<'_>, repo: &str, capped: Option<Capped>) -> TestScaler {
+    scaler_sized(parts, repo, capped, SIZE)
+}
+
+/// A scaler of `repo`'s scale set of machines of `size` on the parts' machines, whose jobs are of the capped kind.
+pub fn scaler_sized(parts: &Parts<'_>, repo: &str, capped: Option<Capped>, size: Size) -> TestScaler {
+    scaler_reaching(parts, repo, capped, size, cf_daemon::Reach::Alone)
+}
+
+/// [`scaler_sized`] of a scale set that hosts of this `reach` serve.
+pub fn scaler_reaching(
+    parts: &Parts<'_>,
+    repo: &str,
+    capped: Option<Capped>,
+    size: Size,
+    reach: cf_daemon::Reach,
+) -> TestScaler {
     Scaler::new(
         ScalerConfig {
             scale_set_id: parts.set.id,
             repo: repo.into(),
             machine: MACHINE.into(),
-            size: SIZE,
-            docker,
+            size,
+            capped,
+            reach,
+            first_labels: vec![],
             cache: cf_daemon::caches::CacheTerms::new(Some(cf_daemon::caches::CacheRepo {
                 id: 1,
                 default_branch: "main".into(),
@@ -485,6 +551,31 @@ pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
 }
 
 impl Harness {
+    /// A scaler of this harness's scale set that serves machines of `size`, on its machines.
+    pub fn scaler_of_size(&self, size: Size) -> TestScaler {
+        self.scaler_reaching(size, cf_daemon::Reach::Alone)
+    }
+
+    /// [`Harness::scaler_of_size`] of a scale set that hosts of this `reach` serve.
+    pub fn scaler_reaching(&self, size: Size, reach: cf_daemon::Reach) -> TestScaler {
+        scaler_reaching(
+            &Parts {
+                client: &self.client,
+                set: &self.set,
+                session: &self.session,
+                slots: &self.slots,
+                hosts: &self.hosts,
+                roster: &self.roster,
+                clock: &self.clock,
+                events: &self.events,
+            },
+            REPO,
+            None,
+            size,
+            reach,
+        )
+    }
+
     pub fn clock_now(&self) -> std::time::SystemTime {
         use cf_ghapp::Clock;
         self.clock.now()
@@ -495,9 +586,11 @@ impl Harness {
         self.fake.add_repo(repo, true);
         let client = ScaleSetClient::new(
             self.app.clone(),
+            self.console_client.clone(),
+            MACHINE,
             1,
             repo,
-            &format!("{}/{repo}", self.fake.url()),
+            &format!("https://github.com/{repo}"),
             Duration::from_secs(10),
         );
         let labels = vec!["self-hosted".to_string(), SIZE.label().to_string()];
@@ -505,7 +598,7 @@ impl Harness {
             .ensure_scale_set(&format!("mac-b--cf-2g--{}", repo.replace('/', "-")), &labels)
             .await
             .expect("scale set");
-        let session = client.open_session(set.id, MACHINE).await.expect("session");
+        let session = client.open_session(set.id).await.expect("session");
         scaler_for(
             &Parts {
                 client: &client,

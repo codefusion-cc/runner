@@ -1,6 +1,8 @@
 //! A job's state machine against the Runner's waits and the ways a job goes wrong.
 
-use cf_guest_proto::{GuestEnd, GuestMessage, OomEvent, PROTOCOL, Process, StopReason, Summary, Usage};
+use cf_guest_proto::{
+    GuestEnd, GuestMessage, OomEvent, PROTOCOL, Pressure, Process, Psi, StopReason, Summary, Usage,
+};
 use cf_vmhost::{Action, End, Event, Limits, Machine, Stage};
 use proptest::prelude::*;
 use std::time::Duration;
@@ -20,6 +22,9 @@ fn usage(memory: u64) -> Usage {
         cpu_usec: 1,
         disk_bytes: 2,
         pids: 3,
+        memory_file_bytes: 0,
+        pressure: None,
+        memory_peak_no_cache_bytes: None,
     }
 }
 
@@ -73,6 +78,77 @@ fn running(limits: Limits) -> Machine {
 
 fn end_of(machine: &Machine) -> Option<End> {
     machine.ended(0).map(|ended| ended.end)
+}
+
+fn beat(cpu_usec: u64, pressure: Option<Pressure>) -> Event {
+    Event::Guest(GuestMessage::Heartbeat(Usage {
+        cpu_usec,
+        pressure,
+        ..usage(1)
+    }))
+}
+
+fn stalls(memory: u32, cpu: u32, io: u32) -> Pressure {
+    let psi = |some| Psi { some, full: some / 2 };
+    Pressure {
+        memory: psi(memory),
+        cpu: psi(cpu),
+        io: psi(io),
+    }
+}
+
+#[test]
+fn the_cpu_load_is_the_cpu_time_used_over_ten_seconds_of_heartbeats() {
+    let mut machine = running(limits());
+    machine.handle(beat(10_000_000, None), s(2));
+    // Heartbeats 2 s apart do not make a load yet: a moment's burst is not how busy a job is.
+    machine.handle(beat(14_000_000, None), s(4));
+    assert_eq!(machine.cpu_load(), None);
+    machine.handle(beat(25_000_000, None), s(12));
+    assert_eq!(machine.cpu_load(), Some(150), "15 s of CPU over 10 s");
+    machine.handle(beat(25_000_000, None), s(22));
+    assert_eq!(machine.cpu_load(), Some(0));
+    // A fresh guest after a reboot counts from zero again: the drop makes no load, the next ten seconds do.
+    machine.handle(beat(500_000, None), s(24));
+    assert_eq!(machine.cpu_load(), Some(0));
+    machine.handle(beat(10_500_000, None), s(30));
+    assert_eq!(machine.cpu_load(), Some(0));
+    machine.handle(beat(20_500_000, None), s(34));
+    assert_eq!(machine.cpu_load(), Some(200));
+}
+
+#[test]
+fn the_pressure_peak_is_the_worst_of_each_stall_over_the_heartbeats_and_the_summary() {
+    let mut machine = running(limits());
+    assert_eq!(machine.pressure_peak(), None);
+    machine.handle(beat(1, Some(stalls(4000, 100, 7))), s(2));
+    machine.handle(beat(2, None), s(4));
+    machine.handle(beat(3, Some(stalls(10, 2500, 3))), s(6));
+    assert_eq!(
+        machine.pressure_peak(),
+        Some(Pressure {
+            memory: Psi {
+                some: 4000,
+                full: 2000
+            },
+            cpu: Psi {
+                some: 2500,
+                full: 1250
+            },
+            io: Psi { some: 7, full: 3 },
+        })
+    );
+    let mut last = summary(GuestEnd::Exited, Some(0), false);
+    last.usage.pressure = Some(stalls(0, 0, 9000));
+    machine.handle(Event::Guest(GuestMessage::Exited(last)), s(8));
+    assert_eq!(
+        machine.pressure_peak().map(|peak| peak.io),
+        Some(Psi {
+            some: 9000,
+            full: 4500
+        })
+    );
+    assert_eq!(machine.pressure_peak().map(|peak| peak.memory.some), Some(4000));
 }
 
 #[test]
@@ -234,9 +310,12 @@ fn a_guest_that_says_why_it_failed_or_speaks_another_protocol_is_not_booted_agai
 #[test]
 fn a_guest_silent_for_60_seconds_is_lost_and_a_heartbeat_keeps_it() {
     let mut machine = running(limits());
-    assert_eq!(machine.handle(Event::Tick, s(60)), []);
+    // A silent guest's machine is still published every 10 s, for what the host reads of it.
+    assert_eq!(machine.handle(Event::Tick, s(59)), [Action::Publish]);
     machine.handle(Event::Guest(GuestMessage::Heartbeat(usage(1))), s(60));
-    assert_eq!(machine.handle(Event::Tick, s(119)), []);
+    assert_eq!(machine.handle(Event::Tick, s(68)), []);
+    assert_eq!(machine.handle(Event::Tick, s(69)), [Action::Publish]);
+    assert_eq!(machine.handle(Event::Tick, s(119)), [Action::Publish]);
     assert_eq!(
         machine.handle(Event::Tick, s(120)),
         [Action::StopVm, Action::Publish]
@@ -747,6 +826,44 @@ fn a_machine_that_fills_its_console_is_stopped_and_never_booted_again() {
     );
 }
 
+#[test]
+fn a_disk_gone_mid_job_fails_it_unless_a_stop_came_first_whose_reason_stays_the_end() {
+    let gone = || Event::DiskGone("the volume went away".into());
+    let (mut machine, _) = Machine::new(limits(), s(0));
+    assert_eq!(machine.handle(gone(), s(1)), [Action::StopVm, Action::Publish]);
+    assert_eq!((machine.boots(), end_of(&machine)), (1, Some(End::BootFailed)));
+
+    let mut machine = running(limits());
+    assert_eq!(machine.handle(gone(), s(2)), [Action::StopVm, Action::Publish]);
+    assert_eq!(
+        (machine.stage(), end_of(&machine)),
+        (Stage::Killing, Some(End::Failed))
+    );
+    assert!(
+        machine
+            .ended(0)
+            .unwrap()
+            .message
+            .unwrap()
+            .contains("volume went away")
+    );
+    assert_eq!(machine.handle(gone(), s(3)), []);
+
+    // A job cancelled, or stopped at its deadline, during its grace is that, not a failure of its own.
+    for reason in [StopReason::Cancelled, StopReason::Timeout] {
+        let mut machine = running(limits());
+        machine.handle(Event::StopAsked { reason, grace: s(30) }, s(2));
+        assert_eq!(machine.stage(), Stage::Stopping);
+        machine.handle(gone(), s(3));
+        assert_eq!(end_of(&machine), Some(End::of_stop(reason)));
+    }
+
+    let mut machine = running(limits());
+    machine.handle(exited(0), s(2));
+    assert_eq!(machine.handle(gone(), s(3)), [Action::StopVm, Action::Publish]);
+    assert_eq!(end_of(&machine), Some(End::Ok));
+}
+
 fn any_event() -> impl Strategy<Value = Event> {
     let reason = prop_oneof![
         Just(StopReason::Cancelled),
@@ -762,6 +879,7 @@ fn any_event() -> impl Strategy<Value = Event> {
         Just(Event::VmExited("x".into())),
         Just(Event::Tick),
         Just(Event::ConsoleFull),
+        Just(Event::DiskGone("x".into())),
         Just(hello()),
         Just(ready()),
         Just(Event::Guest(GuestMessage::Heartbeat(usage(1)))),

@@ -59,7 +59,35 @@ impl GuestFiles {
             .collect(),
             network,
             console: console.to_path_buf(),
+            layer_bytes: None,
+            macos: None,
         }
+    }
+}
+
+impl GuestFiles {
+    /// A container's specification: the image named by the disk it would be in a machine, which the engine's
+    /// container runs as its root, and no disk of the job's own: its layer holds what it writes, up to the size its
+    /// disk would have.
+    pub(crate) fn container(
+        &self,
+        memory_bytes: u64,
+        cpus: usize,
+        scratch_bytes: u64,
+        network: Network,
+        console: &Path,
+    ) -> VmSpec {
+        let mut spec = self.machine(
+            Path::new("/nonexistent"),
+            Vec::new(),
+            memory_bytes,
+            cpus,
+            network,
+            console,
+        );
+        spec.disks.retain(|disk| disk.id == IMAGE_DISK);
+        spec.layer_bytes = Some(scratch_bytes);
+        spec
     }
 }
 
@@ -136,22 +164,32 @@ pub fn copy(template: &Path, to: &Path) -> Result<(), String> {
     copy_data(template, to).map_err(|error| say("the job's disk", error))
 }
 
+/// An APFS clone of `from` at `to`, with `clonefile`'s `flags`; false when the file system makes none (or off
+/// macOS, where there is no `clonefile`).
+pub(crate) fn clonefile(from: &Path, to: &Path, flags: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let (Ok(from), Ok(to)) = (
+            CString::new(from.as_os_str().as_bytes()),
+            CString::new(to.as_os_str().as_bytes()),
+        ) {
+            // SAFETY: clonefile reads two NUL terminated paths that live for the call.
+            return unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), flags) } == 0;
+        }
+    }
+    let _ = (from, to, flags);
+    false
+}
+
 /// A copy that shares every block with `from` until one of the two is written, made in one step, readable by this
 /// user alone: APFS's clonefile on a Mac, FICLONE on Linux (btrfs, XFS). A file system that cannot share blocks is
 /// an error and leaves no file: what such a copy would cost is the caller's to decide.
 pub fn clone(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let (Ok(source), Ok(target)) = (
-            CString::new(from.as_os_str().as_bytes()),
-            CString::new(to.as_os_str().as_bytes()),
-        ) else {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        };
-        // SAFETY: clonefile reads two NUL terminated paths.
-        if unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        if clonefile(from, to, 0) {
             return Ok(());
         }
         Err(std::io::Error::last_os_error())

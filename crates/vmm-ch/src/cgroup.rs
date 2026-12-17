@@ -71,6 +71,22 @@ pub fn resident(current: u64, stat: &str) -> u64 {
     current.saturating_sub(file.saturating_sub(shared))
 }
 
+/// What a machine read from and wrote to the disks: the sum of the `/proc/<pid>/io` of its processes that could be
+/// read. The monitor's are what count; pasta's are not this user's to read, and it touches no disk. `None` when not
+/// one of them could be read.
+pub fn disk_io(files: impl IntoIterator<Item = impl AsRef<str>>) -> Option<cf_vmm::DiskIo> {
+    files
+        .into_iter()
+        .filter_map(|text| {
+            let text = text.as_ref();
+            Some(cf_vmm::DiskIo {
+                read_bytes: counter(text, "read_bytes:")?,
+                written_bytes: counter(text, "write_bytes:")?,
+            })
+        })
+        .reduce(cf_vmm::DiskIo::plus)
+}
+
 /// The controllers a cgroup's children must have for machines: memory and pids always, cpuset where the delegation
 /// has it. `None` when one that must be there is not.
 pub fn wanted(available: &str) -> Option<Vec<&'static str>> {
@@ -111,6 +127,31 @@ pub fn owner(name: &str) -> Option<u32> {
     }
     index.parse::<u64>().ok()?;
     host.parse().ok()
+}
+
+/// The file in a machine's folder that names the vm-host that made it, as [`cf_vmm::Owner::label`] writes it. The
+/// machine's cgroup has the folder's name, so it names the cgroup's vm-host too.
+pub const OWNER_FILE: &str = "owner";
+
+/// Whether the vm-host that made the machine `name`, whose number the name holds (`pid`, [`owner`]), still runs.
+/// The machine's folder in `dir` names its owner: the process of that number, start and boot. A folder a Runner
+/// before this one made names none; then the number alone answers, as it did then.
+pub fn host_runs(dir: &std::path::Path, name: &str, pid: u32) -> bool {
+    match std::fs::read_to_string(dir.join(name).join(OWNER_FILE)) {
+        Ok(text) => cf_vmm::Owner::parse(&text).is_some_and(|owner| owner.pid == pid && owner.alive()),
+        Err(_) => pid_runs(pid),
+    }
+}
+
+/// Whether any process has this number; one of another user's counts.
+fn pid_runs(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill with signal 0 takes no pointers and sends nothing.
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 /// Whether a machine may run where its cgroup has no [`SWAP_MAX`]: only when the host swaps to nothing, as
@@ -245,10 +286,16 @@ mod linux {
         }
 
         /// Removes what machines of hosts that are gone left: the cgroup of a machine is named after the process
-        /// that started it ([`super::owner`]), and one whose process is not `alive` is killed and removed.
-        pub fn sweep(&self, alive: impl Fn(u32) -> bool) {
+        /// that started it ([`super::owner`]), and one whose process is not `alive` (given the cgroup's name and
+        /// that number) is killed and removed.
+        pub fn sweep(&self, alive: impl Fn(&str, u32) -> bool) {
             for (owner, group) in self.groups() {
-                if !alive(owner) {
+                let name = group
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if !alive(name, owner) {
                     group.remove(Duration::from_secs(1));
                 }
             }
@@ -452,6 +499,22 @@ mod linux {
             Some(super::resident(current, &stat))
         }
 
+        /// How long its vCPUs waited for the host's CPUs, from its `cpu.pressure`; `None` on a kernel without
+        /// pressure stall information.
+        pub fn cpu_pressure(&self) -> Option<cf_vmm::Psi> {
+            cf_host_linux::parse::psi(&fs::read_to_string(self.path.join("cpu.pressure")).ok()?).ok()
+        }
+
+        /// What its processes read from and wrote to the disks ([`super::disk_io`]).
+        pub fn disk_io(&self) -> Option<cf_vmm::DiskIo> {
+            let pids = fs::read_to_string(self.path.join("cgroup.procs")).ok()?;
+            super::disk_io(
+                pids.lines().filter_map(|pid| {
+                    fs::read_to_string(Path::new("/proc").join(pid.trim()).join("io")).ok()
+                }),
+            )
+        }
+
         /// The most memory it held since it was made, `memory.peak` (kernel 5.19 and later).
         pub fn peak(&self) -> Option<u64> {
             fs::read_to_string(self.path.join("memory.peak"))
@@ -497,6 +560,65 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cf_vmm::DiskIo;
+
+    /// `/proc/<pid>/io` as Linux writes it.
+    fn proc_io(read: u64, written: u64) -> String {
+        format!(
+            "rchar: 7340032\nwchar: 1048576\nsyscr: 120\nsyscw: 40\nread_bytes: {read}\nwrite_bytes: {written}\n\
+             cancelled_write_bytes: 4096\n"
+        )
+    }
+
+    #[test]
+    fn a_machines_disk_bytes_are_its_processes_storage_bytes_added_up() {
+        let monitor = proc_io(289_129_984, 4_573_347_840);
+        let helper = proc_io(4096, 0);
+        assert_eq!(
+            disk_io([monitor.as_str(), helper.as_str()]),
+            Some(DiskIo {
+                read_bytes: 289_129_984 + 4096,
+                written_bytes: 4_573_347_840,
+            })
+        );
+        assert_eq!(
+            disk_io([monitor.as_str()]),
+            Some(DiskIo {
+                read_bytes: 289_129_984,
+                written_bytes: 4_573_347_840,
+            }),
+            "rchar and wchar count the page cache's bytes too: only the disk's count"
+        );
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_read_counts_nothing_and_none_read_is_none() {
+        let monitor = proc_io(1 << 30, 2 << 30);
+        let expected = Some(DiskIo {
+            read_bytes: 1 << 30,
+            written_bytes: 2 << 30,
+        });
+        // A kernel without task I/O accounting, a file cut short, a number that is not one.
+        for broken in [
+            "",
+            "read_bytes: 5\n",
+            "read_bytes: -1\nwrite_bytes: 2\n",
+            "read_bytes 5\nwrite_bytes 6\n",
+        ] {
+            assert_eq!(disk_io([broken, monitor.as_str()]), expected, "{broken:?}");
+            assert_eq!(disk_io([broken]), None, "{broken:?}");
+        }
+        assert_eq!(disk_io([""; 0]), None);
+        let full = format!("read_bytes: {}\nwrite_bytes: {}\n", u64::MAX, u64::MAX);
+        assert_eq!(
+            disk_io([full.as_str(), monitor.as_str()]),
+            Some(DiskIo {
+                read_bytes: u64::MAX,
+                written_bytes: u64::MAX,
+            }),
+            "a sum past what a number holds stays at the most"
+        );
+    }
 
     #[test]
     fn a_machine_is_capped_at_its_size_and_overhead_without_swap() {
@@ -598,6 +720,70 @@ mod tests {
             assert_eq!(owner(name), None, "{name:?}");
         }
         assert!(plain_name(&machine_name(u32::MAX, u64::MAX)));
+    }
+
+    /// A machine's folder names its vm-host by number, start and boot: a number the kernel gave to another process
+    /// since (pid 1 after a reboot, any process after a wrap) is not its vm-host, and what it left goes.
+    #[test]
+    fn a_machine_is_its_vm_hosts_only_while_that_very_process_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let this = cf_vmm::Owner::this().unwrap();
+        let made = |name: &str, owner: Option<String>| {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            if let Some(owner) = owner {
+                std::fs::write(dir.path().join(name).join(OWNER_FILE), owner).unwrap();
+            }
+            name.to_string()
+        };
+        let pid = this.pid;
+        let own = made(&machine_name(pid, 0), Some(this.label()));
+        assert!(host_runs(dir.path(), &own, pid), "this process's");
+        let init = cf_vmm::Owner::of(1).unwrap_or(cf_vmm::Owner {
+            pid: 1,
+            start: 1,
+            boot: this.boot,
+        });
+        for (n, (pid, owner)) in [
+            (
+                1,
+                cf_vmm::Owner {
+                    start: init.start + 1,
+                    ..init
+                }
+                .label(),
+            ),
+            (
+                pid,
+                cf_vmm::Owner {
+                    start: this.start + 1,
+                    ..this
+                }
+                .label(),
+            ),
+            (
+                pid,
+                cf_vmm::Owner {
+                    boot: this.boot ^ 1,
+                    ..this
+                }
+                .label(),
+            ),
+            // The number in the name and the file's must be one.
+            (1, this.label()),
+            (pid, "not an owner".into()),
+            (pid, String::new()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = made(&machine_name(pid, n as u64 + 1), Some(owner.clone()));
+            assert!(!host_runs(dir.path(), &name, pid), "{name}: {owner:?}");
+        }
+        // A folder of a Runner before owners were written down: the number alone, as then.
+        let earlier = made(&machine_name(pid, 99), None);
+        assert!(host_runs(dir.path(), &earlier, pid));
+        let gone = made(&machine_name(u32::MAX - 1, 99), None);
+        assert!(!host_runs(dir.path(), &gone, u32::MAX - 1));
     }
 
     #[test]

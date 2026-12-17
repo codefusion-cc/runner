@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cf_budget::{HostError, HostFacts, Mode, Settings};
+use cf_budget::{HostError, HostFacts, Mode, Sandbox, Settings};
 use cf_host_macos::{
     MacHost, battery, boot_session, boot_time, cpu_percent, host_name, load, model, performance_cores,
     program_of,
@@ -29,12 +29,28 @@ impl Platform for Mac {
     const SYSTEM: &'static str = "macOS";
     const SERVICE_LOG: &'static str = "launchd.log";
 
-    fn host(state_dir: &Path) -> Result<MacHost, HostError> {
-        MacHost::new(state_dir)
+    fn host(state_dir: &Path, also: &[&Path]) -> Result<MacHost, HostError> {
+        Ok(also.iter().fold(MacHost::new(state_dir)?, |host, folder| {
+            host.also_watching(folder)
+        }))
     }
 
-    fn settings(facts: HostFacts, mode: Mode) -> Settings {
-        Settings::for_host(facts, mode).on_fast_cores(performance_cores())
+    fn settings(facts: HostFacts, mode: Mode, trusted: bool, sandbox: Sandbox) -> Settings {
+        let fast = performance_cores();
+        let settings = Settings::for_host(facts, mode).on_fast_cores(fast);
+        let settings = match sandbox {
+            Sandbox::Vm => settings,
+            Sandbox::Container => settings.in_containers(),
+        };
+        if trusted {
+            settings.one_at_a_time(fast)
+        } else {
+            settings
+        }
+    }
+
+    fn disk_bytes(folder: &Path) -> Option<u64> {
+        MacHost::new(folder).ok()?.disk_total_bytes()
     }
 
     fn boot_session() -> Option<String> {

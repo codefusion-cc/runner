@@ -15,6 +15,15 @@ pub trait Scaler: Send {
     /// sends it again. Returns how many Actions runners the machine would take now, which the next wait carries to the
     /// service. An error ends the session without acknowledging the message.
     fn scale(&mut self, message: Option<&Message>) -> impl Future<Output = Result<usize, Error>> + Send;
+
+    /// The number the last [`Scaler::scale`] returned never reached the service: the scaler is asked again before
+    /// any wait carried it.
+    fn not_sent(&mut self) {}
+
+    /// The service ended a wait with nothing: no message came to this session from before the wait began until it
+    /// ended. It comes just before the [`Scaler::scale`] with `None` that follows, and not for a wait a nudge ended.
+    /// The wait began after the last [`Scaler::scale`] returned.
+    fn heard_nothing(&mut self) {}
 }
 
 /// Asks [`listen`] and [`supervise`] to stop.
@@ -82,16 +91,34 @@ pub async fn listen_nudged(
         if stop.is_set() {
             return Ok(());
         }
+        // A nudge kept while the scaler or an acknowledgement was busy: the scaler is asked again before the wait,
+        // and the number it gave before goes to the service with no wait.
+        let rang = tokio::select! {
+            biased;
+            () = nudge.notified() => true,
+            () = std::future::ready(()) => false,
+        };
+        if rang {
+            scaler.not_sent();
+            capacity = scaler.scale(None).await?;
+            continue;
+        }
         let polled = tokio::select! {
             biased;
             () = stop.wait() => return Ok(()),
             // The wait is given up; a message it was about to bring stays in the session's queue and comes with
             // the next one.
-            () = nudge.notified() => None,
+            () = nudge.notified() => {
+                capacity = scaler.scale(None).await?;
+                continue;
+            }
             polled = session.poll(handled, capacity) => polled?,
         };
         match polled {
-            None => capacity = scaler.scale(None).await?,
+            None => {
+                scaler.heard_nothing();
+                capacity = scaler.scale(None).await?;
+            }
             Some(message) if message.id > 0 && message.id <= handled => {
                 tracing::debug!(
                     id = message.id,
@@ -232,6 +259,7 @@ mod tests {
                 body: String::new(),
                 retry_after: Some(Duration::from_secs(secs)),
                 server_time: None,
+                rate: None,
             }))
         };
         let mut backoff = Backoff::new(

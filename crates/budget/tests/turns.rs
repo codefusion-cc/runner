@@ -12,6 +12,9 @@ fn pull(repo: &str) -> Turn {
         urgent: false,
         repo: repo.into(),
         refusable: false,
+        first: false,
+        macos: false,
+        pool: false,
     }
 }
 
@@ -20,6 +23,9 @@ fn main_of(repo: &str) -> Turn {
         urgent: true,
         repo: repo.into(),
         refusable: false,
+        first: false,
+        macos: false,
+        pool: false,
     }
 }
 
@@ -86,6 +92,20 @@ fn a_job_passed_over_for_the_defer_limit_beats_a_fresh_main_job() {
     let fresh = queue(&mut budget, 60 + limit, main_of("acme/other"));
     assert_eq!(budget.line(secs(60 + limit)), [old, early, fresh]);
     assert_eq!(drain(&mut budget, running, 61 + limit), [old, early, fresh]);
+}
+
+#[test]
+fn a_job_assigned_while_the_clock_was_behind_does_not_pass_one_that_waited_longer() {
+    let limit = DEFER_LIMIT.0 / 1000;
+    let (mut budget, running) = full();
+    let old = queue(&mut budget, 200, pull("acme/shop"));
+    // The clock goes back before the next job comes: by its time it came first, and it would reach the defer
+    // limit before the job that waited longer.
+    let later = queue(&mut budget, 100, pull("acme/shop"));
+    // A calm minute is watched before the room comes, so a job may start then.
+    watch(&mut budget, 40 + limit, 99 + limit, |_| {});
+    assert_eq!(budget.line(secs(100 + limit)), [old, later]);
+    assert_eq!(drain(&mut budget, running, 100 + limit), [old, later]);
 }
 
 #[test]
@@ -200,7 +220,7 @@ proptest! {
             }
             while next < jobs.len() && arrive_at <= at {
                 let job = &jobs[next];
-                let turn = Turn { urgent: job.urgent, repo: format!("acme/{}", job.repo), refusable: false };
+                let turn = Turn { urgent: job.urgent, repo: format!("acme/{}", job.repo), refusable: false, first: false, macos: false, pool: false };
                 match budget.assign_in_turn(secs(at), Size::G8, turn) {
                     Assigned::Start(grant) => {
                         prop_assert!(running.is_none() && waiting.is_empty());

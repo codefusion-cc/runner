@@ -11,14 +11,19 @@ mod adapters;
 pub mod caches;
 pub mod docker_check;
 mod ends;
+pub mod evidence;
+pub mod first;
 pub mod held;
+pub mod holds;
 mod log;
+pub mod log_tail;
 mod machines;
 mod making;
 pub mod names;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod platform;
 mod queued;
+mod rate_limit;
 mod records;
 mod roster;
 mod scaler;
@@ -35,23 +40,31 @@ pub use adapters::SetRegistry;
 pub use ends::{EndKind, machine_end};
 pub use log::{Lines, ROLL_AT};
 pub use machines::{
-    Answer, DOCKER_FULL, JobReport, MachineConfig, MachineFacts, MachineParts, MachineStatus, Machines,
-    RESULT_WAIT, Registration, Reports, SizeRoom, Snapshot,
+    Answer, DOCKER_FULL, InLine, JobReport, MachineConfig, MachineFacts, MachineParts, MachineStatus,
+    Machines, OFFER_STANDS, RESULT_WAIT, Registration, Reports, SizeRoom, Snapshot,
 };
+pub use making::PASSED_LIMIT;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use platform::{HostMachines, HostService, HostSetup, Platform, This, host_service, records_dir};
+pub use platform::{
+    HostMachines, HostService, HostSetup, Platform, This, budget_settings, host_service, job_disks_bytes,
+    records_dir, state_disk_bytes,
+};
+pub use rate_limit::{RETRY_CEILING, RETRY_FLOOR, RETRY_SPREAD, retry_at};
 pub use records::{
     Disagrees, DiskStore, Ending, GithubJob, MemoryStore, RULES, Record, SavedSlot, Store, TestRunFacts,
     Upgrade,
 };
 pub use roster::{JobInfo, Roster, Runner};
-pub use scaler::{IDLE_GRACE, PROMISE_TTL, Scaler, ScalerConfig, WasOutOfMemory, reconcile};
+pub use scaler::{
+    IDLE_GRACE, PLACE_LIMIT, PROMISE_TTL, Room, Scaler, ScalerConfig, WasOutOfMemory, reconcile,
+};
 pub use service::{
-    Console, HostExtras, LoggedReports, Nudge, OutboxReports, STALL_WARN_AFTER, Service, ServiceConfig,
-    ServiceParts, SetState, iso, job_event,
+    Console, HeldKey, HostExtras, KEY_NOT_ASKED, LoggedReports, NAME_KEPT_UNANSWERED, Nudge, OutboxReports,
+    STALL_WARN_AFTER, Service, ServiceConfig, ServiceParts, SetState, iso, job_event,
 };
 pub use traits::{
-    Claim, EventKind, Events, HostError, Hosts, JobEvent, Jobs, Refusal, Registry, RunnerSpec, Slots, Ticket,
+    Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Jobs, Reach, Refusal, Registry, RunnerSpec,
+    SetKey, Slots, Ticket,
 };
 pub use turns::turn_of;
 pub use vms::{Seen, VmError, VmHosts, Vms};

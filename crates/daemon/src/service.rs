@@ -5,37 +5,44 @@
 //! test drives them one at a time; [`Service::run`] is the loop that calls them until it is told to stop.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
-    Activity, Answer, Client, Command, CommandResult, DockerStatus, HeldJobs, HostStatus, JobCache,
-    JobCacheEvent, JobKind, JobLimits, MAX_JOB_CACHE_EVENTS, MAX_JOB_CACHES, MAX_RUNNERS, MAX_SCALE_SETS,
-    MachineInfo, Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage, ScaleSetStatus, SizeStatus,
-    Status, Update,
+    Activity, Answer, Client, Command, CommandResult, CpuWait, DeployReserve, DockerStatus, GithubCallTotals,
+    GithubRateLimit, HeldJobs, HostStatus, JobCache, JobCacheEvent, JobKind, JobLimits, JobRef, MAX_HOLDS,
+    MAX_JOB_CACHE_EVENTS, MAX_JOB_CACHES, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS, MAX_WAITING_JOBS,
+    MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage,
+    ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update, WaitingJob,
 };
-use cf_ghapp::{Clock, GitHubApp, Repo};
-use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
-use cf_workflows::{LabelSet, self_hosted_with};
+use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
+use cf_scaleset::{
+    Backoff, MessageSession, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise,
+};
+use cf_workflows::{LabelSet, TRUSTED_LABEL, self_hosted_with};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
 use crate::caches::{CacheRepo, CacheTerms};
-use crate::held::{self, HeldSet, OwnRunners, SetView};
+use crate::first::{self, First};
+use crate::held::{self, ChaseWord, Chasing, HeldSet, OwnRunners, QueueLooks, SetView};
+use crate::holds::{self as local, Hold, LocalStatus, StatusKept, StatusMachine, StatusSize, StatusWaiting};
+use crate::log_tail;
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
 use crate::names::{ServePolicy, scale_set_name};
 use crate::queued::{Bounds, Look, Queued, QueuedSet};
+use crate::rate_limit::{Limit, Limits};
 use crate::roster::{Roster, Runner};
-use crate::scaler::{Scaler, ScalerConfig, Start, reconcile, start_runner};
+use crate::scaler::{Room, Scaler, ScalerConfig, Start, reconcile, start_runner};
 use crate::secs;
 use crate::test_run::{self, Admission, TestRun, Waited};
-use crate::traits::{Claim, EventKind, Hosts, Slots, Ticket};
+use crate::traits::{Capped, Claim, EventKind, Hosts, Reach, Slots, Ticket};
 use crate::update::{Pending, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, commit_from_args};
 use crate::vms::Vms;
 
@@ -100,7 +107,8 @@ pub struct ServiceConfig {
     /// How often the settings file is looked at.
     pub settings_every: Duration,
     /// How often the jobs GitHub has queued are read, for the label sets the default branch's workflows do not
-    /// name: a pull request's new workflow or labels.
+    /// name (a pull request's new workflow or labels) and the jobs GitHub holds back, while the host could act on
+    /// them ([`crate::held::QueueLooks`]).
     pub queue_every: Duration,
     /// How long one read of every repository's queue may take in all; a repository not read in time keeps what it
     /// has.
@@ -109,6 +117,29 @@ pub struct ServiceConfig {
     pub queued_keep: Duration,
     /// The most label sets of queued jobs served for one repository, and for the host: the newest are.
     pub queued_bounds: (usize, usize),
+    /// Where a GitHub App key this host held before the console held it would be (`<the old app_dir>/app.pem`), as
+    /// the update that deleted it remembered: reported to the console while a file is there (`appKeyFile`).
+    pub app_key_file: Option<PathBuf>,
+    /// What the report says of the GitHub App's key from the start (`appKeyKept`) on a host that holds no key it
+    /// signs with: why its settings still name the key's folder (its key file is missing and no take-out of this
+    /// Runner deleted it, or the settings file could not be written once one did).
+    pub app_key_said: Option<String>,
+    /// How often a trusted host asks the console for an Actions runner while it has none: the console answers
+    /// that no trusted job waits, with a time to ask again, until one does.
+    pub trusted_every: Duration,
+    /// Where other volumes are mounted, and this Mac's macOS version: what decides whether the macOS store is there
+    /// and its image runs here ([`cf_vmhost::macos::check`]).
+    pub macos_host: (PathBuf, Option<String>),
+    /// How often the macOS store and the job disks' own folder are looked at again: whether this host runs macOS
+    /// jobs, and Linux jobs.
+    pub look_every: Duration,
+    /// How long a look at the macOS store or the job disks' folder, on a thread of its own, may go without ending:
+    /// macOS may hold every open on a volume (a privacy prompt nobody answers at the Mac's screen, a disk that hangs).
+    /// Past it the folder does not answer until the look ends. Well over a disk waking up or a left machine ended.
+    pub look_answer: Duration,
+    /// A number from 0 to 1 at random: where in [`crate::RETRY_SPREAD`] after a rate limit's reset this host asks
+    /// GitHub again, so hosts that share the limit do not ask together.
+    pub jitter: fn() -> f64,
 }
 
 impl ServiceConfig {
@@ -139,9 +170,50 @@ impl ServiceConfig {
             queue_budget: Duration::from_secs(45),
             queued_keep: Duration::from_secs(30 * 60),
             queued_bounds: (8, 32),
+            app_key_file: None,
+            app_key_said: None,
+            trusted_every: Duration::from_secs(15),
+            macos_host: (
+                PathBuf::from(cf_vmhost::macos::VOLUMES),
+                cf_vmhost::macos::host_version(),
+            ),
+            look_every: Duration::from_secs(30),
+            look_answer: Duration::from_secs(30),
+            jitter: rand::random::<f64>,
         }
     }
 }
+
+/// The Runners App's key a host still holds from before the console held it (rollout step 3 of the console's
+/// `docs/RUNNERS.md`). While it does, the Runner reads GitHub and makes its scale set calls with the key, as before
+/// the console made them, and asks the console's scale set calls at each discovery whether they answer this host:
+/// once one did, it takes the key out ([`HeldKey::take_out`]) and starts again, and from then on goes through the
+/// console. Until then its report says why it keeps the key (`appKeyKept`).
+pub struct HeldKey {
+    /// The key's tokens, which the service's GitHub App client signs for too.
+    pub tokens: Arc<KeyTokens>,
+    /// The key file, which the report names while the host holds it (`appKeyFile`).
+    pub file: PathBuf,
+    /// Deletes the key file and takes its folder out of the settings, so that the Runner that starts next goes
+    /// through the console: what it did once the key is gone (the settings may still name its folder, and say why),
+    /// or why the key stays. Called only right after a call of the console's scale set calls that this host made was
+    /// answered.
+    pub take_out: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+}
+
+impl std::fmt::Debug for HeldKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldKey")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The most characters of `appKeyKept` the console reads.
+const KEY_KEPT_MAX: usize = 300;
+
+/// What the report says while a host keeps the key because the console's scale set calls were not asked yet.
+pub const KEY_NOT_ASKED: &str = "the console's scale set calls were not asked yet";
 
 /// The console and the job events that wait for it.
 pub struct Console {
@@ -181,8 +253,9 @@ pub struct SetState {
     pub labels: Vec<String>,
     /// The size of its machines.
     pub size: Size,
-    /// Whether its jobs get a Docker daemon (`cf-docker`).
-    pub docker: bool,
+    /// The kind its jobs are of when the host runs only so many of them at once: Docker (`cf-docker`) or macOS
+    /// (`cf-macos-gpu`).
+    pub capped: Option<Capped>,
     /// What its jobs need to get the repository's cache now; none when they get none ([`CacheRepo::of`]).
     pub cache: CacheTerms,
     /// Why its listener is not listening, when it is not.
@@ -193,8 +266,8 @@ pub struct SetState {
     pub statistics: Option<Statistics>,
     /// Why a job assigned to it can never start on this Mac, when one cannot.
     pub never: Option<String>,
-    /// Since when every poll of its listener offered GitHub room beyond the jobs GitHub counts as assigned to it;
-    /// none while the last did not, or none listens.
+    /// Since when every poll of its listener offered GitHub room beyond the jobs GitHub counts as assigned to it, or
+    /// found the room offered by another scale set's poll; none while the last found none, or none listens.
     pub room_since: Option<SystemTime>,
 }
 
@@ -219,6 +292,18 @@ struct QueueRead {
     problems: Vec<String>,
 }
 
+/// The console's word on held jobs in force at `now`, said in the log when it lapsed just now.
+fn chase_in_force(word: &mut ChaseWord, now: SystemTime) -> Chasing {
+    let (chasing, lapsed) = word.in_force(now);
+    if lapsed {
+        tracing::info!(
+            after_s = held::CHASE_KEPT.as_secs(),
+            "this host chases every group of held jobs it sees again: the console has not answered for as long"
+        );
+    }
+    chasing
+}
+
 /// The jobs the REST view calls queued in the repositories one look read.
 #[derive(Debug, Default)]
 struct QueuedNow {
@@ -237,12 +322,14 @@ struct QueuedJobs {
     jobs: Vec<(i64, i64)>,
 }
 
-/// The jobs GitHub holds back from scale sets with room, as the last look at the queue found them, and the Actions
-/// runners of their own the scale sets got ([`crate::held`]).
+/// The jobs GitHub holds back from scale sets with room, as the last look at the queue found them, the Actions
+/// runners of their own the scale sets got, and which of them the console's word says this host chases
+/// ([`crate::held`]).
 #[derive(Debug, Default)]
 struct Held {
     sets: Vec<HeldSet>,
     own: OwnRunners,
+    chase: ChaseWord,
 }
 
 #[derive(Clone)]
@@ -251,7 +338,7 @@ struct Wanted {
     client: ScaleSetClient,
     labels: Vec<String>,
     size: Size,
-    docker: bool,
+    capped: Option<Capped>,
     cache: Option<CacheRepo>,
 }
 
@@ -259,6 +346,15 @@ struct Serving {
     stop: ShutdownTrigger,
     task: JoinHandle<()>,
     state: Arc<Mutex<SetState>>,
+}
+
+/// Why a public repository gets no deploy set, and the report's line for one whose workflows or queue name one.
+const PUBLIC_DEPLOYS: &str = "deploy jobs run for private repositories only";
+
+/// The label sets of the deploy sizes, which every served private repository has: `[cf-deploy]` and
+/// `[cf-deploy-4g]`.
+fn deploy_sets() -> impl Iterator<Item = LabelSet> {
+    Size::DEPLOY.into_iter().map(|size| LabelSet::new([size.label()]))
 }
 
 /// Everything the service is made of.
@@ -287,6 +383,21 @@ pub struct ServiceParts<H, V> {
     /// The settings file the Runner started with, whose changes it takes up by starting again; none to take up
     /// none.
     pub settings: Option<Arc<dyn SettingsFile>>,
+    /// Where the console's last word on the pause is kept, so that a Runner that starts again (after an update, a
+    /// crash) takes no job on a paused host before the console says so again; none to keep it in memory only.
+    pub pause: Option<PathBuf>,
+    /// The folder of the holds set on the machine itself ([`crate::holds`]), read at the start and on every tick;
+    /// none for a service that has none.
+    pub holds: Option<PathBuf>,
+    /// Where the service writes what it sees for the commands on the machine ([`LocalStatus`]); none to write
+    /// nothing.
+    pub status: Option<PathBuf>,
+    /// The Runners App's key the host still holds, until the console's scale set calls answered it; none on a host
+    /// that goes through the console alone. `app` signs with it too.
+    pub held_key: Option<HeldKey>,
+    /// The service's own log ([`crate::log_tail::log_file`]), whose newest lines the console's `log-tail` reads;
+    /// none for a service that offers no `log-tail`.
+    pub log: Option<PathBuf>,
 }
 
 struct Shared<H, V> {
@@ -311,18 +422,36 @@ struct Shared<H, V> {
     /// Where the next look at the queues starts among the repositories: the first one the last look had no time
     /// for, so that no repository is late every time.
     queue_cursor: AtomicUsize,
+    /// When the queue was read, or a read left out while the host could act on nothing it found.
+    queue_looks: Mutex<QueueLooks>,
+    /// The installations GitHub refused for its rate limit, whose calls wait for its reset.
+    limits: Mutex<Limits>,
     results: Mutex<Vec<CommandResult>>,
     /// Registrations GitHub would not remove, and when each is tried again.
     refused: Mutex<BTreeMap<String, Instant>>,
+    /// Held through a sweep: the service's own and an uninstall's take turns, so no removal is sent twice.
+    sweeping: AsyncMutex<()>,
     console_paused: Mutex<bool>,
+    /// The holds set on the machine itself, as last read.
+    local_holds: Mutex<Vec<Hold>>,
+    holds_dir: Option<PathBuf>,
+    status_file: Option<PathBuf>,
+    /// The status last written, but for its time, and when: written again when it changes, and at least every
+    /// [`local::STATUS_EVERY`] so a reader can tell a Runner that writes from one that stopped.
+    status_written: Mutex<Option<(LocalStatus, Instant)>>,
     /// The outbox's count of queued events as of the last report, and whether the console took that report: news
     /// goes to a console that answers at once, and to one that does not with the next report in its turn.
     told: Mutex<(u64, bool)>,
+    /// Reports in a row the console did not answer: past [`NAME_KEPT_UNANSWERED`] the size it named this host to make
+    /// room for is dropped, for no console can name another host meanwhile.
+    unanswered: AtomicUsize,
     /// Jobs that wait while the Mac could run them, since the first look that saw them.
     stall: Mutex<Option<Stall>>,
     held: Mutex<Held>,
     updates: Option<Arc<dyn SelfUpdate>>,
     results_file: Option<PathBuf>,
+    pause_file: Option<PathBuf>,
+    log_file: Option<PathBuf>,
     update: Mutex<Updating>,
     settings: Option<Arc<dyn SettingsFile>>,
     applying: Mutex<Applying>,
@@ -335,6 +464,13 @@ struct Shared<H, V> {
     looked: AtomicBool,
     /// Whether the last look at the Docker check found Docker refused: a change reads the label sets again.
     docker_refused: AtomicBool,
+    /// Whether this host runs macOS jobs, as last looked at ([`Service::look_at_macos`]).
+    macos: Mutex<VolumeLook>,
+    /// Whether the job disks' own folder takes Linux jobs' disks, as last looked at ([`Service::look_at_job_disks`]).
+    job_disks: Mutex<VolumeLook>,
+    /// The key the host still holds, and why it keeps it (for the report): none once taken out.
+    held_key: Option<HeldKey>,
+    key_kept: Mutex<Option<String>>,
     /// Rung when the label sets are to be read again before the next discovery in its turn: the looks at GitHub
     /// take it one at a time with the others.
     rediscover: Notify,
@@ -395,6 +531,9 @@ pub struct Service<H, V> {
 
 /// The longest `discoveryError`, scale set `error` and command result `message` the console reads (it takes four
 /// times the bound of a text and cuts it; over that it refuses the whole report).
+/// Reports in a row the console may leave unanswered before this host stops making room for the size it named.
+pub const NAME_KEPT_UNANSWERED: usize = 3;
+
 const STATUS_TEXT_MAX: usize = 1000;
 /// The longest `hostError` the console keeps.
 const HOST_ERROR_MAX: usize = 300;
@@ -403,9 +542,100 @@ const MAX_LABELS: usize = 30;
 /// How many repositories' queues are read at once.
 const QUEUE_READS: usize = 4;
 
+/// Whether this host runs the jobs a folder on another volume is for (the macOS store, the job disks' own folder), as
+/// last looked at.
+#[derive(Debug, Default)]
+struct VolumeLook {
+    /// When it was looked at.
+    at: Option<SystemTime>,
+    /// What the jobs run with (`v1 (macOS 26.1)`), or why none can.
+    found: Option<Result<String, String>>,
+    /// When the look under way began on its thread: no other starts until it ends.
+    under_way: Option<Instant>,
+    /// Whether the look under way has its answer: its own, once it ended, or that the folder does not answer.
+    answered: bool,
+}
+
+/// What a look is of, for its thread and the log.
+struct LookOf {
+    /// What is looked at, in a message (`the macOS store`).
+    what: &'static str,
+    /// The thread's name.
+    thread: &'static str,
+    /// The log's line when the jobs run.
+    runs: &'static str,
+    /// The log's line when they do not.
+    not: &'static str,
+}
+
+/// The look at the macOS store.
+const MACOS_LOOK: LookOf = LookOf {
+    what: "the macOS store",
+    thread: "macos-look",
+    runs: "macOS jobs run here: cf-macos-gpu is offered",
+    not: "macOS jobs do not run here: cf-macos-gpu is not offered",
+};
+
+/// The look at the job disks' own folder.
+const JOB_DISKS_LOOK: LookOf = LookOf {
+    what: "the job disks' folder",
+    thread: "job-disks-look",
+    runs: "Linux jobs run here: their disks' folder is ready",
+    not: "Linux jobs do not run here: their disks' folder is not ready",
+};
+
+/// Why a folder on another volume may not answer.
+const HELD_BY_MACOS: &str = "macOS may be asking at this Mac's screen to let codefusion-runner reach the volume \
+                             (Privacy & Security, Files and Folders)";
+
+/// Ends the look under way when dropped, on any way out of the look's thread.
+struct LookEnds<'a>(&'a Mutex<VolumeLook>);
+
+impl Drop for LookEnds<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .under_way = None;
+    }
+}
+
+impl VolumeLook {
+    /// Takes an answer of the look under way: whether it changed what the host offers. The log says when it does.
+    fn take(&mut self, found: Result<String, String>, of: &LookOf) -> bool {
+        self.answered = true;
+        if self.found.as_ref() == Some(&found) {
+            return false;
+        }
+        match &found {
+            Ok(what) => tracing::info!(%what, "{}", of.runs),
+            Err(why) => tracing::warn!(%why, "{}", of.not),
+        }
+        self.found = Some(found);
+        true
+    }
+
+    /// Why the jobs do not run: not looked at yet, or what the last look found missing. None while they run.
+    fn refused(&self) -> Option<String> {
+        match &self.found {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(why.clone()),
+            None => Some("not looked at yet".into()),
+        }
+    }
+}
+
+/// Why a `cf-macos-gpu` label set is not offered: the report's `macosGpu` says what is missing.
+pub const MACOS_NOT_READY: &str = "macOS jobs do not run here now (see the report's macosGpu)";
+/// Why a Linux label set is not offered while the job disks' own folder is not ready: the report's discovery error
+/// says what is missing.
+const JOB_DISKS_NOT_READY: &str = "Linux jobs do not run here now";
+/// The longest reason the report gives for macOS jobs not running.
+const MACOS_WHY_MAX: usize = 300;
+
 /// `text` cut to `max` characters, with an ellipsis where it was cut: one long error must not make the console
 /// refuse the Mac's whole report.
-fn cut(text: String, max: usize) -> String {
+pub(crate) fn cut(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
     }
@@ -429,6 +659,58 @@ fn kept_results(path: Option<&std::path::Path>) -> Vec<CommandResult> {
             tracing::warn!(%error, "the results kept for the console cannot be read");
             Vec::new()
         })
+}
+
+/// Why a host held on the machine takes no job, as the console shows it: `held on the machine: bots (bot run 42),
+/// stress`.
+fn held_reason(holds: &[Hold]) -> String {
+    let each: Vec<String> = holds
+        .iter()
+        .map(|hold| match &hold.reason {
+            Some(reason) => format!("{} ({reason})", hold.name),
+            None => hold.name.clone(),
+        })
+        .collect();
+    format!("held on the machine: {}", each.join(", "))
+}
+
+/// Whether the host takes new jobs and why not, by the holds on the machine first and the machines' own word next.
+fn openness(holds: &[Hold], snapshot: &Snapshot) -> (bool, Option<String>) {
+    if holds.is_empty() {
+        (snapshot.open, (!snapshot.open).then(|| snapshot.reason.clone()))
+    } else {
+        (false, Some(held_reason(holds)))
+    }
+}
+
+/// Logs the holds on the machine the host now takes no job for.
+fn log_holds(holds: &[Hold]) {
+    tracing::info!(holds = %local::names(holds), "held on the machine: no new job until every hold is lifted");
+}
+
+/// The console's last word on the pause, as a Runner before kept it. None kept, or a file that cannot be read, is no
+/// pause: the console's first answer says it again within a report.
+fn kept_pause(path: Option<&std::path::Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => bytes == b"paused",
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(%error, "the pause kept for the console cannot be read");
+            false
+        }
+    }
+}
+
+/// What a look says of `what` while a rate limit holds its calls back: when it is asked again, and GitHub's refusal.
+fn held_back(what: &str, limit: &Limit) -> String {
+    format!(
+        "{what}: not read until {}, after GitHub's rate limit resets ({})",
+        iso(secs(limit.until)),
+        limit.error
+    )
 }
 
 /// A moment as the console reads it.
@@ -473,10 +755,54 @@ pub fn job_event(report: &JobReport) -> cf_console_client::JobEvent {
             origin: machine.origin.clone(),
             boot_ms: machine.boot_ms,
             memory_peak_bytes: machine.memory_peak_bytes,
+            memory_peak_no_cache_bytes: machine.memory_peak_no_cache_bytes,
             disk_peak_bytes: machine.disk_peak_bytes,
             cpu_usec: machine.cpu_usec,
             wall_ms: machine.wall_ms,
+            stalls_peak: machine.pressure_peak.map(stalls),
+            host_cpu_peak: machine.host_cpu_peak.map(share),
         }),
+    }
+}
+
+/// The machines' wait for the host's CPUs (hundredths of a percent) as the console takes it, against the limit in
+/// force (percent): while the wait is over it, only deploys and jobs put first start past the CPUs until it falls to
+/// `reopen_percent`, and `why` says so with the owner's limit (`owner_percent`). The limit in force is under the
+/// owner's while the wait closed the host.
+fn cpu_wait(wait: u32, in_force_percent: u32, owner_percent: u32, reopen_percent: u32) -> CpuWait {
+    let shown = format!("{}.{:02}%", wait / 100, wait % 100);
+    CpuWait {
+        wait,
+        why: (wait > in_force_percent.saturating_mul(100)).then(|| {
+            if in_force_percent < owner_percent {
+                format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs: since they went over \
+                     {owner_percent}%, only deploys and jobs put first start past the CPUs until that falls to {reopen_percent}%"
+                )
+            } else {
+                format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs, more than {owner_percent}%: \
+                     only deploys and jobs put first start past the CPUs until that falls to {reopen_percent}%"
+                )
+            }
+        }),
+    }
+}
+
+/// A pressure share as the console takes it.
+fn share(psi: cf_guest_proto::Psi) -> Share {
+    Share {
+        some: psi.some,
+        full: psi.full,
+    }
+}
+
+/// A job's stalls as the console takes them.
+fn stalls(pressure: cf_guest_proto::Pressure) -> Stalls {
+    Stalls {
+        memory: share(pressure.memory),
+        cpu: share(pressure.cpu),
+        io: share(pressure.io),
     }
 }
 
@@ -503,6 +829,42 @@ impl Reports for LoggedReports {
     }
 }
 
+impl<H, V> Shared<H, V> {
+    /// The scale set client of `repo` (`owner/name`, whose page is `page`), made once and kept for removing what is
+    /// left there: through the console, or with the key a host still holds; none on a Runner that is neither enrolled
+    /// nor holds the key, which has no scale sets.
+    fn client_of(&self, installation: i64, repo: &str, page: &str) -> Option<ScaleSetClient> {
+        let make = || match (&self.held_key, &self.console) {
+            (Some(key), _) => Some(ScaleSetClient::with_key(
+                self.app.clone(),
+                key.tokens.clone(),
+                &self.config.machine,
+                installation,
+                repo,
+                page,
+                self.config.poll_timeout,
+            )),
+            (None, Some(console)) => Some(ScaleSetClient::new(
+                self.app.clone(),
+                console.client.clone(),
+                &self.config.machine,
+                installation,
+                repo,
+                page,
+                self.config.poll_timeout,
+            )),
+            (None, None) => None,
+        };
+        let mut clients = self.clients.lock().expect("clients");
+        if let Some(client) = clients.get(repo) {
+            return Some(client.clone());
+        }
+        let client = make()?;
+        clients.insert(repo.to_string(), client.clone());
+        Some(client)
+    }
+}
+
 impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// Another handle on this service, for a task of its own.
     fn handle(&self) -> Service<H, V> {
@@ -513,6 +875,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     /// A service that does nothing until its rounds are called.
     pub fn new(parts: ServiceParts<H, V>) -> Service<H, V> {
+        // Only an enrolled Runner keeps the console's pause: one that left the console takes its own way.
+        let paused = parts.console.is_some() && kept_pause(parts.pause.as_deref());
+        let holds = parts.holds.as_deref().map(local::read).unwrap_or_default();
+        if !holds.is_empty() {
+            log_holds(&holds);
+        }
+        // Before any listener opens: a host the console paused, or held on the machine, stays closed.
+        parts.machines.pause(paused || !holds.is_empty());
+        let app_key_said = parts.config.app_key_said.clone();
         Service {
             shared: Arc::new(Shared {
                 app: parts.app,
@@ -530,9 +901,17 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 main: Mutex::new(None),
                 queued: Mutex::new(Queued::default()),
                 queue_cursor: AtomicUsize::new(0),
+                queue_looks: Mutex::new(QueueLooks::default()),
+                limits: Mutex::new(Limits::default()),
                 refused: Mutex::new(BTreeMap::new()),
-                console_paused: Mutex::new(false),
+                sweeping: AsyncMutex::new(()),
+                console_paused: Mutex::new(paused),
+                local_holds: Mutex::new(holds),
+                holds_dir: parts.holds,
+                status_file: parts.status,
+                status_written: Mutex::new(None),
                 told: Mutex::new((0, false)),
+                unanswered: AtomicUsize::new(0),
                 stall: Mutex::new(None),
                 held: Mutex::new(Held::default()),
                 updates: parts.updates,
@@ -545,9 +924,18 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 looked: AtomicBool::new(false),
                 test_run: Mutex::new(None),
                 docker_refused: AtomicBool::new(false),
+                macos: Mutex::new(VolumeLook::default()),
+                job_disks: Mutex::new(VolumeLook::default()),
+                key_kept: Mutex::new(match &parts.held_key {
+                    Some(_) => Some(KEY_NOT_ASKED.to_string()),
+                    None => app_key_said.map(|said| cut(said, KEY_KEPT_MAX)),
+                }),
+                held_key: parts.held_key,
                 rediscover: Notify::new(),
                 results: Mutex::new(kept_results(parts.results.as_deref())),
                 results_file: parts.results,
+                pause_file: parts.pause,
+                log_file: parts.log,
             }),
         }
     }
@@ -586,6 +974,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     }
 
     fn push_result(&self, id: String, ok: bool, message: String) {
+        self.push_result_with(id, ok, message, None);
+    }
+
+    /// [`Service::push_result`] with the lines of a `log-tail`, which are not logged: a log that held its own tail
+    /// would grow by it with every command.
+    fn push_result_with(&self, id: String, ok: bool, message: String, log: Option<String>) {
         let shared = &self.shared;
         tracing::info!(%id, ok, %message, "a result for the console");
         let mut results = shared.results.lock().expect("results");
@@ -601,8 +995,132 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             ok,
             message: cut(message, STATUS_TEXT_MAX),
             at: iso(secs(shared.clock.now())),
+            log,
         });
         self.keep(&results);
+    }
+
+    /// Whether a hold set on the machine holds the host.
+    fn held(&self) -> bool {
+        !self.shared.local_holds.lock().expect("holds").is_empty()
+    }
+
+    /// Takes new jobs or not: not while the console paused the host or a hold on the machine holds it.
+    fn apply_pause(&self) {
+        let shared = &self.shared;
+        let paused = *shared.console_paused.lock().expect("paused") || self.held();
+        shared.machines.pause(paused);
+    }
+
+    /// Reads the holds set on the machine, takes new jobs or not by them, and then writes the status the commands
+    /// on the machine read: a status that names a hold is written only once the host takes no new job for it.
+    /// Gives back the snapshot of the machines it wrote, taken after the pause, for the tick's other looks.
+    pub fn look_at_holds(&self) -> Snapshot {
+        let shared = &self.shared;
+        if let Some(dir) = &shared.holds_dir {
+            let now = local::read(dir);
+            let mut holds = shared.local_holds.lock().expect("holds");
+            if *holds != now {
+                if now.is_empty() {
+                    tracing::info!("every hold on the machine is lifted");
+                } else {
+                    log_holds(&now);
+                }
+                *holds = now;
+                drop(holds);
+                self.apply_pause();
+            }
+        }
+        let snapshot = self.shared.machines.snapshot();
+        self.write_status(&snapshot);
+        snapshot
+    }
+
+    /// Writes [`LocalStatus`] when it changed, or [`local::STATUS_EVERY`] after it was last written.
+    fn write_status(&self, snapshot: &Snapshot) {
+        let shared = &self.shared;
+        let Some(path) = &shared.status_file else {
+            return;
+        };
+        let holds = shared.local_holds.lock().expect("holds").clone();
+        let console_paused = *shared.console_paused.lock().expect("paused");
+        let (open, reason) = openness(&holds, snapshot);
+        let mut status = LocalStatus {
+            at: String::new(),
+            pid: std::process::id(),
+            version: shared.config.version.clone(),
+            open,
+            reason,
+            console_paused,
+            holds,
+            machines: snapshot
+                .machines
+                .iter()
+                .map(|machine| StatusMachine {
+                    runner: machine.runner.clone(),
+                    size: machine.size.map(|size| size.label().to_string()),
+                    state: machine.state.to_string(),
+                    started: iso(machine.started),
+                })
+                .collect(),
+            coming: shared.machines.coming(),
+            sizes: snapshot
+                .every_room()
+                .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
+                .map(|room| StatusSize {
+                    size: room.size.label().to_string(),
+                    free: room.free,
+                    why: room.why.map(str::to_string),
+                })
+                .collect(),
+            kept_for_deploys: snapshot
+                .budget
+                .kept
+                .iter()
+                .map(|kept| StatusKept {
+                    size: kept.size.label().to_string(),
+                    kept: kept.count,
+                    free: kept.free,
+                })
+                .collect(),
+            line: snapshot
+                .line
+                .iter()
+                .map(|job| StatusWaiting {
+                    size: job.size.label().to_string(),
+                    since: local::moment(job.since),
+                    lacks: job.lacks.map(str::to_string),
+                    holds: job.holds,
+                })
+                .collect(),
+        };
+        let mut written = shared.status_written.lock().expect("status");
+        let due = written
+            .as_ref()
+            .is_none_or(|(last, at)| *last != status || at.elapsed() >= local::STATUS_EVERY);
+        if !due {
+            return;
+        }
+        let at = status.clone();
+        status.at = local::moment(shared.clock.now());
+        match local::write_status(path, &status) {
+            Ok(()) => *written = Some((at, Instant::now())),
+            Err(error) => {
+                tracing::warn!(%error, "the status for the commands on the machine could not be written")
+            }
+        }
+    }
+
+    /// Writes the console's word on the pause to its file, when there is one. A write that fails is logged: a Runner
+    /// that starts again then takes jobs until the console's first answer.
+    fn keep_pause(&self, paused: bool) {
+        let Some(path) = &self.shared.pause_file else {
+            return;
+        };
+        let word: &[u8] = if paused { b"paused" } else { b"taking" };
+        if let Err(error) = cf_secret::replace_private(path, word) {
+            tracing::warn!(%error, "the pause could not be kept; a Runner that starts again takes jobs until the console answers");
+        }
     }
 
     /// Writes the results that wait for the console to their file, when there is one.
@@ -616,6 +1134,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if let Err(error) = written {
             tracing::warn!(%error, "the results for the console could not be kept; a Runner that starts again does not say them");
         }
+    }
+
+    /// When the queue was last read, by the service's clock: what a test measures the reads' spacing with.
+    #[doc(hidden)]
+    pub fn queue_read_at(&self) -> Option<SystemTime> {
+        self.shared.queue_looks.lock().expect("queue looks").last_read()
     }
 
     /// The scale sets that are served, by name.
@@ -640,21 +1164,151 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         self.shared.discovery_error.lock().expect("discovery").clone()
     }
 
+    /// When the next look at GitHub comes before its turn: once the soonest rate limit GitHub refused a read for
+    /// resets ([`crate::retry_at`]). None while no limit holds a call back.
+    pub fn next_retry(&self) -> Option<SystemTime> {
+        self.shared.limits.lock().expect("limits").next()
+    }
+
+    /// The rate limit that holds the calls of `of` (an installation, or `None` for the App's list of them) back now.
+    fn limit_of(&self, of: Option<i64>) -> Option<Limit> {
+        let now = self.shared.clock.now();
+        self.shared
+            .limits
+            .lock()
+            .expect("limits")
+            .holding(of, now)
+            .cloned()
+    }
+
+    /// Holds the calls of `of` back until GitHub's rate limit resets, when `error` is one.
+    fn note_limit(&self, of: Option<i64>, error: &cf_ghapp::Error) {
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        let unit = (shared.config.jitter)();
+        let noted =
+            shared
+                .limits
+                .lock()
+                .expect("limits")
+                .note(of, error, now, shared.config.discover_every, unit);
+        // Said once for each limit, not for every read that met it, and again when it moved later.
+        if let Some(until) = noted {
+            tracing::warn!(installation = ?of, until = %iso(secs(until)), %error, "GitHub's rate limit: no call until it resets");
+        }
+    }
+
     /// Reads the repositories the App serves, their workflows and their variables, and serves one scale set per
     /// repository and set of labels whose size this Mac can run. A repository that could not be read keeps the
     /// scale sets it has; a scale set no workflow asks for any more is closed and, once no Actions runner of it
     /// is left, deleted.
     pub async fn discover(&self) {
         self.look(true).await;
+        self.ask_for_the_key().await;
+    }
+
+    /// Why the host keeps the Runners App's key, while it holds one.
+    pub fn key_kept(&self) -> Option<String> {
+        self.shared.key_kept.lock().expect("key kept").clone()
+    }
+
+    /// On a host that still holds the Runners App's key: asks the console's scale set calls for this host's scale
+    /// sets of each repository it serves in turn, until they answered about one; then takes the key out and starts
+    /// again, through the console. Otherwise the key stays and serves, and the report says why the last one asked
+    /// was not answered: one repository the console refuses keeps no key. A console that cannot be reached, is busy
+    /// or has no such calls would answer the same about every repository, and is asked about one.
+    async fn ask_for_the_key(&self) {
+        let shared = &self.shared;
+        let Some(key) = &shared.held_key else {
+            return;
+        };
+        let keep = |why: String| {
+            let why = cut(why, KEY_KEPT_MAX);
+            let mut kept = shared.key_kept.lock().expect("key kept");
+            if kept.as_deref() != Some(why.as_str()) {
+                tracing::warn!(file = %key.file.display(), %why, "the GitHub App's key stays on this host and serves");
+            }
+            *kept = Some(why);
+        };
+        let Some(console) = &shared.console else {
+            return keep("this Runner is not enrolled with a console".into());
+        };
+        let repos: Vec<String> = shared
+            .main
+            .lock()
+            .expect("main")
+            .as_ref()
+            .map(|read| {
+                read.repos
+                    .iter()
+                    .map(|(repo, _)| repo.full_name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut not_answered = None;
+        let mut answered = None;
+        for repo in repos {
+            match console.client.scaleset_list(&repo).await {
+                Ok(_) => {
+                    answered = Some(repo);
+                    break;
+                }
+                Err(error) => {
+                    let of_this_repo = matches!(
+                        &error,
+                        cf_console_client::Error::Refused { status, code, .. } if !(*status == 404 && code.is_none())
+                    );
+                    not_answered = Some(error);
+                    if !of_this_repo {
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(repo) = answered else {
+            return keep(match not_answered {
+                Some(error) => format!(
+                    "the console's scale set calls did not answer: {}",
+                    why_not(&error)
+                ),
+                None => "no repository is served yet to ask the console's scale set calls about".into(),
+            });
+        };
+        let take_out = key.take_out.clone();
+        match tokio::task::spawn_blocking(move || take_out()).await {
+            Ok(Ok(done)) => {
+                tracing::warn!(%repo, %done, "the console's scale set calls answered: the GitHub App's key is taken out, and the Runner starts again through the console");
+                *shared.key_kept.lock().expect("key kept") = None;
+                self.restart();
+            }
+            Ok(Err(why)) => keep(format!(
+                "the console's scale set calls answer, and the key could not be taken out: {why}"
+            )),
+            Err(error) => keep(format!("the key's take-out stopped: {error}")),
+        }
     }
 
     /// Reads the jobs GitHub has queued and serves the label sets of those no workflow on a default branch names,
     /// as [`Service::discover`] does, on the repositories and workflows the last discovery read. Only a change of
-    /// those sets reaches GitHub: one more to serve, one that expired.
+    /// those sets reaches GitHub: one more to serve, one that expired. While the host could act on nothing it found
+    /// ([`Service::could_act`]) the queue is not read, and the sets served stay as they are.
     pub async fn look_at_queue(&self) {
+        self.look_at_queue_as(self.could_act()).await;
+    }
+
+    /// [`Service::look_at_queue`], with [`Service::could_act`] as it was found.
+    async fn look_at_queue_as(&self, could_act: bool) {
+        if self.shared.config.policy.trusted.is_some() {
+            return;
+        }
         let Some(read) = self.shared.main.lock().expect("main").clone() else {
             return;
         };
+        if !self.reads_queue(could_act) {
+            // No held job is named, and no scale set counts as having none queued: nobody knows.
+            self.held_jobs(&QueuedNow::default()).await;
+            return;
+        }
         let before: BTreeMap<String, String> = self
             .shared
             .queued
@@ -664,7 +1318,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .iter()
             .map(|(name, q)| (name.clone(), q.repo.clone()))
             .collect();
-        let (queued, queue_problems, now_queued) = self.queued_wanted(&read).await;
+        let (queued, queue_problems, now_queued) = self.queued_wanted(&read, true).await;
         let mut problems = read.problems.clone();
         problems.extend(queue_problems);
         // Only the repositories whose sets changed need their scale sets listed.
@@ -690,6 +1344,92 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         self.held_jobs(&now_queued).await;
     }
 
+    /// [`Service::look_at_queue`] when its turn came ([`QueueLooks::due`]): every [`ServiceConfig::queue_every`] while
+    /// the host could act on what it finds, at once when it can again unless a read came less than that before, and
+    /// every as long while it cannot. The service asks every [`ServiceConfig::tick_every`].
+    pub async fn look_at_queue_if_due(&self) {
+        let shared = &self.shared;
+        if shared.config.policy.trusted.is_some() {
+            return;
+        }
+        let now = shared.clock.now();
+        let could_act = self.could_act();
+        let kept_only = !could_act && self.room_kept_alone();
+        let due = {
+            let looks = shared.queue_looks.lock().expect("queue looks");
+            if kept_only {
+                looks.due_for_kept(now)
+            } else {
+                looks.due(now, could_act, shared.config.queue_every)
+            }
+        };
+        if due {
+            self.look_at_queue_as(could_act || kept_only).await;
+        }
+    }
+
+    /// Whether the host's only room is a machine kept for deploys, which a deploy set's polls offer: the queue is
+    /// then read once in [`held::KEPT_ROOM_EVERY`], not every minute.
+    fn room_kept_alone(&self) -> bool {
+        let shared = &self.shared;
+        shared.machines.room_now() == Some(false)
+            && shared.serving.lock().expect("serving").values().any(|serving| {
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && state.size.is_deploy()
+            })
+    }
+
+    /// Whether the host could act on what a read of the queue finds: it takes jobs (no pause, no hold closes it) and
+    /// one more machine of some size fits, or a scale set's polls offer GitHub room (one whose jobs go first offers
+    /// its own beyond the counts). A held job then gets an Actions runner of its own, and the label set of a queued
+    /// job a scale set whose polls GitHub hands it to. A host that is paused, closed or full could do neither. One
+    /// with an Actions runner of its own that waits for a job reads too, whatever its room: a read that finds no job
+    /// it could take retires it ([`Service::retire_own`]) and gives its slot back, which waiting out
+    /// [`held::OWN_WAIT`] would hold for minutes.
+    fn could_act(&self) -> bool {
+        let shared = &self.shared;
+        let has_room = match shared.machines.room_now() {
+            None => false,
+            Some(true) => true,
+            Some(false) => shared.serving.lock().expect("serving").values().any(|serving| {
+                // A deploy set whose room is a kept machine alone reads less often ([`Service::room_kept_alone`]): a
+                // deploy goes to its polls without a read, and no other job could start beside it.
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && !state.size.is_deploy()
+            }),
+        };
+        has_room || {
+            let repos: BTreeSet<String> = shared
+                .serving
+                .lock()
+                .expect("serving")
+                .values()
+                .map(|serving| serving.state.lock().expect("set").repo.clone())
+                .collect();
+            repos
+                .iter()
+                .any(|repo| shared.roster.runners(repo, held::OWN).iter().any(Runner::waits))
+        }
+    }
+
+    /// Whether this look reads the queue: `could_act`, as [`Service::could_act`] found it once for the look, kept for
+    /// [`QueueLooks::due`] and logged when it changes.
+    fn reads_queue(&self, could_act: bool) -> bool {
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        let mut looks = shared.queue_looks.lock().expect("queue looks");
+        if could_act {
+            if looks.read(now) {
+                tracing::info!("the host could take a job GitHub holds back: its queue is read again");
+            }
+        } else if looks.left_out(now) {
+            tracing::info!(
+                "the host takes no job or has no room: GitHub's queue is not read until it could take one"
+            );
+        }
+        could_act
+    }
+
     /// One look at GitHub. `wants`: whether this Mac still wants scale sets; when not, every one of its own goes.
     /// Says which scale sets of this Mac it could not delete.
     async fn look(&self, wants: bool) -> Vec<String> {
@@ -699,15 +1439,21 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             Err(error) => {
                 // Nothing is known: everything stays as it is.
                 tracing::warn!(%error, "the App's installations could not be read");
-                *shared.discovery_error.lock().expect("discovery") = Some(format!("GitHub: {error}"));
+                *shared.discovery_error.lock().expect("discovery") =
+                    self.with_job_disks_refused(&[format!("GitHub: {error}")]);
                 shared.looked.store(true, Ordering::SeqCst);
                 return vec!["GitHub could not be asked for this host's scale sets".into()];
             }
         };
         let mut wanted = read.wanted.clone();
+        if wants {
+            wanted.extend(self.standing(&read).await);
+        }
         let mut problems = read.problems.clone();
-        let now_queued = if wants {
-            let (queued, queue_problems, queued_now) = self.queued_wanted(&read).await;
+        let now_queued = if wants && shared.config.policy.trusted.is_none() {
+            // Read only while the host could act on it; the sets of queued jobs served stay as they are otherwise.
+            let fresh = self.reads_queue(self.could_act());
+            let (queued, queue_problems, queued_now) = self.queued_wanted(&read, fresh).await;
             wanted.extend(queued);
             problems.extend(queue_problems);
             queued_now
@@ -722,6 +1468,84 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .await;
         self.held_jobs(&now_queued).await;
         kept
+    }
+
+    /// What a host stands on for the repositories a rate limit kept this look from reading, which no look of this
+    /// run has read and it serves nothing of, a Runner that started again or a host made again under its name while
+    /// GitHub's rate limit is used up: its scale sets GitHub still has, with the names this host gives and sizes it
+    /// runs now. They are served until a look reads the repository, which closes and deletes those its workflows no
+    /// longer ask for. A repository a look of this run read keeps what that look decided, and costs no call here.
+    /// It needs the list of the installation's repositories: one refused at the start of a run has none to stand on.
+    async fn standing(&self, read: &Read) -> BTreeMap<String, Wanted> {
+        let shared = &self.shared;
+        let machine = &shared.config.machine;
+        let mut standing = BTreeMap::new();
+        if read.unread.is_empty() || shared.config.policy.trusted.is_some() {
+            return standing;
+        }
+        let read_before: BTreeSet<String> = shared
+            .main
+            .lock()
+            .expect("main")
+            .as_ref()
+            .map(|last| {
+                last.repos
+                    .iter()
+                    .map(|(repo, _)| repo.full_name.clone())
+                    .filter(|name| !last.unread.contains(name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let serves: BTreeSet<String> = shared
+            .serving
+            .lock()
+            .expect("serving")
+            .values()
+            .map(|s| s.state.lock().expect("set").repo.clone())
+            .collect();
+        let settings = shared.machines.settings();
+        for (repo, installation) in &read.repos {
+            let name = &repo.full_name;
+            if !read.unread.contains(name)
+                || serves.contains(name)
+                || read_before.contains(name)
+                || self.limit_of(Some(*installation)).is_none()
+            {
+                continue;
+            }
+            let Some(client) = shared.clients.lock().expect("clients").get(name).cloned() else {
+                continue;
+            };
+            let sets = match client.list_scale_sets().await {
+                Ok(sets) => sets,
+                Err(error) => {
+                    tracing::info!(repo = %name, %error, "the scale sets this host had could not be listed");
+                    continue;
+                }
+            };
+            for set in sets {
+                let labels = LabelSet::new(set.label_names());
+                if set.name != scale_set_name(machine, name, &labels) {
+                    continue;
+                }
+                let Ok(size) = self.size_here(repo, &labels, &settings) else {
+                    continue;
+                };
+                tracing::info!(repo = %name, set = %set.name, "a scale set this host had is served while its repository cannot be read");
+                standing.insert(
+                    set.name,
+                    Wanted {
+                        cache: None,
+                        repo: name.clone(),
+                        client: client.clone(),
+                        labels: labels.labels().to_vec(),
+                        size,
+                        capped: Capped::of(&labels),
+                    },
+                );
+            }
+        }
+        standing
     }
 
     /// Serves the scale sets `wanted` and closes, and once no Actions runner of it is left deletes, every other of
@@ -782,7 +1606,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 }
                 if shared.roster.active(&repo, set.id) == 0 {
                     match client.delete_scale_set(set.id).await {
-                        Ok(()) => {
+                        Ok(_) => {
                             tracing::info!(%repo, set = %set.name, "a scale set nothing asks for was deleted")
                         }
                         Err(error) => {
@@ -811,7 +1635,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 id: 0,
                 labels: want.labels.clone(),
                 size: want.size,
-                docker: want.docker,
+                capped: want.capped,
                 cache: CacheTerms::new(want.cache.clone()),
                 error: None,
                 error_at: None,
@@ -827,13 +1651,23 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         kept
     }
 
+    /// What the console's page says a look found wrong: `problems`, and why Linux sets are not served while the job
+    /// disks' folder is not ready, which is no problem the caller waits on. None when nothing is wrong.
+    fn with_job_disks_refused(&self, problems: &[String]) -> Option<String> {
+        let refused = self
+            .job_disks_refused()
+            .map(|why| format!("{JOB_DISKS_NOT_READY}: {why}"));
+        let said: Vec<String> = problems.iter().cloned().chain(refused).collect();
+        (!said.is_empty()).then(|| said.join("; "))
+    }
+
     /// Keeps what a look found wrong for the console, and logs it: `always`, or when it is news.
     fn say(&self, problems: Vec<String>, served: usize, always: bool) -> Vec<String> {
         let shared = &self.shared;
         shared.looked.store(true, Ordering::SeqCst);
         *shared.not_serving.lock().expect("not serving") = (served == 0 && problems.is_empty())
             .then(|| "the App is installed on no repository this host serves".to_string());
-        let said = (!problems.is_empty()).then(|| problems.join("; "));
+        let said = self.with_job_disks_refused(&problems);
         let before = std::mem::replace(
             &mut *shared.discovery_error.lock().expect("discovery"),
             said.clone(),
@@ -846,16 +1680,25 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         problems
     }
 
-    /// The scale sets of queued jobs to serve beside main's, from a new look at the queue and those seen before,
-    /// and what went wrong or was left out.
-    async fn queued_wanted(&self, read: &Read) -> (BTreeMap<String, Wanted>, Vec<String>, QueuedNow) {
+    /// The scale sets of queued jobs to serve beside main's, from a new look at the queue (`fresh`) and those seen
+    /// before, and what went wrong or was left out. Without a new look none expires (none was seen again), but those
+    /// of a repository no longer served or that main names go.
+    async fn queued_wanted(
+        &self,
+        read: &Read,
+        fresh: bool,
+    ) -> (BTreeMap<String, Wanted>, Vec<String>, QueuedNow) {
         let shared = &self.shared;
         let QueueRead {
             seen,
             queued: now_queued,
             unread,
             mut problems,
-        } = self.read_queue(read).await;
+        } = if fresh {
+            self.read_queue(read).await
+        } else {
+            QueueRead::default()
+        };
         let unread: BTreeSet<String> = read.unread.iter().cloned().chain(unread).collect();
         let served: BTreeSet<String> = read
             .repos
@@ -887,6 +1730,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 None => true,
             },
         );
+        // Without a new look none expires, but a set of a repository the App no longer serves, or one main names
+        // now, goes as it would.
+        let bounds = if fresh {
+            bounds
+        } else {
+            Bounds {
+                keep: Duration::MAX,
+                ..bounds
+            }
+        };
         problems.extend(queued.select(&look, bounds));
         let clients = shared.clients.lock().expect("clients");
         let wanted = queued
@@ -898,7 +1751,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     client: clients.get(&q.repo)?.clone(),
                     labels: q.set.labels().to_vec(),
                     size: q.size,
-                    docker: q.set.docker(),
+                    capped: Capped::of(&q.set),
                     cache: read
                         .repos
                         .iter()
@@ -932,16 +1785,27 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             repos.iter().map(|_| None).collect();
         let mut next = order.iter().copied();
         let mut reads = tokio::task::JoinSet::new();
+        let mut held: BTreeMap<usize, Limit> = BTreeMap::new();
         loop {
             while reads.len() < QUEUE_READS
                 && let Some(i) = next.next()
             {
                 let (app, installation, name) =
                     (shared.app.clone(), repos[i].1, repos[i].0.full_name.clone());
+                if let Some(limit) = self.limit_of(Some(installation)) {
+                    // Not asked until GitHub's rate limit resets.
+                    held.insert(i, limit);
+                    continue;
+                }
                 reads.spawn(async move { (i, app.waiting_jobs(installation, &name).await) });
             }
             match tokio::time::timeout_at(deadline, reads.join_next()).await {
-                Ok(Some(Ok((i, answer)))) => answers[i] = Some(answer),
+                Ok(Some(Ok((i, answer)))) => {
+                    if let Err(error) = &answer {
+                        self.note_limit(Some(repos[i].1), error);
+                    }
+                    answers[i] = Some(answer);
+                }
                 // A read that panicked counts as one not made in time.
                 Ok(Some(Err(error))) => tracing::error!(%error, "a read of a queue failed"),
                 Ok(None) | Err(_) => break,
@@ -949,23 +1813,30 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         // Out of time: the reads still going end here.
         drop(reads);
-        // What the queue of a repository no longer served last read as is not needed again.
+        // What a repository no longer served last read as is not needed again.
         shared
             .app
-            .forget_queues(|name| read.repos.iter().any(|(repo, _)| repo.full_name == name));
-        if let Some(&i) = order.iter().find(|&&i| answers[i].is_none()) {
+            .forget_repos(|name| read.repos.iter().any(|(repo, _)| repo.full_name == name));
+        if let Some(&i) = order
+            .iter()
+            .find(|&&i| answers[i].is_none() && !held.contains_key(&i))
+        {
             shared.queue_cursor.store(i, Ordering::Relaxed);
         }
         let mut queue = QueueRead::default();
         let mut late: Vec<String> = Vec::new();
-        for ((repo, _), answer) in repos.into_iter().zip(answers) {
+        for (i, ((repo, _), answer)) in repos.into_iter().zip(answers).enumerate() {
             let name = &repo.full_name;
+            if let Some(limit) = held.get(&i) {
+                queue
+                    .problems
+                    .push(held_back(&format!("{name}: its queued jobs"), limit));
+                queue.unread.insert(name.clone());
+                continue;
+            }
             let waiting = match answer {
                 Some(Ok(waiting)) => waiting,
-                // Refused, not limited: a rate limit is no missing permission.
-                Some(Err(cf_ghapp::Error::Status(refused)))
-                    if matches!(refused.status, 403 | 404) && !refused.is_rate_limited() =>
-                {
+                Some(Err(cf_ghapp::Error::Status(refused))) if refused.is_refused_access() => {
                     queue.problems.push(format!(
                         "{name}: its queued jobs could not be read ({refused}); only the label sets of the \
                          workflows on its default branch are served (the App needs \"Actions: read\")"
@@ -993,8 +1864,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             for job in waiting.jobs {
                 let set = job.set;
                 let set_name = scale_set_name(machine, name, &set);
-                // A fork's job too: it runs on main's sets.
-                if !job.queued.is_empty() {
+                // A fork's job too: it runs on main's sets. But it never puts a deploy set first: a deploy holds the
+                // repository's deploy tokens, and no stranger's job may go before every other one for them.
+                let fork_deploy = job.from_fork
+                    && set
+                        .labels()
+                        .iter()
+                        .any(|label| cf_workflows::is_deploy_label(label));
+                if !job.queued.is_empty() && !fork_deploy {
                     let queued = queue
                         .queued
                         .jobs
@@ -1026,6 +1903,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             newest: (job.created, job.id),
                         },
                     )),
+                    Err(Some(PUBLIC_DEPLOYS)) => {
+                        let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                        if !queue.problems.contains(&line) {
+                            queue.problems.push(line);
+                        }
+                    }
                     Err(why) => {
                         tracing::debug!(repo = %name, labels = %set.key(), why = why.unwrap_or("no size"), "a queued job's set is not served")
                     }
@@ -1053,6 +1936,20 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         settings: &cf_budget::Settings,
     ) -> Result<Size, Option<&'static str>> {
         let policy = &self.shared.config.policy;
+        if set.macos_gpu() {
+            if set.docker() {
+                // A macOS machine gets no Docker daemon: left to no host, as a set nobody serves.
+                return Err(Some("a macOS machine gets no Docker"));
+            }
+            if self.macos_refused().is_some() {
+                return Err(Some(MACOS_NOT_READY));
+            }
+        }
+        if !set.macos_gpu() && self.job_disks_refused().is_some() {
+            // Not offered to GitHub while the job disks' folder takes no disk: its volume gone, or a folder others
+            // could change. The report's discovery error says why.
+            return Err(Some(JOB_DISKS_NOT_READY));
+        }
         if set.docker() && self.docker_refused().is_some() {
             // Not offered to GitHub while the host's own check says its machines start no Docker daemon.
             return Err(Some(crate::docker_check::REFUSAL));
@@ -1062,13 +1959,24 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             // purpose is no problem of discovery.
             return Err(Some("Docker is only for the repositories in docker_repos"));
         }
-        if !policy.serves_labels(set) {
-            // Pinned to hosts of another kind: left to them, as a size this host never runs.
-            return Err(Some("it asks for host labels this host does not have"));
+        if let Some(why) = policy.labels_refusal(set) {
+            // Pinned to hosts of another kind, or this host is kept for others: left to them, as a size this host
+            // never runs.
+            return Err(Some(why));
+        }
+        if !repo.private
+            && set
+                .labels()
+                .iter()
+                .any(|label| cf_workflows::is_deploy_label(label))
+        {
+            // A public repository's deploy set would take a fork's pull request too, ahead of every other job.
+            return Err(Some(PUBLIC_DEPLOYS));
         }
         // `cf-docker` alone is a machine of the size `self-hosted` means.
         let size = Size::of_labels(set.labels().iter().map(String::as_str))
             .or_else(|| set.docker().then_some(Size::G4))
+            .or_else(|| set.macos_gpu().then_some(Size::G8))
             .ok_or(None)?;
         // Not offered to GitHub at all: a job nobody here can run is left to the other Macs.
         settings.can_run(size).map_err(|refusal| Some(refusal.name()))?;
@@ -1086,19 +1994,45 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut unread: BTreeSet<String> = BTreeSet::new();
         let mut problems: Vec<String> = Vec::new();
         let mut served: Vec<(Repo, i64)> = Vec::new();
-        let installations = shared.app.installations().await?;
+        shared.limits.lock().expect("limits").expire(shared.clock.now());
+        if let Some(limit) = self.limit_of(None) {
+            return Err(limit.error);
+        }
+        let installations = match shared.app.installations().await {
+            Ok(installations) => installations,
+            Err(error) => {
+                self.note_limit(None, &error);
+                return Err(error);
+            }
+        };
         for installation in installations {
-            let repos = match shared.app.repositories(installation.id).await {
+            let listed = match self.limit_of(Some(installation.id)) {
+                Some(limit) => Err(held_back(&format!("installation {}", installation.id), &limit)),
+                None => shared.app.repositories(installation.id).await.map_err(|error| {
+                    self.note_limit(Some(installation.id), &error);
+                    format!("installation {}: {error}", installation.id)
+                }),
+            };
+            let repos = match listed {
                 Ok(repos) => repos,
-                Err(error) => {
-                    problems.push(format!("installation {}: {error}", installation.id));
-                    // Whichever repositories it has keep their scale sets.
-                    let serving = shared.serving.lock().expect("serving");
+                Err(problem) => {
+                    problems.push(problem);
+                    // Whichever repositories it has keep their scale sets, and those the last look found keep
+                    // their place.
                     unread.extend(
-                        serving
+                        shared
+                            .serving
+                            .lock()
+                            .expect("serving")
                             .values()
                             .map(|s| s.state.lock().expect("set").repo.clone()),
                     );
+                    if let Some(last) = shared.main.lock().expect("main").as_ref() {
+                        for (repo, of) in last.repos.iter().filter(|(_, of)| *of == installation.id) {
+                            unread.insert(repo.full_name.clone());
+                            served.push((repo.clone(), *of));
+                        }
+                    }
                     continue;
                 }
             };
@@ -1108,21 +2042,22 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 }
                 served.push((repo.clone(), installation.id));
                 let name = repo.full_name.clone();
-                let client = shared
-                    .clients
-                    .lock()
-                    .expect("clients")
-                    .entry(name.clone())
-                    .or_insert_with(|| {
-                        ScaleSetClient::new(
-                            shared.app.clone(),
-                            installation.id,
-                            &name,
-                            &repo.html_url,
-                            shared.config.poll_timeout,
-                        )
-                    })
-                    .clone();
+                let Some(client) = shared.client_of(installation.id, &name, &repo.html_url) else {
+                    problems.push(format!(
+                        "{name}: scale sets need the console, and this Runner is not enrolled"
+                    ));
+                    continue;
+                };
+                if shared.config.policy.trusted.is_some() {
+                    // What its workflows ask for does not matter: its jobs come to Actions runners of its own.
+                    continue;
+                }
+                if let Some(limit) = self.limit_of(Some(installation.id)) {
+                    // Asked once GitHub's rate limit reset: until then nothing is concluded about it.
+                    problems.push(held_back(&name, &limit));
+                    unread.insert(name);
+                    continue;
+                }
                 let files = match shared
                     .app
                     .workflow_files(installation.id, &name, shared.config.max_workflow_bytes)
@@ -1130,6 +2065,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 {
                     Ok(files) => files,
                     Err(error) => {
+                        self.note_limit(Some(installation.id), &error);
                         problems.push(format!("{name}: its workflows could not be read ({error})"));
                         unread.insert(name);
                         continue;
@@ -1139,7 +2075,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 // is not known and stands for the pool's label, as any value does that names no size.
                 let variables = match shared.app.variables(installation.id, &name).await {
                     Ok(variables) => variables,
-                    Err(cf_ghapp::Error::Status(refused)) if matches!(refused.status, 403 | 404) => {
+                    // Refused, not limited: empty variables for a rate limit would serve the wrong labels.
+                    Err(cf_ghapp::Error::Status(refused)) if refused.is_refused_access() => {
                         problems.push(format!(
                             "{name}: its variables could not be read ({refused}); a `runs-on` that takes its \
                              label from a variable counts as `self-hosted`"
@@ -1149,6 +2086,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     // GitHub did not answer, which says nothing of the variables: the scale sets made from them
                     // stay as they are until it does.
                     Err(error) => {
+                        self.note_limit(Some(installation.id), &error);
                         problems.push(format!("{name}: its variables could not be read ({error})"));
                         unread.insert(name);
                         continue;
@@ -1157,14 +2095,29 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 if !wants {
                     continue;
                 }
-                for set in self_hosted_with(&files, &variables) {
+                let asked = self_hosted_with(&files, &variables);
+                // Every served private repository has its deploy sets, whether its workflows name them yet or not:
+                // they must stand before a workflow moves its deploys onto them, or those would wait for no host.
+                // A public one has none ([`Service::size_here`]).
+                let deploys: Vec<LabelSet> = deploy_sets()
+                    .filter(|set| shared.config.policy.deploy_sets && !asked.contains(set))
+                    .collect();
+                let deploys = deploys.into_iter().map(|set| (set, false));
+                for (set, named) in asked.into_iter().map(|set| (set, true)).chain(deploys) {
                     let size = match self.size_here(&repo, &set, &settings) {
                         Ok(size) => size,
-                        Err(Some(why)) => {
+                        Err(Some(PUBLIC_DEPLOYS)) if named => {
+                            let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                            if !problems.contains(&line) {
+                                problems.push(line);
+                            }
+                            continue;
+                        }
+                        Err(Some(why)) if named => {
                             tracing::info!(repo = %name, labels = %set.key(), %why, "a label set is not served");
                             continue;
                         }
-                        Err(None) => continue,
+                        Err(_) => continue,
                     };
                     wanted.insert(
                         scale_set_name(machine, &name, &set),
@@ -1173,7 +2126,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             client: client.clone(),
                             labels: set.labels().to_vec(),
                             size,
-                            docker: set.docker(),
+                            capped: Capped::of(&set),
                             cache: CacheRepo::of(&repo),
                         },
                     );
@@ -1231,6 +2184,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if let Some(client) = shared.clients.lock().expect("clients").get(repo) {
             return Some(client.clone());
         }
+        if shared.console.is_none() && shared.held_key.is_none() {
+            return None;
+        }
         let installation = shared.app.repo_installation(repo).await.ok()?;
         let found = shared
             .app
@@ -1239,24 +2195,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .ok()?
             .into_iter()
             .find(|found| found.full_name.eq_ignore_ascii_case(repo))?;
-        let client = ScaleSetClient::new(
-            shared.app.clone(),
-            installation,
-            repo,
-            &found.html_url,
-            shared.config.poll_timeout,
-        );
-        shared
-            .clients
-            .lock()
-            .expect("clients")
-            .insert(repo.to_string(), client.clone());
-        Some(client)
+        shared.client_of(installation, &found.full_name, &found.html_url)
     }
 
     /// Finds the jobs GitHub holds back from this host's scale sets while they have room ([`crate::held`]), keeps
     /// them for the report, retires the Actions runners of their own that have nothing left to take, and gives
-    /// each scale set with held jobs one of its own when a slot of its size is free. A paused host (the console's
+    /// each scale set with held jobs the console's word lets this host chase ([`Chasing`]) one of its own when a
+    /// slot of its size is free. A paused host (the console's
     /// pause is [`Machines::pause`]) and a full one give no slot, so they start none.
     async fn held_jobs(&self, queued: &QueuedNow) {
         let shared = &self.shared;
@@ -1278,6 +2223,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     .unwrap_or_default(),
             })
             .collect();
+        // The room the polls offer goes first to the scale sets with jobs queued.
+        shared.machines.set_demand(
+            views
+                .iter()
+                .filter_map(|view| {
+                    let set = sets.iter().find(|set| set.name == view.name)?;
+                    (set.id != 0).then_some(((set.repo.clone(), set.id), !view.queued.is_empty()))
+                })
+                .collect(),
+        );
         let found = held::held(now, &views);
         // The slots are taken, and the tries counted, under the lock: a look at the same time starts none twice.
         let starts: Vec<(&SetState, &HeldSet, Ticket)> = {
@@ -1285,6 +2240,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             held.own.retain(|name| sets.iter().any(|set| set.name == name));
             self.retire_own(&held.own, &sets, &views, now);
             held.sets.clone_from(&found);
+            let chasing = chase_in_force(&mut held.chase, now);
             let mut starts = Vec::new();
             // One that took a job waits for none: the jobs held behind it get another.
             let waits = |runner: &str| shared.roster.get(runner).is_some_and(|runner| runner.waits());
@@ -1292,27 +2248,34 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 let Some(state) = sets.iter().find(|state| state.name == set.name) else {
                     continue;
                 };
-                if !held.own.due(now, &set.name, waits) {
+                if !chasing.allows(&set.repo, &set.labels) || !held.own.due(now, &set.name, waits) {
                     continue;
                 }
-                // It carries all the set's labels, so GitHub could give it a job that asks for only some of them,
-                // and wants a machine of another size.
-                let others = queued
-                    .jobs
-                    .values()
-                    .map(|other| (other.repo.as_str(), other.labels.as_slice()));
-                if held::narrower_waits(&set.repo, &set.labels, others) {
+                // It carries all the set's labels, so GitHub could give it a job that asks for only some of them
+                // and that this host serves not, or with a machine of another size. One whose jobs go first runs in
+                // the room beyond the counts ([`First`]), which no such job may take, served here or not.
+                let first = first::goes_first(&shared.config.policy.first_labels, &set.labels);
+                let others = queued.jobs.iter().map(|(name, other)| {
+                    let served = sets
+                        .iter()
+                        .find(|served| served.name == *name)
+                        .map(|served| served.size)
+                        .filter(|_| !first);
+                    (other.repo.as_str(), other.labels.as_slice(), served)
+                });
+                if held::narrower_waits(&set.repo, &set.labels, state.size, others) {
                     held.own.tried(now, &set.name, String::new());
                     tracing::info!(
                         repo = %set.repo,
                         labels = %set.labels.join(","),
                         job = set.oldest,
                         "GitHub holds a job back from a scale set with room, but no Actions runner of its own is \
-                         started for it: a queued job of the repository with only some of its labels could go to it"
+                         started for it: a queued job of the repository with only some of its labels, which this host \
+                         serves not or at another size, could go to it"
                     );
                     continue;
                 }
-                if let Some(ticket) = self.own_slot(state) {
+                if let Some(ticket) = self.own_slot(state.size, state.capped, first) {
                     held.own.tried(now, &set.name, String::new());
                     starts.push((state, set, ticket));
                 }
@@ -1321,6 +2284,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         };
         for (state, set, ticket) in starts {
             if let Some(runner) = self.own_runner(state, set, ticket).await {
+                shared.machines.evidence().own_started(
+                    &runner,
+                    &state.repo,
+                    &state.labels,
+                    shared.clock.now(),
+                );
                 shared
                     .held
                     .lock()
@@ -1348,7 +2317,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         .set_of(&runner.name)
                         .and_then(|set| views.iter().find(|view| view.name == set))
                         .map(|view| view.unassigned().len());
-                    held::own_done(now.duration_since(runner.started).unwrap_or_default(), unassigned)
+                    let waited = now.duration_since(runner.started).unwrap_or_default();
+                    let done = held::own_done(waited, unassigned);
+                    if done {
+                        // For the report only: what it was retired for.
+                        shared
+                            .machines
+                            .evidence()
+                            .own_asked(&runner.name, held::own_done_why(waited, unassigned));
+                    }
+                    done
                 })
                 .map(|runner| runner.name)
                 .collect();
@@ -1360,15 +2338,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
-    /// A slot for an Actions runner of a scale set's own, as the budget gives one to any job it is offered: none
-    /// while the host is paused, full, or someone works on it.
-    fn own_slot(&self, state: &SetState) -> Option<Ticket> {
+    /// A slot for an Actions runner of a scale set's own, as the budget gives one to any job it is offered, or to
+    /// a job put first when `first` says so ([`Machines::reserve_with`]): none while the host is paused, full, or
+    /// someone works on it.
+    fn own_slot(&self, size: Size, capped: Option<Capped>, first: bool) -> Option<Ticket> {
         let machines = &*self.shared.machines;
-        let promised = machines.reserve_for(state.size, state.docker).ok()?;
-        match machines.claim(state.size, Some(promised)) {
+        let promised = machines.reserve_with(size, capped, first).ok()?;
+        match machines.claim(size, Some(promised)) {
             Claim::Start(ticket) => {
-                if state.docker {
-                    machines.mark_docker(ticket);
+                if let Some(kind) = capped {
+                    machines.mark_capped(ticket, kind);
                 }
                 Some(ticket)
             }
@@ -1416,6 +2395,79 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     "an Actions runner of its own for a held job could not start"
                 );
                 None
+            }
+        }
+    }
+
+    /// A trusted host's one Actions runner: when nothing stands here, it asks for one with the trusted label, in a
+    /// machine of the largest size it runs and with the host's rules for the gate. The console registers it only
+    /// while a trusted job waits, and otherwise answers when to ask again. One that waited [`held::OWN_WAIT`]
+    /// without a job is removed, as its job went elsewhere or was cancelled.
+    pub async fn ask_trusted(&self) {
+        let shared = &self.shared;
+        let Some(policy) = &shared.config.policy.trusted else {
+            return;
+        };
+        let Ok(repo) = policy.repository() else {
+            return;
+        };
+        let machines = &*shared.machines;
+        let now = shared.clock.now();
+        let idle: Vec<String> = shared
+            .roster
+            .runners(&repo, held::OWN)
+            .into_iter()
+            .filter(|runner| {
+                runner.waits() && now.duration_since(runner.started).unwrap_or_default() >= held::OWN_WAIT
+            })
+            .map(|runner| runner.name)
+            .collect();
+        if !idle.is_empty() {
+            Hosts::retire(machines, &repo, held::OWN, usize::MAX, &idle);
+        }
+        // One at a time: a machine, a registration under way or one to remove waits for its end. None while the job
+        // disks' folder takes no disk: its job would fail there.
+        if machines.unsettled() > 0
+            || machines.coming() > 0
+            || shared.roster.active(&repo, held::OWN) > 0
+            || self.job_disks_refused().is_some()
+        {
+            return;
+        }
+        let settings = machines.settings();
+        let Some(size) = Size::ALL
+            .into_iter()
+            .rev()
+            .find(|size| settings.can_run(*size).is_ok())
+        else {
+            return;
+        };
+        let Some(ticket) = self.own_slot(size, None, false) else {
+            return;
+        };
+        let Some(client) = self.client_for(&repo).await else {
+            machines.release(ticket);
+            tracing::warn!(%repo, "a trusted host cannot reach its repository at GitHub");
+            return;
+        };
+        let registry = SetRegistry::own(client, vec![TRUSTED_LABEL.to_string()]);
+        let at = Start {
+            cache: None,
+            machine: &shared.config.machine,
+            repo: &repo,
+            scale_set_id: held::OWN,
+            size,
+        };
+        match start_runner(&registry, machines, &shared.roster, &*shared.clock, at, ticket).await {
+            Ok(runner) => tracing::info!(%runner, %repo, "a trusted job waits: an Actions runner takes it"),
+            Err(error) => {
+                machines.release(ticket);
+                // Only the console's 409 says no trusted job waits; a 429 or a 5xx says when to ask again too.
+                if error.is_no_job_yet() {
+                    tracing::debug!(%repo, %error, "no trusted job waits yet");
+                } else {
+                    tracing::warn!(%repo, %error, "an Actions runner for a trusted job could not start");
+                }
             }
         }
     }
@@ -1506,6 +2558,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// tried again later, for as long as it takes.
     pub async fn sweep(&self) {
         let shared = &self.shared;
+        let _turn = shared.sweeping.lock().await;
         for registration in shared.machines.registrations_to_remove() {
             let waits = shared
                 .refused
@@ -1522,24 +2575,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 self.sweep_later(registration.runner);
                 continue;
             };
-            let id = match registration.runner_id {
-                Some(id) => Ok(Some(id)),
-                // Registered or not, nobody heard: GitHub is asked by name.
-                None => client
-                    .runner_by_name(&registration.runner)
-                    .await
-                    .map(|found| found.map(|runner| runner.id)),
-            };
-            // GitHub's answer is what proves anything (`Machines::answered`); no answer (a 5xx, a timeout, a dropped
-            // connection) proves nothing, and the removal is sent again at a later sweep.
-            let answer = match id {
-                Ok(None) => Ok(machines::Answer::Gone),
-                Ok(Some(id)) => match client.remove_runner(id).await {
-                    Ok(()) => Ok(machines::Answer::Removed),
-                    Err(error) if error.is_not_found() => Ok(machines::Answer::Gone),
-                    Err(error) if error.status() == Some(422) => Ok(machines::Answer::Refused),
-                    Err(error) => Err(error),
-                },
+            // Removed by its name, which the console checks is this machine's: an ID heard or not, the name is the
+            // registration's. GitHub's answer is what proves anything (`Machines::answered`); no answer (a 5xx, a
+            // timeout, a dropped connection) proves nothing, and the removal is sent again at a later sweep.
+            let answer = match client.remove_runner_named(&registration.runner).await {
+                Ok(true) => Ok(machines::Answer::Removed),
+                Ok(false) => Ok(machines::Answer::Gone),
+                Err(error) if error.status() == Some(422) => Ok(machines::Answer::Refused),
                 Err(error) => Err(error),
             };
             match answer {
@@ -1625,7 +2667,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// and only it decides when to hand them over (`docs/github-protocol.md`).
     fn stall_reason(&self, sets: &[SetState], snapshot: &Snapshot) -> Option<String> {
         let shared = &self.shared;
-        if *shared.console_paused.lock().expect("paused") {
+        if *shared.console_paused.lock().expect("paused") || self.held() {
             return None;
         }
         if snapshot.waiting == 0 || !snapshot.machines.is_empty() {
@@ -1707,6 +2749,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 boot_time: extras.boot.map(iso),
                 #[allow(clippy::cast_precision_loss)]
                 idle_seconds: reading.idle.0 as f64 / 1000.0,
+                cpu_wait: snapshot.budget.cpu_wait.map(|wait| {
+                    cpu_wait(
+                        wait,
+                        snapshot.budget.cpu_wait_limit_percent,
+                        settings.overcommit_wait_percent,
+                        settings.overcommit_reopen_percent(),
+                    )
+                }),
             }
         });
         let paused = *shared.console_paused.lock().expect("paused");
@@ -1717,13 +2767,18 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let no_room = sets
             .iter()
             .map(|set| set.size)
-            .min_by_key(|size| size.index())
+            // A deploy size may fit in the room kept for deploys while no other job does: the smallest of the others.
+            .min_by_key(|size| (size.is_deploy(), size.vm_bytes()))
             .and_then(|smallest| snapshot.short_of(smallest));
         let updating = shared.update.lock().expect("update");
+        let holds = shared.local_holds.lock().expect("holds").clone();
         let (open, reason) = match (&updating.doing, no_room) {
             (Some(doing), _) => (false, Some(doing.clone())),
-            (None, Some(why)) => (false, Some(why.to_string())),
-            (None, None) => (snapshot.open, (!snapshot.open).then(|| snapshot.reason.clone())),
+            (None, Some(why)) if holds.is_empty() => (false, Some(why.to_string())),
+            (None, _) => {
+                let (open, reason) = openness(&holds, &snapshot);
+                (open, reason.map(|reason| cut(reason, STATUS_TEXT_MAX)))
+            }
         };
         let update = shared.updates.as_ref().map(|updates| Update {
             source: updates.source(),
@@ -1739,7 +2794,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         drop(updating);
         let settings_error = shared.applying.lock().expect("applying").warning.clone();
         let not_serving = if shared.ending.load(Ordering::SeqCst) {
-            Some("the Runner ends; the one that starts next serves them again".to_string())
+            // Only a Runner that ends to start again knows another follows: one stopped from outside, as its machine
+            // shuts down or Google takes a spot VM back, may be the last for good.
+            Some(if shared.restart.load(Ordering::SeqCst) {
+                ENDS_TO_START_AGAIN.to_string()
+            } else {
+                STOPS.to_string()
+            })
         } else {
             shared.not_serving.lock().expect("not serving").clone()
         };
@@ -1767,6 +2828,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 update,
                 not_serving,
                 starting: !shared.looked.load(Ordering::SeqCst),
+                app_key_file: held_key_file(
+                    shared
+                        .held_key
+                        .as_ref()
+                        .map(|key| key.file.as_path())
+                        .or(shared.config.app_key_file.as_deref()),
+                ),
+                app_key_kept: self.key_kept(),
                 settings_error: settings_error
                     .as_ref()
                     .map(|(error, _)| cut(error.clone(), STATUS_TEXT_MAX)),
@@ -1774,9 +2843,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 idle_with_jobs_waiting_seconds,
                 idle_with_jobs_waiting_reason: idle_with_jobs_waiting_reason
                     .map(|reason| cut(reason, STATUS_TEXT_MAX)),
+                // A host that serves no deploy sets says nothing of them.
                 sizes: snapshot
-                    .rooms
-                    .iter()
+                    .every_room()
+                    .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
                     .map(|room| SizeStatus {
                         size: room.size.label().to_string(),
                         free: room.free.map_or(-1, i64::from),
@@ -1785,8 +2855,82 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         short_bytes: room.short_bytes,
                     })
                     .collect(),
+                deploy_reserve: snapshot
+                    .budget
+                    .kept
+                    .iter()
+                    .map(|kept| DeployReserve {
+                        size: kept.size.label().to_string(),
+                        kept: kept.count,
+                        free: kept.free,
+                    })
+                    .collect(),
                 commands: self.commands(),
                 held_jobs: self.held_report(),
+                waiting_jobs: snapshot
+                    .line
+                    .iter()
+                    .take(MAX_WAITING_JOBS)
+                    .map(|job| WaitingJob {
+                        size: job.size.label().to_string(),
+                        since: iso(secs(job.since)),
+                        lacks: job.lacks.map(str::to_string),
+                        holds: job.holds,
+                        job: job.job.clone(),
+                    })
+                    .collect(),
+                left_jobs: shared.machines.evidence().left_jobs(shared.clock.now()),
+                own_runner_ends: shared
+                    .machines
+                    .evidence()
+                    .own_runner_ends(shared.clock.now())
+                    .into_iter()
+                    .map(|mut end| {
+                        end.labels.truncate(MAX_LABELS);
+                        end
+                    })
+                    .collect(),
+                github_rate_limits: shared
+                    .app
+                    .rate_budgets()
+                    .into_iter()
+                    // A reset no date can name is no answer to repeat, nor is one that passed: the calls it counted
+                    // are back, whatever it said.
+                    .filter(|(_, budget)| {
+                        OffsetDateTime::from_unix_timestamp(budget.reset).is_ok()
+                            && budget.reset > crate::secs(shared.clock.now())
+                    })
+                    .take(MAX_RATE_LIMITS)
+                    .map(|(installation, budget)| GithubRateLimit {
+                        installation,
+                        remaining: budget.remaining,
+                        limit: budget.limit,
+                        reset_at: iso(budget.reset),
+                    })
+                    .collect(),
+                cpu_overcommit_percent: Some(settings.cpu_overcommit_percent),
+                // Rounded up as the settings' own refusal says it: a hold of part of a second is not "none".
+                hold_seconds: Some(settings.hold_wait.0.div_ceil(1000)),
+                // Where the host does not overcommit, the wait stops nothing: 100.
+                overcommit_wait_percent: Some(if settings.overcommits() {
+                    settings.overcommit_wait_percent
+                } else {
+                    *cf_budget::Settings::OVERCOMMIT_WAIT_LIMITS.end()
+                }),
+                github_calls: {
+                    let calls = shared.app.http().calls();
+                    GithubCallTotals::of(iso(calls.since()), &calls.counts())
+                },
+                holds: holds
+                    .iter()
+                    .take(MAX_HOLDS)
+                    .map(|hold| MachineHold {
+                        name: hold.name.clone(),
+                        reason: hold.reason.clone(),
+                        since: (!hold.since.is_empty()).then(|| hold.since.clone()),
+                    })
+                    .collect(),
+                macos_gpu: self.macos_status(),
                 docker: shared.machines.docker_check().map(|check| DockerStatus {
                     ok: check.ok,
                     checked_at: iso(check.at),
@@ -1858,9 +3002,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             started: iso(job.started_at.unwrap_or(machine.started)),
                         }),
                         usage: machine.used_bytes.map(|memory_bytes| RunnerUsage {
-                            // A machine's share of the CPUs is not measured.
-                            cpu_percent: -1.0,
+                            cpu_percent: machine.cpu_percent.map_or(-1.0, f64::from),
                             memory_bytes,
+                            file_bytes: machine.file_bytes,
+                            stalls: machine.pressure.map(stalls),
+                            host_cpu: machine.host_cpu.map(share),
                         }),
                         size: machine.size.map(|size| size.label().to_string()),
                         counted_bytes: machine.counted_bytes,
@@ -1878,6 +3024,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             hostname: shared.config.hostname.clone(),
             model: shared.config.model.clone(),
             os: shared.config.os,
+            class: shared
+                .config
+                .policy
+                .trusted
+                .as_ref()
+                .map(|_| "trusted".to_string()),
             settings: None,
             limits: self.limits(&settings),
             image: None,
@@ -1886,7 +3038,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
-    /// The jobs GitHub held back as the last look found them, each wait as of now.
+    /// The jobs GitHub held back as the last look found them, each wait as of now. A look that leaves the read out
+    /// names none, and one comes the moment the host could no longer act ([`QueueLooks::due`]).
     fn held_report(&self) -> Vec<HeldJobs> {
         let held = self.shared.held.lock().expect("held");
         let now = self.shared.clock.now();
@@ -1897,6 +3050,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 labels: set.labels.iter().take(MAX_LABELS).cloned().collect(),
                 jobs: u32::try_from(set.jobs).unwrap_or(u32::MAX),
                 oldest_wait_seconds: now.duration_since(set.queued).unwrap_or_default().as_secs(),
+                oldest_job: Some(JobRef::of_rest(set.repo.clone(), set.oldest)),
             })
             .collect()
     }
@@ -1911,11 +3065,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut report = self.status();
         // Kept until the console has them, so that one said meanwhile is written down beside them. The oldest go
         // first, as many as a report carries; the rest go with the next.
+        // At most one with a `log-tail`'s lines: two would come near the most the console reads in one report.
+        let mut with_log = false;
         let results: Vec<CommandResult> = shared
             .results
             .lock()
             .expect("results")
             .iter()
+            .filter(|result| result.log.is_none() || !std::mem::replace(&mut with_log, true))
             .take(cf_console_client::MAX_RESULTS)
             .cloned()
             .collect();
@@ -1924,6 +3081,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let queued = console.outbox.queued();
         let delivered = console.client.deliver(&console.outbox, report).await;
         *shared.told.lock().expect("told") = (queued, delivered.is_ok());
+        if delivered.is_ok() {
+            shared.unanswered.store(0, Ordering::SeqCst);
+        } else {
+            if shared.unanswered.fetch_add(1, Ordering::SeqCst) + 1 >= NAME_KEPT_UNANSWERED {
+                shared.machines.make_room_for(None);
+            }
+            // The word on held jobs goes by time, not by reports: said here as soon as it lapses.
+            let now = shared.clock.now();
+            chase_in_force(&mut shared.held.lock().expect("held").chase, now);
+        }
         match delivered {
             Ok(answer) => {
                 if !results.is_empty() {
@@ -1950,6 +3117,43 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
+    /// Keeps the console's word on which held jobs this host chases, and says in the log when it changed.
+    fn heard_chase(&self, chase: Option<&cf_console_client::Chase>) {
+        let now = self.shared.clock.now();
+        let heard = self.shared.held.lock().expect("held").chase.answered(now, chase);
+        if heard.unreadable
+            && let Some(cf_console_client::Chase::Unreadable(raw)) = chase
+        {
+            tracing::warn!(
+                chase = %cut(raw.get().replace(['\r', '\n'], " "), 200),
+                "the console's word on which held jobs this host chases cannot be read: this host chases every \
+                 group it sees held"
+            );
+        }
+        if !heard.changed {
+            return;
+        }
+        match chase {
+            Some(cf_console_client::Chase::Group(group)) => tracing::info!(
+                repo = %group.repo,
+                labels = %group.labels.join(","),
+                size = %group.size.as_deref().unwrap_or(""),
+                job = %group.job.as_ref().and_then(|job| job.job_id).map(|id| id.to_string()).unwrap_or_default(),
+                "this host chases one group of held jobs, the one the console names: Actions runners of their own \
+                 start for it alone"
+            ),
+            Some(cf_console_client::Chase::Nothing) => tracing::info!(
+                "this host chases no held jobs: the console names it for none, and no Actions runner of their own \
+                 starts here"
+            ),
+            None => tracing::info!(
+                "this host chases every group of held jobs it sees: the console names no host for them"
+            ),
+            // Said at WARN above.
+            Some(cf_console_client::Chase::Unreadable(_)) => {}
+        }
+    }
+
     /// Whether a job event was queued since the last report, for a console that took that one. A console that
     /// did not is told in its turn, not once for every event.
     fn has_news(&self) -> bool {
@@ -1962,7 +3166,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     async fn answered(&self, answer: Answer) -> Duration {
         let shared = &self.shared;
-        *shared.console_paused.lock().expect("paused") = answer.paused;
+        let was = std::mem::replace(&mut *shared.console_paused.lock().expect("paused"), answer.paused);
+        if was != answer.paused {
+            self.keep_pause(answer.paused);
+        }
         // The console sends a command until it has its result, and stops for a test run that ended or was cancelled
         // there: one that waits for room and is not in this answer is not wanted any more.
         if let Some((id, wanted)) = shared.test_run.lock().expect("test run").as_ref()
@@ -1970,7 +3177,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         {
             wanted.store(false, Ordering::SeqCst);
         }
-        shared.machines.pause(answer.paused);
+        self.apply_pause();
+        shared
+            .machines
+            .make_room_for(answer.make_room_for.as_deref().and_then(Size::from_label));
+        self.heard_chase(answer.chase.as_ref());
         for command in answer.commands {
             // A result names its command by the id. One the console would not read back cannot be answered, and a
             // result it refuses would hold up every report after it: such a command is not done at all.
@@ -2004,6 +3215,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 continue;
             }
             tracing::info!(id = %command.id, kind = %command.kind, "a command of the console");
+            if command.kind == log_tail::KIND
+                && let Some(path) = &shared.log_file
+            {
+                let (ok, message, log) = log_tail::answer(path.clone(), command.args.as_ref()).await;
+                self.push_result_with(command.id, ok, message, log);
+                continue;
+            }
             // An update says what came of it when it is over.
             let Some((ok, message)) = self.command(&command).await else {
                 continue;
@@ -2075,13 +3293,20 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     fn commands(&self) -> Vec<String> {
         let shared = &self.shared;
         let mut kinds = vec!["pause", "resume", "restart", "stop-runner"];
-        if shared.updates.is_some() {
-            kinds.extend(["update", "update-to"]);
+        if let Some(updates) = &shared.updates {
+            if updates.updates_from().takes_head() {
+                kinds.push("update");
+            }
+            kinds.push("update-to");
         }
         if shared.settings.is_some() {
             kinds.push("settings");
         }
-        if shared.console.is_some() {
+        if shared.log_file.is_some() {
+            kinds.push(log_tail::KIND);
+        }
+        // A trusted host runs main's own jobs and nothing else, a test run neither.
+        if shared.console.is_some() && shared.config.policy.trusted.is_none() {
             kinds.push("test-run");
         }
         kinds.into_iter().map(str::to_string).collect()
@@ -2105,13 +3330,22 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if shared.machines.knows(&runner) {
             return Some((true, format!("started {runner}")));
         }
+        if shared.config.policy.trusted.is_some() {
+            return Some((
+                false,
+                "never: a trusted host runs main's own jobs and no test run".into(),
+            ));
+        }
         if run.docker
             && let Some(why) = self.docker_refused()
         {
             // The console hands the run on to another machine.
             return Some((false, format!("never: {why}")));
         }
-        let busy = if self.update_under_way() {
+        let busy = if let Some(why) = self.job_disks_refused() {
+            // A volume that comes back takes runs again.
+            Some(format!("{JOB_DISKS_NOT_READY}: {why}"))
+        } else if self.update_under_way() {
             Some("an update is under way".to_string())
         } else if shared.applying.lock().expect("applying").under_way {
             Some("the Runner waits to start again on new settings".to_string())
@@ -2167,6 +3401,159 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
     }
 
+    /// Why no macOS job comes to this host now: no macOS settings, not looked at yet, or what the last look found
+    /// missing. None while it runs them.
+    fn macos_refused(&self) -> Option<String> {
+        self.shared.config.policy.macos.as_ref()?;
+        self.shared.macos.lock().expect("macos").refused()
+    }
+
+    /// Why no Linux job comes to this host now: its job disks' own folder not looked at yet, or what the last look
+    /// found wrong with it. None while it is ready, and on a host whose job disks are in the state folder.
+    fn job_disks_refused(&self) -> Option<String> {
+        self.shared.config.policy.job_disks.as_ref()?;
+        self.shared.job_disks.lock().expect("job disks").refused()
+    }
+
+    /// What the report says of macOS jobs: none on a host without macOS settings.
+    fn macos_status(&self) -> Option<cf_console_client::MacOsStatus> {
+        self.shared.config.policy.macos.as_ref()?;
+        let look = self.shared.macos.lock().expect("macos");
+        Some(match look.found.as_ref()? {
+            Ok(image) => cf_console_client::MacOsStatus {
+                ok: true,
+                image: Some(image.clone()),
+                why: None,
+            },
+            Err(why) => cf_console_client::MacOsStatus {
+                ok: false,
+                image: None,
+                why: Some(cut(why.clone(), MACOS_WHY_MAX)),
+            },
+        })
+    }
+
+    /// Looks whether this host runs macOS jobs ([`cf_vmhost::macos::check`]): the store's volume mounted, the store
+    /// there, its image installed, verified and no newer than this Mac. Each look, whatever the image, what macOS jobs
+    /// whose vm-host is gone left is ended and removed first, so a machine left running holds none of Apple's two
+    /// places and no registration outlives its job. See [`Service::look_on_thread`] for when and how.
+    pub fn look_at_macos(&self) -> Option<std::thread::JoinHandle<()>> {
+        let macos = self.shared.config.policy.macos.as_ref()?;
+        let settings = macos.clone();
+        self.look_on_thread(
+            |shared| &shared.macos,
+            &MACOS_LOOK,
+            &macos.store,
+            move |shared| {
+                // First, whatever the image: a vm-host killed while its Runner runs leaves its machine, its clones
+                // and its registration, which may hold one of Apple's two places; no macOS set is offered before
+                // they are gone. The sweep leaves a store that is not there or not this user's alone.
+                for said in cf_vmhost::macos::sweep(&cf_vmhost::macos::MacStore::new(&settings.store)) {
+                    tracing::warn!(%said, "what a macOS job left");
+                }
+                let (volumes, host) = &shared.config.macos_host;
+                cf_vmhost::macos::check(&settings, volumes, host.as_deref())
+                    .map(|manifest| format!("{} (macOS {})", manifest.version, manifest.macos_version))
+            },
+        )
+    }
+
+    /// Looks whether the job disks' own folder takes Linux jobs' disks now ([`cf_vmhost::JobDisks::ready`]): its
+    /// volume mounted, the folder there, this user's alone, on APFS. While it does not, no Linux label set is offered
+    /// and the report's discovery error says why; once it does again, they are, without a restart. Each look that
+    /// finds it ready marks it as skipped by Time Machine and removes what jobs whose vm-host is gone left there. See
+    /// [`Service::look_on_thread`] for when and how.
+    pub fn look_at_job_disks(&self) -> Option<std::thread::JoinHandle<()>> {
+        let job_disks = self.shared.config.policy.job_disks.as_ref()?;
+        let disks = job_disks.clone();
+        self.look_on_thread(
+            |shared| &shared.job_disks,
+            &JOB_DISKS_LOOK,
+            &job_disks.dir,
+            move |shared| {
+                disks.ready()?;
+                // Skipped by Time Machine, as the state folder is: every job rewrites its disk.
+                #[cfg(target_os = "macos")]
+                if let Err(error) = cf_host_macos::exclude_from_backup(&disks.dir) {
+                    tracing::warn!(%error, folder = %disks.dir.display(), "the job disks' folder stays in Time Machine's backups");
+                }
+                for said in shared.machines.vms().sweep_job_disks() {
+                    tracing::warn!(%said, "what a Linux job left");
+                }
+                Ok(disks.dir.display().to_string())
+            },
+        )
+    }
+
+    /// A look of `which` with `work` on a thread of its own, which this returns, when one is due: at most every
+    /// [`ServiceConfig::look_every`]. When the answer changes, the label sets are read again and the log says why.
+    ///
+    /// The caller does not wait for the thread: macOS may hold an open on a volume for good, and the loop that calls
+    /// this also reports, looks at GitHub and ends on a signal. A look with no answer
+    /// [`ServiceConfig::look_answer`] after it began is a `folder` that does not answer, which a call
+    /// meanwhile says, and no other look starts until it ends.
+    fn look_on_thread(
+        &self,
+        which: fn(&Shared<H, V>) -> &Mutex<VolumeLook>,
+        of: &'static LookOf,
+        folder: &Path,
+        work: impl FnOnce(&Shared<H, V>) -> Result<String, String> + Send + 'static,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        let mut look = which(shared).lock().expect("look");
+        if let Some(began) = look.under_way {
+            let answer = shared.config.look_answer;
+            let silent = || {
+                format!(
+                    "{} {} does not answer within {answer:?}: {HELD_BY_MACOS}",
+                    of.what,
+                    folder.display()
+                )
+            };
+            if !look.answered && began.elapsed() >= answer && look.take(Err(silent()), of) {
+                shared.rediscover.notify_one();
+            }
+            return None;
+        }
+        if look
+            .at
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|since| since < shared.config.look_every)
+        {
+            return None;
+        }
+        look.at = Some(now);
+        look.under_way = Some(Instant::now());
+        look.answered = false;
+        drop(look);
+        let looking = Arc::clone(shared);
+        let spawned = std::thread::Builder::new().name(of.thread.into()).spawn(move || {
+            let shared = &*looking;
+            // However the thread ends, a panic included, the look is no longer under way: the next one starts.
+            let _ended = LookEnds(which(shared));
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(shared)))
+                .unwrap_or_else(|_| Err(format!("the look at {} failed: see the Runner's log", of.what)));
+            if which(shared).lock().expect("look").take(found, of) {
+                shared.rediscover.notify_one();
+            }
+        });
+        match spawned {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                let mut look = which(shared).lock().expect("look");
+                look.under_way = None;
+                if look.take(
+                    Err(format!("{} is not looked at: no thread ({error})", of.what)),
+                    of,
+                ) {
+                    shared.rediscover.notify_one();
+                }
+                None
+            }
+        }
+    }
+
     /// Why nothing Docker comes to this host: its last Docker check failed. None while it passed, and before the
     /// first one ended: Docker is unknown then, not refused.
     fn docker_refused(&self) -> Option<String> {
@@ -2184,7 +3571,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if shared.docker_refused.swap(refused, Ordering::SeqCst) != refused {
             shared.rediscover.notify_one();
         }
-        if machines.probing()
+        // A trusted host gives no job Docker, so it has nothing to check.
+        // Nor while the job disks' folder takes no disk: the check's machine would fail for that, not for Docker.
+        if shared.config.policy.trusted.is_some()
+            || self.job_disks_refused().is_some()
+            || machines.probing()
             || self.restart_requested()
             || self.update_under_way()
             || shared.applying.lock().expect("applying").under_way
@@ -2265,7 +3656,20 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             min_free_memory_percent: (floor * 100.0).round() / 100.0,
             // Not rounded: hours that come back as they went are whole minutes again.
             max_job_hours: self.shared.machines.deadline().as_secs_f64() / 3600.0,
+            labels: self.shared.config.policy.host_labels.clone(),
+            only_labels: self.shared.config.policy.only_labels.clone(),
+            repos: self.served_repos(),
         })
+    }
+
+    /// The repositories the report says the host serves: a trusted host's one repository, else the config's list
+    /// (empty for every private repository the Runners App sees).
+    fn served_repos(&self) -> Vec<String> {
+        let policy = &self.shared.config.policy;
+        match &policy.trusted {
+            Some(trusted) => trusted.repository().map(|name| vec![name]).unwrap_or_default(),
+            None => policy.repos.clone(),
+        }
     }
 
     /// Starts an update in the background, to the head of the branch or to the commit asked for, or says at once
@@ -2275,6 +3679,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             return Some((false, "this Runner has nowhere to update from".into()));
         };
         let commit = match commit {
+            Ok(None) if !updates.updates_from().takes_head() => {
+                return Some((false, crate::update::NO_HEAD.into()));
+            }
             Ok(commit) => commit,
             Err(why) => return Some((false, why)),
         };
@@ -2291,9 +3698,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 return Some((false, "an update is under way already".into()));
             }
             update.command = Some(id.to_string());
+            let step = updates.updates_from().first_step();
             update.doing = Some(match &commit {
-                Some(commit) => format!("updating to {commit}: building"),
-                None => "updating: building".into(),
+                Some(commit) => format!("updating to {commit}: {step}"),
+                None => format!("updating: {step}"),
             });
         }
         let service = self.handle();
@@ -2505,6 +3913,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             }
         });
         // The looks at GitHub go on beside the loop: one that waits on GitHub holds up no report and no stop.
+        // Before the first look at GitHub: no macOS set is offered before the store is known to be there, nor a Linux
+        // one before the job disks' folder is, and what jobs of a Runner before left there is gone.
+        self.look_at_macos();
+        self.look_at_job_disks();
         let (looks_stop, looking) = cf_scaleset::shutdown();
         let looks = tokio::spawn(self.handle().look_now_and_then(looking));
         let mut sweep = tokio::time::interval(config.sweep_every);
@@ -2529,8 +3941,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 // A job that was queued, started or ended is on the console's page within a moment, not with
                 // the next report in its turn.
                 _ = news.tick() => {
+                    let snapshot = self.look_at_holds();
                     self.look_at_docker();
-                    self.watch_stall(&self.sets(), &self.shared.machines.snapshot());
+                    self.look_at_macos();
+                    self.look_at_job_disks();
+                    self.watch_stall(&self.sets(), &snapshot);
                     if self.has_news() {
                         let next = self.report().await;
                         report.as_mut().reset(tokio::time::Instant::now() + next);
@@ -2547,27 +3962,33 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let _ = ticks.await;
     }
 
-    /// [`Service::discover`] every [`ServiceConfig::discover_every`] and [`Service::look_at_queue`] every
-    /// [`ServiceConfig::queue_every`], one at a time, until `stop`. A look under way when it comes is given up: the
-    /// shutdown that follows closes every scale set anyway.
+    /// [`Service::discover`] every [`ServiceConfig::discover_every`] and [`Service::look_at_queue`] in its turn
+    /// ([`Service::look_at_queue_if_due`]), one at a time, until `stop`. A look under way when it comes is given up:
+    /// the shutdown that follows closes every scale set anyway.
     async fn look_now_and_then(self, mut stop: Shutdown) {
         let config = &self.shared.config;
         let mut discover = tokio::time::interval(config.discover_every);
-        let mut queue = tokio::time::interval(config.queue_every);
+        let mut queue = tokio::time::interval(config.tick_every);
         queue.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let trusted = config.policy.trusted.is_some();
+        let mut ask = tokio::time::interval(config.trusted_every);
+        ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let looks = async {
             loop {
+                // Once a rate limit GitHub refused a read for resets, the next discovery comes then.
+                let retry = self
+                    .next_retry()
+                    .map(|at| at.duration_since(self.shared.clock.now()).unwrap_or_default());
                 tokio::select! {
-                    _ = discover.tick() => {
+                    () = tokio::time::sleep(retry.unwrap_or_default()), if retry.is_some() => {
                         self.discover().await;
-                        // A discovery reads the queue too: the next look at it is a whole interval away.
-                        queue.reset();
+                        discover.reset();
                     }
-                    () = self.shared.rediscover.notified() => {
-                        self.discover().await;
-                        queue.reset();
-                    }
-                    _ = queue.tick() => self.look_at_queue().await,
+                    // A discovery reads the queue too, when it reads it: the next read is a whole interval away.
+                    _ = discover.tick() => self.discover().await,
+                    () = self.shared.rediscover.notified() => self.discover().await,
+                    _ = queue.tick() => self.look_at_queue_if_due().await,
+                    _ = ask.tick(), if trusted => self.ask_trusted().await,
                 }
             }
         };
@@ -2605,6 +4026,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     }
 }
 
+/// What the last report of a Runner that ends to start again says it serves.
+const ENDS_TO_START_AGAIN: &str = "the Runner ends; the one that starts next serves them again";
+
+/// What the last report of a Runner stopped from outside says it serves: its machine shuts down, or its service
+/// manager stopped it, and nothing here says another Runner follows.
+const STOPS: &str = "the Runner stopped: its machine shuts down or its service was stopped";
+
 /// One scale set's listener, for as long as it is wanted: the scale set is made, a session opened, and the scaler
 /// hears its messages; a session that fails is opened again after a wait.
 async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
@@ -2614,19 +4042,22 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
     stop: Shutdown,
 ) {
     let bell = shared.nudge.subscribe();
-    let (name, labels, size, docker, cache, repo) = {
+    let (name, labels, size, capped, cache, repo) = {
         let state = state.lock().expect("set");
         (
             state.name.clone(),
             state.labels.clone(),
             state.size,
-            state.docker,
+            state.capped,
             state.cache.clone(),
             state.repo.clone(),
         )
     };
     let (first, longest, healthy) = shared.config.backoff;
     let session_stop = stop.clone();
+    // A session whose close failed (the console's limit, a network gone) is still open at GitHub, which opens no other
+    // for the scale set until it drops that one by itself: it is closed before the next one opens.
+    let unclosed: Arc<Mutex<Option<MessageSession>>> = Arc::default();
     supervise(
         stop,
         Backoff::new(first, longest, healthy),
@@ -2634,7 +4065,28 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
             let (shared, client, state, bell) = (shared.clone(), client.clone(), state.clone(), bell.clone());
             let (name, labels, repo, stop) = (name.clone(), labels.clone(), repo.clone(), session_stop.clone());
             let cache = cache.clone();
+            let unclosed = unclosed.clone();
             async move {
+                let leftover = unclosed.lock().expect("unclosed").take();
+                if let Some(old) = leftover {
+                    match old.close().await {
+                        Ok(()) | Err(cf_scaleset::Error::SessionLost(_)) => {
+                            tracing::info!(set = %name, "the session that could not be closed before is closed");
+                        }
+                        // GitHub would refuse the next session while this one is open: closing it is tried again
+                        // after the wait.
+                        Err(error) if error.is_transient() => {
+                            *unclosed.lock().expect("unclosed") = Some(old);
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            tracing::info!(
+                                set = %name, %error,
+                                "the session of before could not be closed; it expires by itself"
+                            );
+                        }
+                    }
+                }
                 let set = client.ensure_scale_set(&name, &labels).await?;
                 state.lock().expect("set").id = set.id;
                 tracing::info!(
@@ -2647,16 +4099,27 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                     machines.answered(runner, answer);
                 })
                 .await;
-                let session = client.open_session(set.id, &shared.config.machine).await?;
+                let session = client.open_session(set.id).await?;
                 tracing::info!(set = %name, "a session is open: the Runner listens for this scale set's jobs");
-                let slots: Arc<dyn Slots> = machines.clone();
+                let slots: Arc<dyn Slots> = if first::goes_first(&shared.config.policy.first_labels, &labels) {
+                    tracing::info!(
+                        set = %name, labels = %labels.join(","),
+                        "this scale set's jobs go first: before every other job in line, with room for one machine \
+                         beyond the counts"
+                    );
+                    Arc::new(First::new(machines.clone()))
+                } else {
+                    machines.clone()
+                };
                 let mut scaler = Scaler::new(
                     ScalerConfig {
                         scale_set_id: set.id,
                         repo,
                         machine: shared.config.machine.clone(),
                         size,
-                        docker,
+                        capped,
+                        reach: Reach::of(&LabelSet::new(&labels)),
+                        first_labels: shared.config.policy.first_labels.clone(),
                         cache,
                     },
                     session.clone(),
@@ -2671,7 +4134,8 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                     let machines = machines.clone();
                     Arc::new(move |runner| machines.was_out_of_memory(runner))
                 });
-                let (statistics, never) = (scaler.statistics_handle(), scaler.never_handle());
+                let (statistics, never, room) =
+                    (scaler.statistics_handle(), scaler.never_handle(), scaler.room_handle());
                 {
                     let mut state = state.lock().expect("set");
                     state.error = None;
@@ -2683,10 +4147,17 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                         let mut state = state.lock().expect("set");
                         state.statistics.clone_from(&statistics.lock().expect("statistics"));
                         state.never.clone_from(&never.lock().expect("never"));
-                        // The room the next poll offers GitHub beyond the jobs it counts as assigned here.
+                        // The room the next poll offers GitHub beyond the jobs it counts as assigned here, or the
+                        // room another scale set's poll offers while this one waits its turn: the offer goes round the
+                        // scale sets with jobs queued, and a clock that began again at each turn would never reach
+                        // [`held::HELD_AFTER`]. A place in line is none, so a full host names no job held back from it.
                         let assigned = state.statistics.as_ref().map_or(0, Statistics::assigned);
-                        state.room_since = match capacity {
-                            Some(capacity) if capacity > assigned => state.room_since.or_else(|| Some(clock.now())),
+                        let room = *room.lock().expect("room");
+                        state.room_since = match (capacity, room) {
+                            (Some(capacity), Room::Offered) if capacity > assigned => {
+                                state.room_since.or_else(|| Some(clock.now()))
+                            }
+                            (Some(_), Room::Elsewhere) => state.room_since.or_else(|| Some(clock.now())),
                             _ => None,
                         };
                     }
@@ -2698,7 +4169,11 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                 match session.close().await {
                     Ok(()) => tracing::info!(set = %name, "the session is closed"),
                     Err(error) => {
-                        tracing::info!(set = %name, %error, "the session could not be closed; it expires by itself");
+                        tracing::info!(
+                            set = %name, %error,
+                            "the session could not be closed; that is tried again before the next one opens"
+                        );
+                        *unclosed.lock().expect("unclosed") = Some(session);
                     }
                 }
                 listened
@@ -2723,5 +4198,85 @@ impl<S: cf_scaleset::Scaler, F: Fn(Option<usize>) + Send + Sync> cf_scaleset::Sc
         let capacity = self.0.scale(message).await;
         (self.1)(capacity.as_ref().ok().copied());
         capacity
+    }
+
+    fn not_sent(&mut self) {
+        self.0.not_sent();
+    }
+
+    fn heard_nothing(&mut self) {
+        self.0.heard_nothing();
+    }
+}
+
+/// Why the console's scale set calls did not answer, in words for the owner: an older console without them, GitHub
+/// through the console off for the host, or the console's own failure.
+fn why_not(error: &cf_console_client::Error) -> String {
+    use cf_console_client::Error;
+    match error {
+        Error::Refused {
+            status: 404,
+            code: None,
+            ..
+        } => "the console has no such calls yet (404)".into(),
+        Error::GithubOff(_) => "GitHub through the console is off for this host".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The key file a host still holds where its App's key was, as the report names it: an absolute path of at most
+/// [`cf_console_client::KEY_FILE_PATH_MAX`] bytes that is there (a link included, which is not followed), or none.
+fn held_key_file(path: Option<&Path>) -> Option<String> {
+    let path = path?;
+    let text = path.to_str()?;
+    if !path.is_absolute() || text.len() > cf_console_client::KEY_FILE_PATH_MAX {
+        return None;
+    }
+    std::fs::symlink_metadata(path).ok().map(|_| text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpu_wait;
+
+    #[test]
+    fn the_cpu_wait_says_in_plain_words_what_it_stops_only_over_its_limit() {
+        // Just over the owner's 40%: the plain sentence.
+        let over = cpu_wait(5230, 40, 40, 35);
+        assert_eq!(over.wait, 5230);
+        assert_eq!(
+            over.why.as_deref(),
+            Some(
+                "the machines waited 52.30% of the last 30 s for the host's CPUs, more than 40%: only deploys and \
+                 jobs put first start past the CPUs until that falls to 35%"
+            )
+        );
+        // Closed, the limit in force is the reopen figure: the text names the owner's limit and where it opens.
+        for (wait, shown) in [(6000, "60.00%"), (3800, "38.00%")] {
+            assert_eq!(
+                cpu_wait(wait, 35, 40, 35).why,
+                Some(format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs: since they went over 40%, only \
+                     deploys and jobs put first start past the CPUs until that falls to 35%"
+                ))
+            );
+        }
+        for (wait, in_force, owner) in [(4000, 40, 40), (3500, 35, 40), (0, 40, 40), (10_000, 100, 100)] {
+            assert_eq!(
+                cpu_wait(wait, in_force, owner, in_force).why,
+                None,
+                "{wait} at {in_force}%"
+            );
+        }
+        assert_eq!(
+            cpu_wait(4001, 40, 40, 35).why.map(|why| why.contains("40.01%")),
+            Some(true)
+        );
+        assert_eq!(
+            cpu_wait(1005, 10, 10, 5)
+                .why
+                .map(|why| why.contains("10.05%") && why.ends_with("to 5%")),
+            Some(true)
+        );
     }
 }

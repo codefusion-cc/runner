@@ -38,7 +38,44 @@ pub trait SelfUpdate: Send + Sync {
     /// Puts the program built last in place of the running one, keeping the running one to go back to, with
     /// `pending` written down first. Refused while a machine has a record.
     fn install(&self, pending: &Pending) -> Result<(), String>;
+
+    /// Where the updates come from: a checkout by default.
+    fn updates_from(&self) -> UpdateFrom {
+        UpdateFrom::Checkout
+    }
+
+    /// Ends what a build or a download under way started, as the Runner ends: the console sends its command again
+    /// to the Runner that starts next. Nothing by default.
+    fn end(&self) {}
 }
+
+/// Where a Runner's updates come from, which decides the commands it takes and what the console sees meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateFrom {
+    /// A checkout it builds: the head of main (`update`) or a commit of it (`update-to`).
+    Checkout,
+    /// The Runner's releases: only a commit the console names (`update-to`), whose release it checks.
+    Releases,
+}
+
+impl UpdateFrom {
+    /// Whether [`SelfUpdate::build`] takes the head of the branch (`update`).
+    pub fn takes_head(self) -> bool {
+        self == UpdateFrom::Checkout
+    }
+
+    /// What the console shows while [`SelfUpdate::build`] runs.
+    pub fn first_step(self) -> &'static str {
+        match self {
+            UpdateFrom::Checkout => "building",
+            UpdateFrom::Releases => "fetching its release",
+        }
+    }
+}
+
+/// What the console hears of a plain `update` on a host whose updates come as releases.
+pub const NO_HEAD: &str = "this Runner was installed from a release: it updates to a commit the console names (update-to), never to the \
+     head of main";
 
 /// How many characters a commit's name has: at least what git shortens one to, at most all of it.
 pub const COMMIT_CHARS: std::ops::RangeInclusive<usize> = 7..=40;
@@ -88,6 +125,12 @@ pub struct SettingsChange {
     pub min_free_memory_percent: Option<Option<u32>>,
     /// The longest a job may run, in minutes (`maxJobHours`, in hours).
     pub deadline_minutes: Option<Option<u64>>,
+    /// The host labels the host has (`labels`); `Some(None)` for its system's.
+    pub labels: Option<Option<Vec<String>>>,
+    /// The host labels it is kept for (`onlyLabels`); `Some(None)` for none.
+    pub only_labels: Option<Option<Vec<String>>>,
+    /// The `owner/name` repositories it serves (`repos`); `Some(None)` for every private one the App sees.
+    pub repos: Option<Option<Vec<String>>>,
 }
 
 impl SettingsChange {
@@ -113,6 +156,11 @@ impl SettingsChange {
                     change.deadline_minutes =
                         Some(scaled(value, 60.0, "the longest job: hours in whole minutes")?.map(u64::from));
                 }
+                "labels" => change.labels = Some(names(value, "labels: a list of host labels")?),
+                "onlyLabels" => {
+                    change.only_labels = Some(names(value, "only labels: a list of host labels")?);
+                }
+                "repos" => change.repos = Some(names(value, "repositories: a list of owner/name")?),
                 "jobMemoryGb" => {
                     return Err(
                         "memory per job: each job gets the memory its label names, cf-2g to cf-8g".into(),
@@ -137,6 +185,30 @@ impl SettingsChange {
 /// A key of the console's arguments that is not known here, cut to fit in what the Runner says of it.
 fn key_said(key: &str) -> String {
     key.chars().take(40).collect()
+}
+
+/// The most names one list setting carries; the settings file checks each name.
+const NAMES_MAX: usize = 100;
+
+/// A list of names of a setting, or `None` for `null`; else `wrong`. Whether each name is one the Runner takes is the
+/// settings file's to say.
+fn names(value: &serde_json::Value, wrong: &str) -> Result<Option<Vec<String>>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let list = value
+        .as_array()
+        .filter(|list| list.len() <= NAMES_MAX)
+        .ok_or_else(|| wrong.to_string())?;
+    list.iter()
+        .map(|name| {
+            name.as_str()
+                .filter(|name| name.len() <= 200)
+                .map(str::to_string)
+                .ok_or_else(|| wrong.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 /// A whole number of a setting, or `None` for `null`; else `wrong`.
@@ -261,6 +333,41 @@ pub fn at_start(pending: Option<Pending>, running: &str) -> AtStart {
     }
 }
 
+/// How many starts [`start_new_program`] makes in all of a program that stays "Text file busy", and the first
+/// pause.
+const BUSY_STARTS: u32 = 6;
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
+
+/// Starts `command`, whose program this process may have written a moment before: a new program, downloaded or
+/// copied beside the one installed, and tried before it goes in. Linux refuses a program while any process holds it
+/// open for writing ("Text file busy"); a process another thread of the service started while the file was open is
+/// a copy of this one that holds it until its own `exec`, which is soon. Such a start is made again, after a pause
+/// that doubles from 10 ms, at most [`BUSY_STARTS`] times in all (0.31 s of pauses); any other error is answered at
+/// once.
+pub fn start_new_program(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    again_while_busy(|| command.spawn(), std::thread::sleep)
+}
+
+/// `start` made again while it is "Text file busy", with `pause` between: [`start_new_program`] with its starts and
+/// its pauses seen.
+fn again_while_busy<T>(
+    mut start: impl FnMut() -> std::io::Result<T>,
+    mut pause: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    let mut wait = BUSY_PAUSE;
+    let mut tries = 1;
+    loop {
+        match start() {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && tries < BUSY_STARTS => {
+                pause(wait);
+                wait *= 2;
+                tries += 1;
+            }
+            started => return started,
+        }
+    }
+}
+
 /// [`UPDATE_FILE`] of a state folder, for this user alone.
 #[derive(Clone, Debug)]
 pub struct UpdateFile(PathBuf);
@@ -302,6 +409,159 @@ impl UpdateFile {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A new program written by this process, as a download or a copy is, and started at once while other threads
+    /// start processes (the service starts vm-hosts while an update is fetched): it starts. Without the starts made
+    /// again, Linux refuses some of them with "Text file busy". Linux only: macOS never refuses them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_written_here_a_moment_ago_starts_while_other_threads_start_processes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir().expect("a folder");
+        let _others = cf_test_program::Spawners::start(3);
+        for round in 0..200 {
+            let path = folder.path().join(format!("program-{round}"));
+            std::fs::write(&path, "#!/bin/sh\nexit 7\n").expect("written");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("runnable");
+            let started =
+                start_new_program(std::process::Command::new(&path).stdin(std::process::Stdio::null()));
+            assert!(
+                !cf_test_program::text_busy(&started),
+                "round {round}: Text file busy"
+            );
+            let status = started.expect("it starts").wait().expect("it ends");
+            assert_eq!(status.code(), Some(7), "round {round}");
+        }
+    }
+
+    /// The pauses between the starts of a program that stays busy: 10 ms, doubled each time, 0.31 s in all.
+    fn busy_pauses() -> Vec<Duration> {
+        [10, 20, 40, 80, 160].map(Duration::from_millis).to_vec()
+    }
+
+    /// A start that is busy some times is made again after each, and one busy every time gives up after the last.
+    #[test]
+    fn a_busy_start_is_made_again_with_pauses_that_double_and_at_most_six_times() {
+        let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        for busy_times in 0..=BUSY_STARTS {
+            let (mut starts, mut pauses) = (0, Vec::new());
+            let started = again_while_busy(
+                || {
+                    starts += 1;
+                    if starts <= busy_times {
+                        Err(busy())
+                    } else {
+                        Ok(starts)
+                    }
+                },
+                |pause| pauses.push(pause),
+            );
+            if busy_times < BUSY_STARTS {
+                assert_eq!(started.ok(), Some(busy_times + 1), "busy {busy_times} times");
+            } else {
+                assert_eq!(
+                    started.expect_err("busy every time").raw_os_error(),
+                    Some(libc::ETXTBSY)
+                );
+            }
+            assert_eq!(
+                starts,
+                (busy_times + 1).min(BUSY_STARTS),
+                "busy {busy_times} times"
+            );
+            assert_eq!(pauses, busy_pauses()[..pauses.len()], "busy {busy_times} times");
+            assert_eq!(pauses.len() as u32, starts - 1, "busy {busy_times} times");
+        }
+    }
+
+    /// A program that cannot start for another reason is answered at once, not tried again.
+    #[test]
+    fn a_program_that_is_missing_or_not_runnable_is_an_error_at_once() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = folder.path().join("text");
+        std::fs::write(&text, "#!/bin/sh\n").expect("written");
+        for (path, kind) in [
+            (folder.path().join("missing"), std::io::ErrorKind::NotFound),
+            (text, std::io::ErrorKind::PermissionDenied),
+        ] {
+            let (mut starts, mut pauses) = (0, Vec::new());
+            let mut command = std::process::Command::new(&path);
+            let started = again_while_busy(
+                || {
+                    starts += 1;
+                    command.spawn()
+                },
+                |pause| pauses.push(pause),
+            );
+            assert_eq!(
+                started.expect_err("not started").kind(),
+                kind,
+                "{}",
+                path.display()
+            );
+            assert_eq!((starts, pauses), (1, Vec::new()), "{}", path.display());
+        }
+    }
+
+    /// The race made sure: the program is held open for writing (here by this process itself) until the first pause,
+    /// and the same command, its output piped, starts once it is closed. Held open for good, it is refused after the
+    /// last start. Linux only: macOS starts a program held open for writing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_held_open_for_writing_starts_once_it_is_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("program");
+        let mut held = Some(std::fs::File::create(&path).expect("created"));
+        std::io::Write::write_all(
+            held.as_mut().expect("held"),
+            b"#!/bin/sh\necho said >&2\nexit 7\n",
+        )
+        .expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("runnable");
+        let mut command = std::process::Command::new(&path);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let mut starts = 0;
+        let started = again_while_busy(
+            || {
+                starts += 1;
+                command.spawn()
+            },
+            |pause| {
+                // A process another test thread started may hold it a moment longer: the pauses wait that out.
+                held = None;
+                std::thread::sleep(pause);
+            },
+        );
+        let output = started
+            .expect("it starts once closed")
+            .wait_with_output()
+            .expect("it ends");
+        assert!(starts >= 2, "the first start was refused: {starts}");
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stderr, b"said\n");
+
+        let _held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        let (mut starts, mut pauses) = (0, Vec::new());
+        let refused = again_while_busy(
+            || {
+                starts += 1;
+                std::process::Command::new(&path).spawn()
+            },
+            |pause| pauses.push(pause),
+        );
+        assert!(cf_test_program::text_busy(&refused), "{refused:?}");
+        assert_eq!((starts, pauses), (BUSY_STARTS, busy_pauses()));
+        assert!(cf_test_program::text_busy(&start_new_program(
+            &mut std::process::Command::new(&path)
+        )));
+    }
 
     fn pending(from: &str, to: &str, starts: u32) -> Pending {
         Pending {

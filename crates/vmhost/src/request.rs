@@ -1,6 +1,7 @@
 //! What the daemon asks a vm-host for.
 
 use cf_guest_proto::Workload;
+use cf_vmm::GuestKind;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -38,6 +39,20 @@ pub struct JobRequest {
     /// becomes the repository's cache.
     #[serde(default)]
     pub cache: Option<PathBuf>,
+    /// The trusted class's rules on a host of that class: the guest's gate runs the job only when they let it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<cf_trusted::Policy>,
+    /// The system the job's machine runs: Linux unless the job asked for `cf-macos-gpu`. A macOS job's `image` is a
+    /// version in the macOS store, and its workload GitHub's Actions runner only.
+    #[serde(default, skip_serializing_if = "is_linux")]
+    pub guest: GuestKind,
+    /// The macOS store (the `macos` settings' `store`) for a macOS job; `None` for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_store: Option<PathBuf>,
+}
+
+fn is_linux(guest: &GuestKind) -> bool {
+    *guest == GuestKind::Linux
 }
 
 /// Why a request is refused before anything starts.
@@ -105,13 +120,48 @@ impl JobRequest {
         {
             return refuse("the cache disk's path is not absolute");
         }
+        match (self.guest, &self.macos_store) {
+            (GuestKind::Linux, None) => {}
+            (GuestKind::Linux, Some(_)) => return refuse("a Linux job names no macOS store"),
+            (GuestKind::MacOs, None) => return refuse("a macOS job names no macOS store"),
+            (GuestKind::MacOs, Some(store)) => {
+                if !store.is_absolute() || store.components().any(|part| part.as_os_str() == "..") {
+                    return refuse("the macOS store is not an absolute path without ..");
+                }
+                // The guest reads its job from a share: GitHub's Actions runner with its configuration, nothing else.
+                if !matches!(self.workload, Workload::ActionsRunner { .. }) {
+                    return refuse("a macOS job runs GitHub's Actions runner only");
+                }
+                if self.cache.is_some() {
+                    return refuse("a macOS job gets no cache disk");
+                }
+                if self.docker || self.trusted.is_some() || !self.env.is_empty() {
+                    return refuse("a macOS job gets no Docker, no trusted rules and no variables");
+                }
+            }
+        }
+        if self.trusted.is_some() {
+            if self.cache.is_some() {
+                return refuse("a trusted job gets no cache disk");
+            }
+            // The gate stands in front of the Actions runner's Worker: a command has none, and Docker is a daemon
+            // beside the job that runs before any gate.
+            if !matches!(self.workload, Workload::ActionsRunner { .. }) {
+                return refuse("a trusted job runs GitHub's Actions runner only");
+            }
+            if self.docker {
+                return refuse("a trusted job gets no Docker");
+            }
+        }
         Ok(())
     }
 
-    /// The limits the guest holds the job to.
-    pub fn limits(&self) -> cf_guest_proto::Limits {
+    /// The limits the guest holds the job to: in a machine its size less the guest's kernel and supervisor
+    /// ([`VM_OVERHEAD`]), in a container (`containers`) its whole size, which the engine holds it to.
+    pub fn limits_in(&self, containers: bool) -> cf_guest_proto::Limits {
+        let overhead = if containers { 0 } else { VM_OVERHEAD };
         cf_guest_proto::Limits {
-            memory_bytes: self.memory_bytes - VM_OVERHEAD,
+            memory_bytes: self.memory_bytes - overhead,
             pids: 4096,
             shm_bytes: (1 << 30).min(self.memory_bytes / 2),
             cpus: self.cpus,
