@@ -300,6 +300,7 @@ fn an_offer_is_read_with_its_mask_gateway_and_name_servers() {
         gateway: Some(GATEWAY),
         dns: vec![GATEWAY],
         server: GATEWAY,
+        mtu: None,
     };
     assert_eq!(
         dhcp::parse(&server_packet(7, MAC, [192, 168, 64, 9], OFFER), 7, MAC),
@@ -315,6 +316,66 @@ fn an_offer_is_read_with_its_mask_gateway_and_name_servers() {
         dhcp::parse(&server_packet(7, MAC, [0; 4], &[53, 1, 6, 255]), 7, MAC),
         Some(Reply::Nak)
     );
+}
+
+/// The MTU an offer gives with option 26 of these bytes.
+fn offered_mtu(value: &[u8]) -> Option<u16> {
+    let mut option = vec![26, value.len() as u8];
+    option.extend_from_slice(value);
+    offered_mtu_with(&option)
+}
+
+/// The MTU an offer gives with these options after its kind, server and mask.
+fn offered_mtu_with(more: &[u8]) -> Option<u16> {
+    let mut options = vec![53, 1, 2, 54, 4, 10, 0, 2, 2, 1, 4, 255, 255, 255, 0];
+    options.extend_from_slice(more);
+    options.push(255);
+    match dhcp::parse(&server_packet(7, MAC, [10, 0, 2, 15], &options), 7, MAC) {
+        Some(Reply::Offer(lease)) => lease.mtu,
+        other => panic!("the offer was not read: {other:?}"),
+    }
+}
+
+#[test]
+fn a_lease_gives_the_mtu_the_server_names() {
+    // What pasta sends on a Linux host: its --mtu, high byte first, though the guest did not ask before.
+    assert_eq!(offered_mtu(&[0xff, 0xf0]), Some(65520));
+    assert_eq!(offered_mtu(&[0x05, 0xdc]), Some(1500));
+    assert_eq!(offered_mtu(&[0xff, 0xff]), Some(65535));
+    // The smallest taken, 576, and below it (RFC 2132's own smallest, 68, among them): the device keeps its own.
+    assert_eq!(dhcp::SMALLEST_MTU, 576);
+    assert_eq!(offered_mtu(&[0x02, 0x40]), Some(576));
+    assert_eq!(offered_mtu(&[0x02, 0x3f]), None);
+    assert_eq!(offered_mtu(&[0, 68]), None);
+    assert_eq!(offered_mtu(&[0, 0]), None);
+    // An option of another length is no MTU.
+    assert_eq!(offered_mtu(&[]), None);
+    assert_eq!(offered_mtu(&[0xff]), None);
+    assert_eq!(offered_mtu(&[0, 0xff, 0xf0]), None);
+    assert_eq!(offered_mtu(&[0, 0, 0xff, 0xf0]), None);
+    // The option twice: the first that names an MTU stands, whether the other is broken, too small or another value.
+    assert_eq!(offered_mtu_with(&[26, 2, 0xff, 0xf0, 26, 1, 0x05]), Some(65520));
+    assert_eq!(offered_mtu_with(&[26, 2, 0xff, 0xf0, 26, 2, 0, 68]), Some(65520));
+    assert_eq!(
+        offered_mtu_with(&[26, 2, 0xff, 0xf0, 26, 2, 0x05, 0xdc]),
+        Some(65520)
+    );
+    assert_eq!(offered_mtu_with(&[26, 2, 0, 68, 26, 2, 0x05, 0xdc]), Some(1500));
+    assert_eq!(offered_mtu_with(&[26, 1, 0x05, 26, 2, 0x05, 0xdc]), Some(1500));
+    // No option 26, as vmnet's DHCP on a Mac: the device keeps its own.
+    let Some(Reply::Offer(lease)) = dhcp::parse(&server_packet(7, MAC, [192, 168, 64, 9], OFFER), 7, MAC)
+    else {
+        panic!("the offer was not read");
+    };
+    assert_eq!(lease.mtu, None);
+    // An acknowledgement gives it as an offer does: the guest sets what the acknowledgement says.
+    let mut ack = OFFER[..OFFER.len() - 1].to_vec();
+    ack[2] = 5;
+    ack.extend_from_slice(&[26, 2, 0xff, 0xf0, 255]);
+    assert!(matches!(
+        dhcp::parse(&server_packet(7, MAC, [192, 168, 64, 9], &ack), 7, MAC),
+        Some(Reply::Ack(Lease { mtu: Some(65520), .. }))
+    ));
 }
 
 #[test]
@@ -386,18 +447,22 @@ fn the_packets_we_send_name_the_exchange_the_device_and_the_offer() {
     );
     assert_eq!(discover[28..34], MAC);
     assert_eq!(discover[240..243], [53, 1, 1]);
+    // It asks for the mask, the gateway, the name servers and the MTU.
+    assert_eq!(discover[252..259], [55, 4, 1, 3, 6, 26, 255]);
     let lease = Lease {
         address: [192, 168, 64, 9],
         netmask: [255, 255, 255, 0],
         gateway: None,
         dns: vec![],
         server: GATEWAY,
+        mtu: None,
     };
     let request = dhcp::request(1, MAC, &lease);
     assert_eq!(
         request[240..255],
         [53, 1, 3, 50, 4, 192, 168, 64, 9, 54, 4, 192, 168, 64, 1]
     );
+    assert_eq!(request[264..271], [55, 4, 1, 3, 6, 26, 255]);
 }
 
 proptest! {

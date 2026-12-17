@@ -37,7 +37,8 @@ impl Platform for Linux {
     const SYSTEM: &'static str = "Linux";
     const SERVICE_LOG: &'static str = "systemd.log";
 
-    fn host(state_dir: &Path) -> Result<LinuxHost, HostError> {
+    /// `also` is for the macOS store and the job disks' own folder, which a Linux host never has.
+    fn host(state_dir: &Path, _also: &[&Path]) -> Result<LinuxHost, HostError> {
         LinuxHost::new(state_dir)
     }
 
@@ -104,13 +105,15 @@ impl Platform for Linux {
                 program.display()
             )
         };
-        let mut child = Command::new(program)
-            .arg("vmm")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| unknown(&error))?;
+        // A new program, copied here a moment before: see `start_new_program`.
+        let mut child = crate::update::start_new_program(
+            Command::new(program)
+                .arg("vmm")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|error| unknown(&error))?;
         let began = Instant::now();
         loop {
             match child.try_wait() {
@@ -480,13 +483,7 @@ mod tests {
     #[test]
     fn a_program_that_carries_no_cloud_hypervisor_is_not_fit_and_the_error_is_what_it_says() {
         let folder = tempfile::tempdir().expect("folder");
-        let program = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt as _;
-            let path = folder.path().join(name);
-            std::fs::write(&path, body).expect("a program");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("a mode");
-            path
-        };
+        let program = |name: &str, body: &str| cf_test_program::program(folder.path().join(name), body);
         let without = program(
             "without",
             "#!/bin/sh\n[ \"$1\" = vmm ] && echo 'codefusion-runner: no cloud-hypervisor: build it' >&2 && exit 1\nexit 0\n",

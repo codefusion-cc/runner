@@ -188,11 +188,24 @@ async function gone(pid) {
   return false;
 }
 
-/** The number a suite wrote to `../pid` once it is there. */
-async function pidIn(dir) {
+/**
+ * The number a suite wrote to `../pid`, or null while its line is not whole. `echo $! > ../pid` makes the file before it
+ * writes the number: an empty file read as 0 would make `gone` ask after the test's own process group.
+ */
+function pidOf(dir) {
   const file = path.join(dir, 'pid');
-  for (let i = 0; i < 500 && !fs.existsSync(file); i++) await sleep(10);
-  return Number(fs.readFileSync(file, 'utf8'));
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  return /^[1-9]\d*\n$/.test(text) ? Number(text) : null;
+}
+
+/** The number a suite wrote to `../pid`, once its line is whole. */
+async function pidIn(dir) {
+  for (let i = 0; i < 500; i++) {
+    const pid = pidOf(dir);
+    if (pid !== null) return pid;
+    await sleep(10);
+  }
+  throw new Error('the suite wrote no pid within five seconds');
 }
 
 /** Every post went on from what the console had: no gap, no byte sent twice. */
@@ -375,14 +388,22 @@ test('a cancel at the console ends the suite with 130, and its whole process gro
 });
 
 test('a suite past its time that ignores SIGTERM is killed: 124, and nothing of it is left', async () => {
-  const console = await fakeConsole({ suite: "trap '' TERM; sleep 300 & echo $! > ../pid; while :; do sleep 0.05; done" });
-  const began = Date.now();
-  const { dir } = await agent(console, { timeoutS: 1 });
-  await console.close();
-  assert.equal(console.ends[0].exit, 124);
-  assert.equal(console.ends[0].reason, 'timeout');
-  assert.ok(Date.now() - began >= 1300, 'killed before the grace time was over');
-  assert.ok(await gone(await pidIn(dir)), 'the suite\'s sleep is still there');
+  // Only a suite that is past its trap when its time runs out ignores the SIGTERM. A slow machine can take longer than
+  // a second to start bash, and a suite stopped before its trap shows nothing: the next run has twice the time.
+  for (const timeoutS of [1, 2, 4, 8]) {
+    const console = await fakeConsole({ suite: "trap '' TERM; sleep 300 & echo $! > ../pid; while :; do sleep 0.05; done" });
+    const began = Date.now();
+    const { dir } = await agent(console, { timeoutS });
+    await console.close();
+    assert.equal(console.ends[0].exit, 124);
+    assert.equal(console.ends[0].reason, 'timeout');
+    const pid = pidOf(dir);
+    if (pid === null) continue;
+    assert.ok(Date.now() - began >= timeoutS * 1000 + 300, 'killed before the grace time was over');
+    assert.ok(await gone(pid), 'the suite\'s sleep is still there');
+    return;
+  }
+  assert.fail('the suite never got past its trap, even in 8 s');
 });
 
 test('a bundle that is not the one its sha256 names fails the setup and runs nothing', async () => {

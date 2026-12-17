@@ -55,6 +55,7 @@ pub fn calm(at: Now) -> HostReading {
         on_battery: false,
         disk_free_bytes: 100 * GIB,
         disk_reclaimable_bytes: 0,
+        cpu_busy_percent: None,
     }
 }
 
@@ -74,6 +75,14 @@ pub fn watch(
         started.extend(observed.started.into_iter().map(|grant| (second, grant)));
     }
     started
+}
+
+/// [`watch`] from `from` to `to` with `available` bytes available and the cores `busy` percent busy.
+pub fn read_busy(budget: &mut Budget, from: u64, to: u64, available: u64, busy: Option<u32>) {
+    watch(budget, from, to, |reading| {
+        reading.available_bytes = available;
+        reading.cpu_busy_percent = busy;
+    });
 }
 
 /// A budget that has seen 60 s of calm readings: it is open at second 60.

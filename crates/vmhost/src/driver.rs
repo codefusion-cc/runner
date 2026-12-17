@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -54,6 +54,13 @@ pub enum RunError {
     /// The job's disk could not be made.
     #[error("{0}")]
     Scratch(String),
+    /// A macOS job's image or store is not one this host can run.
+    #[error("{0}")]
+    MacOs(String),
+    /// The job disks' own folder is not one a job's disk can be made in now: its volume not mounted, or a folder
+    /// others could change ([`crate::JobDisks::ready`]).
+    #[error("{0}")]
+    JobDisks(String),
 }
 
 /// What a container's guest waits past its vm-host's longest life before it ends the job by itself
@@ -70,8 +77,43 @@ const QUEUE: usize = 256;
 /// How long a closed channel waits for its machine's own end: one that died exits within it.
 const EXIT_AFTER_CLOSE: Duration = Duration::from_millis(300);
 
+/// Refuses a control socket path longer than a Unix socket's may be.
+pub(crate) fn socket_fits(socket_path: &Path) -> Result<(), RunError> {
+    if socket_path.as_os_str().len() > SOCKET_PATH_MAX {
+        return Err(RunError::Io(
+            socket_path.display().to_string(),
+            std::io::Error::other("the state folder's path is too long for a socket"),
+        ));
+    }
+    Ok(())
+}
+
+/// Makes the job's console log empty and its own: lines an earlier job of the name left are not added to, a link
+/// put in its place is not written through, and nobody else reads it.
+pub(crate) fn fresh_console(console: &Path) -> Result<(), RunError> {
+    let _ = fs::remove_file(console);
+    crate::layout::write_private(console, b"")
+        .map_err(|error| RunError::Io(console.display().to_string(), error))
+}
+
+/// Binds the job's control socket, this user's alone whatever the mask of the process: it stops the job for
+/// whoever asks. When it cannot, the state goes too: a state with no vm-host behind it would read as a job lost,
+/// and keep the name taken.
+pub(crate) fn bind_control(socket_path: &Path, state_path: &Path) -> Result<UnixListener, RunError> {
+    let _ = fs::remove_file(socket_path);
+    UnixListener::bind(socket_path)
+        .and_then(|listener| {
+            fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).map(|()| listener)
+        })
+        .map_err(|error| {
+            let _ = fs::remove_file(state_path);
+            let _ = fs::remove_file(socket_path);
+            RunError::Io(socket_path.display().to_string(), error)
+        })
+}
+
 /// Replaces a file whole: a reader sees the old state or the new one, never half of one.
-fn replace(path: &Path, text: &str) {
+pub(crate) fn replace(path: &Path, text: &str) {
     let partial = path.with_extension("json.new");
     let written = fs::OpenOptions::new()
         .write(true)
@@ -133,12 +175,11 @@ pub fn run(
         make_dir(&folder).map_err(io(&folder))?;
         private(&folder).map_err(RunError::NotPrivate)?;
     }
-    if socket_path.as_os_str().len() > SOCKET_PATH_MAX {
-        return Err(RunError::Io(
-            socket_path.display().to_string(),
-            std::io::Error::other("the state folder's path is too long for a socket"),
-        ));
+    // Never the state folder in their place: a job whose disks' volume is not there does not start.
+    if let Some(disks) = layout.job_disks() {
+        disks.ready().map_err(RunError::JobDisks)?;
     }
+    socket_fits(&socket_path)?;
     if state_path.exists() {
         return Err(RunError::Exists(job));
     }
@@ -171,15 +212,7 @@ fn run_in(
         layout.job_dir(&job),
         layout.console(&job),
     );
-    // The log is this job's alone: lines an earlier job of the name left are not added to, a link put in its
-    // place is not written through, and nobody else reads it.
-    let _ = fs::remove_file(&console);
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&console)
-        .map_err(|error| RunError::Io(console.display().to_string(), error))?;
+    fresh_console(&console)?;
     let started = Instant::now();
     let files = GuestFiles {
         kernel: job_dir.join("kernel"),
@@ -223,9 +256,11 @@ fn run_in(
         boot_ms: machine.and_then(Machine::boot_ms),
         usage: machine.and_then(Machine::usage).cloned(),
         resident_bytes: None,
+        scratch_bytes: None,
         cpu_load: machine.and_then(Machine::cpu_load),
         pressure_peak: machine.and_then(Machine::pressure_peak),
         host_cpu: None,
+        host_cpu_at: None,
         host_cpu_peak: None,
         disk_read_bytes: None,
         disk_written_bytes: None,
@@ -245,18 +280,7 @@ fn run_in(
 
     publish(&snapshot(None, Stage::Booting));
 
-    let _ = fs::remove_file(&socket_path);
-    // The socket is this user's alone, whatever the mask of the process: it stops the job for whoever asks.
-    let listener = UnixListener::bind(&socket_path)
-        .and_then(|listener| {
-            fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map(|()| listener)
-        })
-        .map_err(|error| {
-            // A state with no vm-host behind it would read as a job lost, and keep the name taken.
-            let _ = fs::remove_file(&state_path);
-            let _ = fs::remove_file(&socket_path);
-            RunError::Io(socket_path.display().to_string(), error)
-        })?;
+    let listener = bind_control(&socket_path, &state_path)?;
     let (sender, messages) = mpsc::sync_channel::<Message>(QUEUE);
     let done = Arc::new(AtomicBool::new(false));
     let asked = sender.clone();
@@ -345,6 +369,13 @@ fn run_in(
     let mut events: VecDeque<Event> = VecDeque::new();
     let mut cancelled = false;
     let (mut looked, mut console_full) = (Instant::now(), false);
+    // On a volume of their own, the job's disk is looked at with the console: a volume that goes away mid-job takes
+    // the disk with it, and the machine's writes fail from then on.
+    let mut disk_kept = layout
+        .job_disks()
+        .filter(|_| !containers)
+        .and_then(|_| fs::metadata(&scratch_disk).ok())
+        .map(|found| (found.dev(), found.ino()));
     loop {
         while let Some(action) = actions.pop_front() {
             match action {
@@ -434,6 +465,7 @@ fn run_in(
                     publish(&JobState {
                         resident_bytes: vm.as_ref().and_then(|vm| vm.resident()),
                         host_cpu,
+                        host_cpu_at: host_cpu.map(|_| cf_clock::now().elapsed.0),
                         host_cpu_peak,
                         disk_read_bytes: io.map(|io| io.read_bytes),
                         disk_written_bytes: io.map(|io| io.written_bytes),
@@ -482,9 +514,17 @@ fn run_in(
             ));
             continue;
         }
-        if !console_full && looked.elapsed() >= TICK {
+        if (!console_full || disk_kept.is_some()) && looked.elapsed() >= TICK {
             looked = Instant::now();
-            if fs::metadata(&spec.console).is_ok_and(|log| log.len() > limits.console_bytes) {
+            if let Some(kept) = disk_kept
+                && let Some(why) = disk_gone(&scratch_disk, kept)
+            {
+                disk_kept = None;
+                actions.extend(machine.handle(Event::DiskGone(why), now));
+                continue;
+            }
+            if !console_full && fs::metadata(&spec.console).is_ok_and(|log| log.len() > limits.console_bytes)
+            {
                 console_full = true;
                 actions.extend(machine.handle(Event::ConsoleFull, now));
                 continue;
@@ -518,7 +558,31 @@ fn run_in(
         {
             events.push_back(Event::DiskFull(request.scratch_bytes));
         }
+        // The guest's failure on its disk's errors, or its machine's end, may come before the next look: a disk gone
+        // by then is why.
+        if let Some(kept) = disk_kept
+            && !matches!(event, Event::Tick)
+            && let Some(why) = disk_gone(&scratch_disk, kept)
+        {
+            disk_kept = None;
+            actions.extend(machine.handle(Event::DiskGone(why), started.elapsed()));
+        }
         actions.extend(machine.handle(event, started.elapsed()));
+    }
+}
+
+/// Why the job's disk, which was the file `kept` (its device and inode), is not there any more; `None` while it is.
+fn disk_gone(disk: &Path, kept: (u64, u64)) -> Option<String> {
+    let gone = |what: String| {
+        Some(format!(
+            "the job's disk {} {what}: the volume it was on went away, so the job ended",
+            disk.display()
+        ))
+    };
+    match fs::metadata(disk) {
+        Ok(found) if (found.dev(), found.ino()) == kept => None,
+        Ok(_) => gone("is another file now".into()),
+        Err(error) => gone(format!("is not there ({error})")),
     }
 }
 

@@ -286,7 +286,7 @@ fn run_job(
     );
     let ended = watch.until_the_end(events);
     watch.last_look();
-    let usage = usage_of(CGROUP, None);
+    let usage = watch.at_the_end(usage_of(CGROUP, None));
     kill_all();
     Ok(Summary {
         end: watch

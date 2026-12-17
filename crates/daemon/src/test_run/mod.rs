@@ -19,7 +19,7 @@ use cf_guest_proto::Workload;
 use cf_secret::Secret;
 use serde_json::Value;
 
-use crate::traits::{Claim, Slots, Ticket};
+use crate::traits::{Capped, Claim, Slots, Ticket};
 
 /// The agent the machine runs: a Node script with no packages, only `node:` modules and `fetch`.
 pub const AGENT: &str = include_str!("agent.mjs");
@@ -182,13 +182,14 @@ impl TestRun {
     }
 
     /// What the machine's workload is told: where the run is, its token, and the suite's time on a Runner whose jobs
-    /// run for `longest` at most. Nothing else of the Runner's reaches it, and no value shows in a debug print.
+    /// run for `longest` at most. Nothing else of the Runner's reaches it, and no value shows in a debug print. Only
+    /// the token is a secret to remove from the log: the address and the time are named in the Runner's own lines.
     pub fn env(&self, longest: Duration) -> Vec<(String, Secret<String>)> {
         let timeout = self.timeout_within(longest).unwrap_or(self.timeout_s);
         vec![
-            ("CF_RUN_URL".into(), Secret::new(self.url.clone())),
+            ("CF_RUN_URL".into(), Secret::unheld(self.url.clone())),
             ("CF_RUN_TOKEN".into(), self.token.clone()),
-            ("CF_RUN_TIMEOUT_S".into(), Secret::new(timeout.to_string())),
+            ("CF_RUN_TIMEOUT_S".into(), Secret::unheld(timeout.to_string())),
         ]
     }
 }
@@ -266,7 +267,7 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
         return Admission::Busy(format!("test run {other} is on this host"));
     }
     // As many Docker jobs as the Mac allows hold a slot: a test run is held to that cap as a CI job is.
-    if run.docker && slots.docker_room() == 0 {
+    if run.docker && slots.capped_room(Capped::Docker) == 0 {
         return Admission::Busy(crate::DOCKER_FULL.to_string());
     }
     let turn = Turn {
@@ -274,6 +275,10 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
         repo: TURN_REPO.to_string(),
         // Not GitHub's job: no room the Mac would refuse a claim, and none while someone is at it.
         refusable: true,
+        first: false,
+        macos: false,
+        // Not GitHub's job, which GitHub cannot take back and hand to another host.
+        pool: false,
     };
     let admission = match slots.claim_in_turn(run.size, None, turn) {
         Claim::Start(ticket) => Admission::Start(ticket),
@@ -288,7 +293,7 @@ pub fn admit(slots: &impl Slots, run: &TestRun, other: Option<&str>) -> Admissio
     if run.docker
         && let Admission::Start(ticket) | Admission::Waits(ticket) = &admission
     {
-        slots.mark_docker(*ticket);
+        slots.mark_capped(*ticket, Capped::Docker);
     }
     admission
 }

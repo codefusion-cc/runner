@@ -16,4 +16,4 @@ mod vz;
 #[cfg(target_os = "macos")]
 pub use holder::Holder;
 #[cfg(target_os = "macos")]
-pub use vz::VzVmm;
+pub use vz::{VzVmm, check_macos};

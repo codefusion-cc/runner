@@ -111,3 +111,32 @@ fn a_boot_proof_takes_no_time_that_no_clock_can_add() {
         assert!(!text.contains("panicked"), "{timeout}: {text}");
     }
 }
+
+/// A vm-host is told of the job disks' folder once, and of nothing it does not know; both are refused before it
+/// reads a request.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_vm_host_takes_one_job_disk_dir_and_no_other_option() {
+    let state = tempfile::tempdir().unwrap();
+    let state = state.path().to_str().unwrap();
+    let (ok, text) = runner(&[
+        "vm",
+        "--state-dir",
+        state,
+        "--job-disk-dir",
+        "/Volumes/External/jobs",
+        "--job-disk-dir",
+        "/Volumes/Other/jobs",
+    ]);
+    assert!(!ok);
+    assert!(text.contains("--job-disk-dir is given twice"), "{text}");
+    let (ok, text) = runner(&[
+        "vm",
+        "--state-dir",
+        state,
+        "--job-disks",
+        "/Volumes/External/jobs",
+    ]);
+    assert!(!ok);
+    assert!(text.contains("usage:"), "{text}");
+}

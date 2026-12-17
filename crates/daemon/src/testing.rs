@@ -163,7 +163,17 @@ impl FakeVms {
                 pids: 3,
                 memory_file_bytes: 0,
                 pressure: None,
+                memory_peak_no_cache_bytes: vm.state.usage.and_then(|u| u.memory_peak_no_cache_bytes),
             });
+        });
+    }
+
+    /// The guest says the job held at most this much without its droppable page cache.
+    pub fn no_cache_peak(&self, job: &str, bytes: Option<u64>) {
+        self.with(job, |vm| {
+            if let Some(usage) = &mut vm.state.usage {
+                usage.memory_peak_no_cache_bytes = bytes;
+            }
         });
     }
 
@@ -179,6 +189,20 @@ impl FakeVms {
             state.host_cpu = Some(host_cpu);
             state.host_cpu_peak = Some(state.host_cpu_peak.map_or(host_cpu, |peak| peak.max(host_cpu)));
         });
+    }
+
+    /// The vm-host read that the machine's vCPUs waited this much for the host's CPUs at `at` (milliseconds of the
+    /// clock the budget counts by), as a real one does at each publish.
+    pub fn host_cpu_wait(&self, job: &str, host_cpu: Psi, at: u64) {
+        self.with(job, |vm| {
+            vm.state.host_cpu = Some(host_cpu);
+            vm.state.host_cpu_at = Some(at);
+        });
+    }
+
+    /// The machine's own disks take this much of the host's disk, as a macOS machine's vm-host reads its clones.
+    pub fn scratch(&self, job: &str, bytes: u64) {
+        self.with(job, |vm| vm.state.scratch_bytes = Some(bytes));
     }
 
     /// The job's machines read and wrote this much of the host's disks so far.
@@ -319,6 +343,7 @@ fn finish(vm: &mut FakeVm, end: End) {
         pids: 0,
         memory_file_bytes: 0,
         pressure: None,
+        memory_peak_no_cache_bytes: None,
     });
     let heard = !matches!(end, End::GuestLost | End::BootFailed);
     vm.state.end = Some(Ended {
@@ -382,9 +407,11 @@ impl Vms for FakeVms {
                 boot_ms: ready.then_some(1200),
                 usage: None,
                 resident_bytes: None,
+                scratch_bytes: None,
                 cpu_load: None,
                 pressure_peak: None,
                 host_cpu: None,
+                host_cpu_at: None,
                 host_cpu_peak: None,
                 disk_read_bytes: None,
                 disk_written_bytes: None,
@@ -756,6 +783,11 @@ impl<A: Events, B: Events> Events for Both<A, B> {
         self.0.out_of_memory(event);
         self.1.out_of_memory(event);
     }
+
+    fn left_unstarted(&self, at: std::time::SystemTime, job: cf_console_client::LeftJob) {
+        self.0.left_unstarted(at, job.clone());
+        self.1.left_unstarted(at, job);
+    }
 }
 
 /// Collects the job events.
@@ -785,6 +817,8 @@ impl Events for EventLog {
     fn out_of_memory(&self, event: &JobEvent) {
         self.oom.lock().expect("events").push(event.clone());
     }
+
+    fn left_unstarted(&self, _at: std::time::SystemTime, _job: cf_console_client::LeftJob) {}
 }
 
 /// A settings file a test changes: what it says now, how often it was looked at, the changes written into it, and

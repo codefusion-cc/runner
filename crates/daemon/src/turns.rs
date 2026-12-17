@@ -21,6 +21,10 @@ pub fn turn_of(job: &JobBase) -> Turn {
         urgent: deploys(job) || on_main(job),
         repo: job.repository(),
         refusable: false,
+        first: false,
+        macos: false,
+        // The scale set's to say ([`crate::scaler::ScalerConfig::reach`]).
+        pool: false,
     }
 }
 

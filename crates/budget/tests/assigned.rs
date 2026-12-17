@@ -113,6 +113,9 @@ fn a_job_the_mac_may_turn_away_waits_for_the_person_and_its_status_says_so() {
         urgent: true,
         repo: "test-run".into(),
         refusable: true,
+        first: false,
+        macos: false,
+        pool: false,
     };
     let (slot, why) = waits(budget.assign_in_turn(secs(61), Size::G4, turn));
     assert_eq!(why, Refusal::PersonThere);
@@ -124,6 +127,10 @@ fn a_job_the_mac_may_turn_away_waits_for_the_person_and_its_status_says_so() {
             size: Size::G4,
             why: Some(Refusal::PersonThere),
             never: false,
+            waited: Millis::ZERO,
+            // The person's own limits have no room for it: it holds nobody up.
+            holds: false,
+            pool: false,
         }]
     );
     assert_eq!(watch(&mut budget, 62, 70, |r| r.idle = Millis::ZERO), []);
@@ -328,11 +335,15 @@ fn while_a_job_waits_nothing_else_is_granted_or_offered() {
     // every job in the line. An 8 GB VM needs its size, 192 MB and the 2 GB floor besides the 4 GB and 192 MB
     // ours is still to take; 12 GB are available.
     let (behind, _) = waits(budget.assign(secs(61), Size::G2));
+    // Each holds the host: none waited two minutes.
     let waiting = |slot, size, why| Waiting {
         slot,
         size,
         why,
         never: false,
+        waited: Millis::ZERO,
+        holds: true,
+        pool: false,
     };
     let short = Refusal::Memory {
         short_bytes: 4 * GIB + OVERHEAD + 8 * GIB + OVERHEAD + 2 * GIB - 12 * GIB,
@@ -551,7 +562,10 @@ fn a_waiting_job_the_settings_made_impossible_keeps_its_place_and_holds_nobody_u
                 cap_bytes: 6 * GIB,
                 committed_bytes: 0
             }),
-            never: true
+            never: true,
+            waited: Millis::secs(1),
+            holds: false,
+            pool: false,
         }]
     );
     assert!(

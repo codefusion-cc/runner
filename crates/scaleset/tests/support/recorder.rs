@@ -26,6 +26,8 @@ pub struct Recorder {
     pub capacity: usize,
     /// How often the listener said a number the scaler gave never reached the service.
     pub not_sent: Arc<AtomicUsize>,
+    /// How often the listener said the service ended a wait with nothing.
+    pub heard_nothing: Arc<AtomicUsize>,
 }
 
 impl Recorder {
@@ -52,6 +54,10 @@ impl Recorder {
 impl Scaler for Recorder {
     fn not_sent(&mut self) {
         self.not_sent.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn heard_nothing(&mut self) {
+        self.heard_nothing.fetch_add(1, Ordering::SeqCst);
     }
 
     fn scale(&mut self, message: Option<&Message>) -> impl Future<Output = Result<usize, Error>> + Send {

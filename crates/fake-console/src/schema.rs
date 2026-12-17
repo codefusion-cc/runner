@@ -375,9 +375,16 @@ fn status(v: &Value, path: &str) -> Check {
     // `commands`, the console's commands this Runner does, is read with `.catch`: one the console cannot read is
     // dropped and the console assumes the commands of a Runner before it, so no value refuses a report.
     // `heldJobs`, the jobs GitHub holds back from scale sets with room, is not read: the schema drops keys it does not
-    // know, so a console from before it takes the report as one without it. So is `docker`, the Runner's last Docker
+    // know, so a console from before it takes the report as one without it. So are `leftJobs` and `ownRunnerEnds`,
+    // the jobs that left a host unstarted and how Actions runners of a job's own ended, and the `job` of a waiting
+    // job and `oldestJob` of a held one, which no console reads yet. So is `docker`, the Runner's last Docker
     // check (`{ ok, checkedAt, why? }`), for a console from before it, and `starting`, true until the Runner's first
-    // look at GitHub ended.
+    // look at GitHub ended. So is `githubRateLimits`, each installation's REST rate limit as GitHub last said it
+    // (`[{ installation, remaining, limit?, resetAt }]`), which no console reads yet, and `githubCalls`, the REST calls
+    // counted per credential and group (`{ since, counts: [{ credential, id?, group, counted, notModified, refused }] }`),
+    // `cpuOvercommitPercent`, the CPU overcommit the host runs with (a whole number, 100 to 200), `holdSeconds`,
+    // how long a job that cannot start yet holds the host (a whole number, 0 to 300), and `overcommitWaitPercent`, the
+    // CPU wait limit the owner set (a whole number, 10 to 100).
 }
 
 fn settings(v: &Value, path: &str) -> Check {
@@ -428,6 +435,9 @@ fn job_event(v: &Value, path: &str) -> Check {
     field(o, path, "startedAt", Nullish, optional_time)?;
     field(o, path, "at", Required, time)?;
     field(o, path, "result", Nullish, text(30))
+    // `outOfMemory` and `machine` end in `.catch()`: a malformed one is read as not said, so neither refuses an
+    // event. `machine` reads `limitBytes`, `memoryPeakBytes`, `stallsPeak` and `hostCpuPeak` and drops every other
+    // field, `memoryPeakNoCacheBytes` among them until the console reads it.
 }
 
 fn command_result(v: &Value, path: &str) -> Check {
@@ -435,7 +445,9 @@ fn command_result(v: &Value, path: &str) -> Check {
     field(o, path, "id", Required, |v, p| string(v, p, 1, 64))?;
     field(o, path, "ok", Required, boolean)?;
     field(o, path, "message", Default, text(1000))?;
-    field(o, path, "at", Required, time)
+    field(o, path, "at", Required, time)?;
+    // A `log-tail`'s lines: at most 65536 bytes, which is never more UTF-16 units. A console from before drops it.
+    field(o, path, "log", Nullish, |v, p| string(v, p, 0, 65536))
 }
 
 /// `reportSchema`. `os` refuses nothing ([`os`]).

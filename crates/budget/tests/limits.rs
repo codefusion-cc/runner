@@ -192,3 +192,23 @@ fn the_time_without_the_person_is_set_and_never_zero() {
         })
     );
 }
+
+#[test]
+fn macos_machines_stop_at_the_owners_cap_and_never_pass_apples_two() {
+    use cf_budget::macos_admit;
+    // The cap the config allows is 1 or 2; 0 and 3 are what a wrong caller could pass.
+    for (held, cap, admitted) in [
+        (0, 0, false),
+        (0, 1, true),
+        (1, 1, false),
+        (0, 2, true),
+        (1, 2, true),
+        (2, 2, false),
+        (2, 3, false),
+        (3, 2, false),
+    ] {
+        assert_eq!(macos_admit(held, cap).is_ok(), admitted, "{held} held, cap {cap}");
+    }
+    assert_eq!(macos_admit(2, 3), Err(Refusal::MacOs { cap: 2 }));
+    assert_eq!(Refusal::MacOs { cap: 1 }.name(), "macos-full");
+}

@@ -16,6 +16,12 @@ pub const POOL_LABEL: &str = "self-hosted";
 /// Docker; a variable may name it (`CI_RUNNER_DOCKER=cf-docker`), like a size label.
 pub const DOCKER_LABEL: &str = "cf-docker";
 
+/// The host label of a job that runs in a macOS machine with the Mac's GPU (Virtualization.framework's paravirtual
+/// Metal device) instead of a Linux one: WebGL and other GPU work that a Linux guest only emulates. A host offers it
+/// only while its `macos` settings, store and image are ready; with it the job gets a macOS guest, without it
+/// nothing changes.
+pub const MACOS_GPU_LABEL: &str = "cf-macos-gpu";
+
 /// The label of a trusted host's jobs (`cf_trusted`): main's deploy, release and signing jobs of one repository, on a
 /// host that runs nothing else. A shared host serves no set that has it, whatever else the set asks for; a trusted
 /// host registers its Actions runners with this label alone, one job at a time.
@@ -124,6 +130,11 @@ impl LabelSet {
     /// Whether the set asks for Docker ([`DOCKER_LABEL`]).
     pub fn docker(&self) -> bool {
         self.contains(DOCKER_LABEL)
+    }
+
+    /// Whether the set asks for a macOS machine with the Mac's GPU ([`MACOS_GPU_LABEL`]).
+    pub fn macos_gpu(&self) -> bool {
+        self.contains(MACOS_GPU_LABEL)
     }
 
     /// The host labels the set asks for ([`is_host_label`]): only a host that has every one of them serves it.

@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "version": "image-2026.11.30-183",
+  "built": 1796047382,
+  "arch": "aarch64",
+  "kernel": {
+    "name": "Image",
+    "size": 36306944,
+    "sha256": "2ca6aaaa4bbf3d734dfcb293efb74a8d63eb3be00ad6c33eadbafb34522f78c8"
+  },
+  "initramfs": {
+    "name": "initramfs.cpio.gz",
+    "size": 2189707,
+    "sha256": "164cda6e25f1f8b50c50f5be44e4c17d1695011ad0ebf934819a5288c3c187a2"
+  },
+  "rootfs": {
+    "size": 1133649920,
+    "sha256": "a7f9092380432ba359d1a7061761f2252845e9e6daefe8f485c7e5fc77f2a734",
+    "parts": [
+      {
+        "name": "rootfs.erofs.000",
+        "size": 1133649920,
+        "sha256": "a7f9092380432ba359d1a7061761f2252845e9e6daefe8f485c7e5fc77f2a734"
+      }
+    ]
+  }
+}

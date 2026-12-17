@@ -40,6 +40,8 @@ fn request(job: &str) -> JobRequest {
         deadline_s: 3600,
         docker: false,
         trusted: None,
+        guest: Default::default(),
+        macos_store: None,
     }
 }
 
@@ -91,6 +93,7 @@ fn usage() -> Usage {
         pids: 5,
         memory_file_bytes: 0,
         pressure: None,
+        memory_peak_no_cache_bytes: None,
     }
 }
 
@@ -513,7 +516,17 @@ fn a_stop_over_the_socket_reaches_the_guest_with_its_reason_and_names_the_end() 
             None
         )
     );
+    // When the wait was read, on the clock the budget counts by: a moment ago, not some other clock's time.
+    let now = cf_clock::now().elapsed.0;
+    assert!(
+        running
+            .host_cpu_at
+            .is_some_and(|at| at <= now && now - at < 60_000),
+        "{:?} at {now}",
+        running.host_cpu_at
+    );
     assert_eq!(state.resident_bytes, None, "a machine that is gone holds nothing");
+    assert_eq!(state.host_cpu_at, None, "no reading, no time of one");
     assert_eq!(
         (state.disk_read_bytes, state.disk_written_bytes),
         (Some(7 << 30), Some(2 << 30)),

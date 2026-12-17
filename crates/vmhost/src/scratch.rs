@@ -55,6 +55,7 @@ impl GuestFiles {
             network,
             console: console.to_path_buf(),
             layer_bytes: None,
+            macos: None,
         }
     }
 }
@@ -145,21 +146,29 @@ pub fn template(
 /// many gigabytes costs the few megabytes its file system wrote.
 pub fn copy(template: &Path, to: &Path) -> Result<(), String> {
     let _ = fs::remove_file(to);
+    if clonefile(template, to, 0) {
+        return Ok(());
+    }
+    copy_data(template, to).map_err(|error| say("the job's disk", error))
+}
+
+/// An APFS clone of `from` at `to`, with `clonefile`'s `flags`; false when the file system makes none (or off
+/// macOS, where there is no `clonefile`).
+pub(crate) fn clonefile(from: &Path, to: &Path, flags: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        if let (Ok(from), Ok(target)) = (
-            CString::new(template.as_os_str().as_bytes()),
+        if let (Ok(from), Ok(to)) = (
+            CString::new(from.as_os_str().as_bytes()),
             CString::new(to.as_os_str().as_bytes()),
         ) {
-            // SAFETY: clonefile reads two NUL terminated paths.
-            if unsafe { libc::clonefile(from.as_ptr(), target.as_ptr(), 0) } == 0 {
-                return Ok(());
-            }
+            // SAFETY: clonefile reads two NUL terminated paths that live for the call.
+            return unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), flags) } == 0;
         }
     }
-    copy_data(template, to).map_err(|error| say("the job's disk", error))
+    let _ = (from, to, flags);
+    false
 }
 
 /// A copy that shares the template's blocks where the file system can, and otherwise holds its data only.

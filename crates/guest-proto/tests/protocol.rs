@@ -63,9 +63,15 @@ fn usage() -> impl Strategy<Value = Usage> {
         ),
         any::<u64>(),
         proptest::option::of((psi_share(), psi_share(), psi_share())),
+        proptest::option::of(any::<u64>()),
     )
         .prop_map(
-            |((memory_bytes, memory_peak_bytes, cpu_usec, disk_bytes, pids), memory_file_bytes, pressure)| {
+            |(
+                (memory_bytes, memory_peak_bytes, cpu_usec, disk_bytes, pids),
+                memory_file_bytes,
+                pressure,
+                memory_peak_no_cache_bytes,
+            )| {
                 Usage {
                     memory_bytes,
                     memory_peak_bytes,
@@ -74,6 +80,7 @@ fn usage() -> impl Strategy<Value = Usage> {
                     pids,
                     memory_file_bytes,
                     pressure: pressure.map(|(memory, cpu, io)| Pressure { memory, cpu, io }),
+                    memory_peak_no_cache_bytes,
                 }
             },
         )
@@ -503,7 +510,7 @@ fn an_environment_value_goes_as_a_plain_pair_and_shows_in_no_debug_print() {
 }
 
 #[test]
-fn usage_from_a_guest_before_pressure_has_none_and_no_page_cache() {
+fn usage_from_a_guest_before_pressure_has_none_and_no_page_cache_nor_a_peak_without_it() {
     let old = r#"{"memory_bytes":5,"memory_peak_bytes":6,"cpu_usec":7,"disk_bytes":8,"pids":9}"#;
     let read: Usage = serde_json::from_str(old).unwrap();
     assert_eq!(
@@ -516,8 +523,20 @@ fn usage_from_a_guest_before_pressure_has_none_and_no_page_cache() {
             pids: 9,
             memory_file_bytes: 0,
             pressure: None,
+            memory_peak_no_cache_bytes: None,
         }
     );
+}
+
+#[test]
+fn the_peak_without_cache_travels_under_its_own_name() {
+    let usage = Usage {
+        memory_peak_no_cache_bytes: Some(700 << 20),
+        ..Usage::default()
+    };
+    let wire = serde_json::to_value(usage).unwrap();
+    assert_eq!(wire["memory_peak_no_cache_bytes"], 700 << 20);
+    assert_eq!(serde_json::from_value::<Usage>(wire).unwrap(), usage);
 }
 
 #[test]
