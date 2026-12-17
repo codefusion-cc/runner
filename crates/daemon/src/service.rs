@@ -12,13 +12,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
-    Activity, Answer, Client, Command, CommandResult, DockerStatus, GithubRateLimit, HeldJobs, HostStatus,
-    JobKind, JobLimits, MAX_HOLDS, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS, MachineHold, MachineInfo,
-    Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus,
-    Stalls, Status, Update,
+    Activity, Answer, Client, Command, CommandResult, CpuWait, DeployReserve, DockerStatus, GithubCallTotals,
+    GithubRateLimit, HeldJobs, HostStatus, JobKind, JobLimits, JobRef, MAX_HOLDS, MAX_RATE_LIMITS,
+    MAX_RUNNERS, MAX_SCALE_SETS, MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report,
+    RunnerJob, RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update,
+    WaitingJob,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
-use cf_scaleset::{Backoff, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise};
+use cf_scaleset::{
+    Backoff, MessageSession, ScaleSetClient, Shutdown, ShutdownTrigger, Statistics, listen_nudged, supervise,
+};
 use cf_workflows::{LabelSet, TRUSTED_LABEL, self_hosted_with};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -28,8 +31,9 @@ use tokio::task::JoinHandle;
 use crate::adapters::SetRegistry;
 use crate::first::{self, First};
 use crate::github_cache::Kept;
-use crate::held::{self, HeldSet, OwnRunners, QueueLooks, SetView};
-use crate::holds::{self as local, Hold, LocalStatus, StatusMachine, StatusSize};
+use crate::held::{self, ChaseWord, Chasing, HeldSet, OwnRunners, QueueLooks, SetView};
+use crate::holds::{self as local, Hold, LocalStatus, StatusKept, StatusMachine, StatusSize, StatusWaiting};
+use crate::log_tail;
 use crate::machines::{self, JobReport, Machines, Reports, Snapshot};
 use crate::names::{ServePolicy, scale_set_name};
 use crate::queued::{Bounds, Look, Queued, QueuedSet};
@@ -38,7 +42,7 @@ use crate::roster::{Roster, Runner};
 use crate::scaler::{Room, Scaler, ScalerConfig, Start, reconcile, start_runner};
 use crate::secs;
 use crate::test_run::{self, Admission, TestRun, Waited};
-use crate::traits::{Capped, Claim, EventKind, Hosts, Slots, Ticket};
+use crate::traits::{Capped, Claim, EventKind, Hosts, Reach, Slots, Ticket};
 use crate::update::{Pending, SelfUpdate, SettingsChange, SettingsFile, SettingsLook, commit_from_args};
 use crate::vms::Vms;
 
@@ -289,6 +293,18 @@ struct QueueRead {
     problems: Vec<String>,
 }
 
+/// The console's word on held jobs in force at `now`, said in the log when it lapsed just now.
+fn chase_in_force(word: &mut ChaseWord, now: SystemTime) -> Chasing {
+    let (chasing, lapsed) = word.in_force(now);
+    if lapsed {
+        tracing::info!(
+            after_s = held::CHASE_KEPT.as_secs(),
+            "this host chases every group of held jobs it sees again: the console has not answered for as long"
+        );
+    }
+    chasing
+}
+
 /// The jobs the REST view calls queued in the repositories one look read.
 #[derive(Debug, Default)]
 struct QueuedNow {
@@ -307,12 +323,14 @@ struct QueuedJobs {
     jobs: Vec<(i64, i64)>,
 }
 
-/// The jobs GitHub holds back from scale sets with room, as the last look at the queue found them, and the Actions
-/// runners of their own the scale sets got ([`crate::held`]).
+/// The jobs GitHub holds back from scale sets with room, as the last look at the queue found them, the Actions
+/// runners of their own the scale sets got, and which of them the console's word says this host chases
+/// ([`crate::held`]).
 #[derive(Debug, Default)]
 struct Held {
     sets: Vec<HeldSet>,
     own: OwnRunners,
+    chase: ChaseWord,
 }
 
 #[derive(Clone)]
@@ -328,6 +346,15 @@ struct Serving {
     stop: ShutdownTrigger,
     task: JoinHandle<()>,
     state: Arc<Mutex<SetState>>,
+}
+
+/// Why a public repository gets no deploy set, and the report's line for one whose workflows or queue name one.
+const PUBLIC_DEPLOYS: &str = "deploy jobs run for private repositories only";
+
+/// The label sets of the deploy sizes, which every served private repository has: `[cf-deploy]` and
+/// `[cf-deploy-4g]`.
+fn deploy_sets() -> impl Iterator<Item = LabelSet> {
+    Size::DEPLOY.into_iter().map(|size| LabelSet::new([size.label()]))
 }
 
 /// Everything the service is made of.
@@ -371,6 +398,9 @@ pub struct ServiceParts<H, V> {
     /// Where the installations' lists of repositories are kept across starts ([`crate::github_cache`]); none to
     /// keep them in memory only.
     pub github_cache: Option<PathBuf>,
+    /// The service's own log ([`crate::log_tail::log_file`]), whose newest lines the console's `log-tail` reads;
+    /// none for a service that offers no `log-tail`.
+    pub log: Option<PathBuf>,
 }
 
 struct Shared<H, V> {
@@ -433,6 +463,7 @@ struct Shared<H, V> {
     updates: Option<Arc<dyn SelfUpdate>>,
     results_file: Option<PathBuf>,
     pause_file: Option<PathBuf>,
+    log_file: Option<PathBuf>,
     update: Mutex<Updating>,
     settings: Option<Arc<dyn SettingsFile>>,
     applying: Mutex<Applying>,
@@ -616,7 +647,7 @@ const MACOS_WHY_MAX: usize = 300;
 
 /// `text` cut to `max` characters, with an ellipsis where it was cut: one long error must not make the console
 /// refuse the Mac's whole report.
-fn cut(text: String, max: usize) -> String {
+pub(crate) fn cut(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
     }
@@ -801,6 +832,30 @@ pub fn job_event(report: &JobReport) -> cf_console_client::JobEvent {
     }
 }
 
+/// The machines' wait for the host's CPUs (hundredths of a percent) as the console takes it, against the limit in
+/// force (percent): while the wait is over it, only deploys and jobs put first start past the CPUs until it falls to
+/// `reopen_percent`, and `why` says so with the owner's limit (`owner_percent`). The limit in force is under the
+/// owner's while the wait closed the host.
+fn cpu_wait(wait: u32, in_force_percent: u32, owner_percent: u32, reopen_percent: u32) -> CpuWait {
+    let shown = format!("{}.{:02}%", wait / 100, wait % 100);
+    CpuWait {
+        wait,
+        why: (wait > in_force_percent.saturating_mul(100)).then(|| {
+            if in_force_percent < owner_percent {
+                format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs: since they went over \
+                     {owner_percent}%, only deploys and jobs put first start past the CPUs until that falls to {reopen_percent}%"
+                )
+            } else {
+                format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs, more than {owner_percent}%: \
+                     only deploys and jobs put first start past the CPUs until that falls to {reopen_percent}%"
+                )
+            }
+        }),
+    }
+}
+
 /// A pressure share as the console takes it.
 fn share(psi: cf_guest_proto::Psi) -> Share {
     Share {
@@ -952,6 +1007,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 results: Mutex::new(kept_results(parts.results.as_deref())),
                 results_file: parts.results,
                 pause_file: parts.pause,
+                log_file: parts.log,
             }),
         }
     }
@@ -990,6 +1046,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     }
 
     fn push_result(&self, id: String, ok: bool, message: String) {
+        self.push_result_with(id, ok, message, None);
+    }
+
+    /// [`Service::push_result`] with the lines of a `log-tail`, which are not logged: a log that held its own tail
+    /// would grow by it with every command.
+    fn push_result_with(&self, id: String, ok: bool, message: String, log: Option<String>) {
         let shared = &self.shared;
         tracing::info!(%id, ok, %message, "a result for the console");
         let mut results = shared.results.lock().expect("results");
@@ -1005,6 +1067,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             ok,
             message: cut(message, STATUS_TEXT_MAX),
             at: iso(secs(shared.clock.now())),
+            log,
         });
         self.keep(&results);
     }
@@ -1075,11 +1138,32 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             coming: shared.machines.coming(),
             github: shared.kept_said.lock().expect("kept said").clone(),
             sizes: snapshot
-                .rooms
-                .iter()
+                .every_room()
+                .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
                 .map(|room| StatusSize {
                     size: room.size.label().to_string(),
                     free: room.free,
+                    why: room.why.map(str::to_string),
+                })
+                .collect(),
+            kept_for_deploys: snapshot
+                .budget
+                .kept
+                .iter()
+                .map(|kept| StatusKept {
+                    size: kept.size.label().to_string(),
+                    kept: kept.count,
+                    free: kept.free,
+                })
+                .collect(),
+            line: snapshot
+                .line
+                .iter()
+                .map(|job| StatusWaiting {
+                    size: job.size.label().to_string(),
+                    since: local::moment(job.since),
+                    lacks: job.lacks.map(str::to_string),
+                    holds: job.holds,
                 })
                 .collect(),
         };
@@ -1123,6 +1207,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         if let Err(error) = written {
             tracing::warn!(%error, "the results for the console could not be kept; a Runner that starts again does not say them");
         }
+    }
+
+    /// When the queue was last read, by the service's clock: what a test measures the reads' spacing with.
+    #[doc(hidden)]
+    pub fn queue_read_at(&self) -> Option<SystemTime> {
+        self.shared.queue_looks.lock().expect("queue looks").last_read()
     }
 
     /// The scale sets that are served, by name.
@@ -1337,15 +1427,29 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         let now = shared.clock.now();
         let could_act = self.could_act();
-        let due =
-            shared
-                .queue_looks
-                .lock()
-                .expect("queue looks")
-                .due(now, could_act, shared.config.queue_every);
+        let kept_only = !could_act && self.room_kept_alone();
+        let due = {
+            let looks = shared.queue_looks.lock().expect("queue looks");
+            if kept_only {
+                looks.due_for_kept(now)
+            } else {
+                looks.due(now, could_act, shared.config.queue_every)
+            }
+        };
         if due {
-            self.look_at_queue_as(could_act).await;
+            self.look_at_queue_as(could_act || kept_only).await;
         }
+    }
+
+    /// Whether the host's only room is a machine kept for deploys, which a deploy set's polls offer: the queue is
+    /// then read once in [`held::KEPT_ROOM_EVERY`], not every minute.
+    fn room_kept_alone(&self) -> bool {
+        let shared = &self.shared;
+        shared.machines.room_now() == Some(false)
+            && shared.serving.lock().expect("serving").values().any(|serving| {
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && state.size.is_deploy()
+            })
     }
 
     /// Whether the host could act on what a read of the queue finds: it takes jobs (no pause, no hold closes it) and
@@ -1360,12 +1464,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let has_room = match shared.machines.room_now() {
             None => false,
             Some(true) => true,
-            Some(false) => shared
-                .serving
-                .lock()
-                .expect("serving")
-                .values()
-                .any(|serving| serving.state.lock().expect("set").room_since.is_some()),
+            Some(false) => shared.serving.lock().expect("serving").values().any(|serving| {
+                // A deploy set whose room is a kept machine alone reads less often ([`Service::room_kept_alone`]): a
+                // deploy goes to its polls without a read, and no other job could start beside it.
+                let state = serving.state.lock().expect("set");
+                state.room_since.is_some() && !state.size.is_deploy()
+            }),
         };
         has_room || {
             let repos: BTreeSet<String> = shared
@@ -1824,8 +1928,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             for job in waiting.jobs {
                 let set = job.set;
                 let set_name = scale_set_name(machine, name, &set);
-                // A fork's job too: it runs on main's sets.
-                if !job.queued.is_empty() {
+                // A fork's job too: it runs on main's sets. But it never puts a deploy set first: a deploy holds the
+                // repository's deploy tokens, and no stranger's job may go before every other one for them.
+                let fork_deploy = job.from_fork
+                    && set
+                        .labels()
+                        .iter()
+                        .any(|label| cf_workflows::is_deploy_label(label));
+                if !job.queued.is_empty() && !fork_deploy {
                     let queued = queue
                         .queued
                         .jobs
@@ -1857,6 +1967,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             newest: (job.created, job.id),
                         },
                     )),
+                    Err(Some(PUBLIC_DEPLOYS)) => {
+                        let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                        if !queue.problems.contains(&line) {
+                            queue.problems.push(line);
+                        }
+                    }
                     Err(why) => {
                         tracing::debug!(repo = %name, labels = %set.key(), why = why.unwrap_or("no size"), "a queued job's set is not served")
                     }
@@ -1911,6 +2027,15 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             // Pinned to hosts of another kind, or this host is kept for others: left to them, as a size this host
             // never runs.
             return Err(Some(why));
+        }
+        if !repo.private
+            && set
+                .labels()
+                .iter()
+                .any(|label| cf_workflows::is_deploy_label(label))
+        {
+            // A public repository's deploy set would take a fork's pull request too, ahead of every other job.
+            return Err(Some(PUBLIC_DEPLOYS));
         }
         // `cf-docker` alone is a machine of the size `self-hosted` means.
         let size = Size::of_labels(set.labels().iter().map(String::as_str))
@@ -2373,14 +2498,29 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 if !wants {
                     continue;
                 }
-                for set in self_hosted_with(&files, &variables) {
+                let asked = self_hosted_with(&files, &variables);
+                // Every served private repository has its deploy sets, whether its workflows name them yet or not:
+                // they must stand before a workflow moves its deploys onto them, or those would wait for no host.
+                // A public one has none ([`Service::size_here`]).
+                let deploys: Vec<LabelSet> = deploy_sets()
+                    .filter(|set| shared.config.policy.deploy_sets && !asked.contains(set))
+                    .collect();
+                let deploys = deploys.into_iter().map(|set| (set, false));
+                for (set, named) in asked.into_iter().map(|set| (set, true)).chain(deploys) {
                     let size = match self.size_here(&repo, &set, &settings) {
                         Ok(size) => size,
-                        Err(Some(why)) => {
+                        Err(Some(PUBLIC_DEPLOYS)) if named => {
+                            let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                            if !problems.contains(&line) {
+                                problems.push(line);
+                            }
+                            continue;
+                        }
+                        Err(Some(why)) if named => {
                             tracing::info!(repo = %name, labels = %set.key(), %why, "a label set is not served");
                             continue;
                         }
-                        Err(None) => continue,
+                        Err(_) => continue,
                     };
                     wanted.insert(
                         scale_set_name(machine, &name, &set),
@@ -2468,7 +2608,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
 
     /// Finds the jobs GitHub holds back from this host's scale sets while they have room ([`crate::held`]), keeps
     /// them for the report, retires the Actions runners of their own that have nothing left to take, and gives
-    /// each scale set with held jobs one of its own when a slot of its size is free. A paused host (the console's
+    /// each scale set with held jobs the console's word lets this host chase ([`Chasing`]) one of its own when a
+    /// slot of its size is free. A paused host (the console's
     /// pause is [`Machines::pause`]) and a full one give no slot, so they start none.
     async fn held_jobs(&self, queued: &QueuedNow) {
         let shared = &self.shared;
@@ -2507,6 +2648,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             held.own.retain(|name| sets.iter().any(|set| set.name == name));
             self.retire_own(&held.own, &sets, &views, now);
             held.sets.clone_from(&found);
+            let chasing = chase_in_force(&mut held.chase, now);
             let mut starts = Vec::new();
             // One that took a job waits for none: the jobs held behind it get another.
             let waits = |runner: &str| shared.roster.get(runner).is_some_and(|runner| runner.waits());
@@ -2514,7 +2656,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 let Some(state) = sets.iter().find(|state| state.name == set.name) else {
                     continue;
                 };
-                if !held.own.due(now, &set.name, waits) {
+                if !chasing.allows(&set.repo, &set.labels) || !held.own.due(now, &set.name, waits) {
                     continue;
                 }
                 // It carries all the set's labels, so GitHub could give it a job that asks for only some of them
@@ -2550,6 +2692,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         };
         for (state, set, ticket) in starts {
             if let Some(runner) = self.own_runner(state, set, ticket).await {
+                shared.machines.evidence().own_started(
+                    &runner,
+                    &state.repo,
+                    &state.labels,
+                    shared.clock.now(),
+                );
                 shared
                     .held
                     .lock()
@@ -2577,7 +2725,16 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         .set_of(&runner.name)
                         .and_then(|set| views.iter().find(|view| view.name == set))
                         .map(|view| view.unassigned().len());
-                    held::own_done(now.duration_since(runner.started).unwrap_or_default(), unassigned)
+                    let waited = now.duration_since(runner.started).unwrap_or_default();
+                    let done = held::own_done(waited, unassigned);
+                    if done {
+                        // For the report only: what it was retired for.
+                        shared
+                            .machines
+                            .evidence()
+                            .own_asked(&runner.name, held::own_done_why(waited, unassigned));
+                    }
+                    done
                 })
                 .map(|runner| runner.name)
                 .collect();
@@ -2947,6 +3104,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 boot_time: extras.boot.map(iso),
                 #[allow(clippy::cast_precision_loss)]
                 idle_seconds: reading.idle.0 as f64 / 1000.0,
+                cpu_wait: snapshot.budget.cpu_wait.map(|wait| {
+                    cpu_wait(
+                        wait,
+                        snapshot.budget.cpu_wait_limit_percent,
+                        settings.overcommit_wait_percent,
+                        settings.overcommit_reopen_percent(),
+                    )
+                }),
             }
         });
         let paused = *shared.console_paused.lock().expect("paused");
@@ -2957,7 +3122,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let no_room = sets
             .iter()
             .map(|set| set.size)
-            .min_by_key(|size| size.index())
+            // A deploy size may fit in the room kept for deploys while no other job does: the smallest of the others.
+            .min_by_key(|size| (size.is_deploy(), size.vm_bytes()))
             .and_then(|smallest| snapshot.short_of(smallest));
         let updating = shared.update.lock().expect("update");
         let holds = shared.local_holds.lock().expect("holds").clone();
@@ -3032,9 +3198,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 idle_with_jobs_waiting_seconds,
                 idle_with_jobs_waiting_reason: idle_with_jobs_waiting_reason
                     .map(|reason| cut(reason, STATUS_TEXT_MAX)),
+                // A host that serves no deploy sets says nothing of them.
                 sizes: snapshot
-                    .rooms
-                    .iter()
+                    .every_room()
+                    .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
                     .map(|room| SizeStatus {
                         size: room.size.label().to_string(),
                         free: room.free.map_or(-1, i64::from),
@@ -3043,8 +3210,41 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         short_bytes: room.short_bytes,
                     })
                     .collect(),
+                deploy_reserve: snapshot
+                    .budget
+                    .kept
+                    .iter()
+                    .map(|kept| DeployReserve {
+                        size: kept.size.label().to_string(),
+                        kept: kept.count,
+                        free: kept.free,
+                    })
+                    .collect(),
                 commands: self.commands(),
                 held_jobs: self.held_report(),
+                waiting_jobs: snapshot
+                    .line
+                    .iter()
+                    .take(MAX_WAITING_JOBS)
+                    .map(|job| WaitingJob {
+                        size: job.size.label().to_string(),
+                        since: iso(secs(job.since)),
+                        lacks: job.lacks.map(str::to_string),
+                        holds: job.holds,
+                        job: job.job.clone(),
+                    })
+                    .collect(),
+                left_jobs: shared.machines.evidence().left_jobs(shared.clock.now()),
+                own_runner_ends: shared
+                    .machines
+                    .evidence()
+                    .own_runner_ends(shared.clock.now())
+                    .into_iter()
+                    .map(|mut end| {
+                        end.labels.truncate(MAX_LABELS);
+                        end
+                    })
+                    .collect(),
                 github_rate_limits: shared
                     .app
                     .rate_budgets()
@@ -3063,6 +3263,19 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                         reset_at: iso(budget.reset),
                     })
                     .collect(),
+                cpu_overcommit_percent: Some(settings.cpu_overcommit_percent),
+                // Rounded up as the settings' own refusal says it: a hold of part of a second is not "none".
+                hold_seconds: Some(settings.hold_wait.0.div_ceil(1000)),
+                // Where the host does not overcommit, the wait stops nothing: 100.
+                overcommit_wait_percent: Some(if settings.overcommits() {
+                    settings.overcommit_wait_percent
+                } else {
+                    *cf_budget::Settings::OVERCOMMIT_WAIT_LIMITS.end()
+                }),
+                github_calls: {
+                    let calls = shared.app.http().calls();
+                    GithubCallTotals::of(iso(calls.since()), &calls.counts())
+                },
                 holds: holds
                     .iter()
                     .take(MAX_HOLDS)
@@ -3170,6 +3383,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 labels: set.labels.iter().take(MAX_LABELS).cloned().collect(),
                 jobs: u32::try_from(set.jobs).unwrap_or(u32::MAX),
                 oldest_wait_seconds: now.duration_since(set.queued).unwrap_or_default().as_secs(),
+                oldest_job: Some(JobRef::of_rest(set.repo.clone(), set.oldest)),
             })
             .collect()
     }
@@ -3184,11 +3398,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let mut report = self.status();
         // Kept until the console has them, so that one said meanwhile is written down beside them. The oldest go
         // first, as many as a report carries; the rest go with the next.
+        // At most one with a `log-tail`'s lines: two would come near the most the console reads in one report.
+        let mut with_log = false;
         let results: Vec<CommandResult> = shared
             .results
             .lock()
             .expect("results")
             .iter()
+            .filter(|result| result.log.is_none() || !std::mem::replace(&mut with_log, true))
             .take(cf_console_client::MAX_RESULTS)
             .cloned()
             .collect();
@@ -3199,8 +3416,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         *shared.told.lock().expect("told") = (queued, delivered.is_ok());
         if delivered.is_ok() {
             shared.unanswered.store(0, Ordering::SeqCst);
-        } else if shared.unanswered.fetch_add(1, Ordering::SeqCst) + 1 >= NAME_KEPT_UNANSWERED {
-            shared.machines.make_room_for(None);
+        } else {
+            if shared.unanswered.fetch_add(1, Ordering::SeqCst) + 1 >= NAME_KEPT_UNANSWERED {
+                shared.machines.make_room_for(None);
+            }
+            // The word on held jobs goes by time, not by reports: said here as soon as it lapses.
+            let now = shared.clock.now();
+            chase_in_force(&mut shared.held.lock().expect("held").chase, now);
         }
         match delivered {
             Ok(answer) => {
@@ -3225,6 +3447,43 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     }
                 }
             }
+        }
+    }
+
+    /// Keeps the console's word on which held jobs this host chases, and says in the log when it changed.
+    fn heard_chase(&self, chase: Option<&cf_console_client::Chase>) {
+        let now = self.shared.clock.now();
+        let heard = self.shared.held.lock().expect("held").chase.answered(now, chase);
+        if heard.unreadable
+            && let Some(cf_console_client::Chase::Unreadable(raw)) = chase
+        {
+            tracing::warn!(
+                chase = %cut(raw.get().replace(['\r', '\n'], " "), 200),
+                "the console's word on which held jobs this host chases cannot be read: this host chases every \
+                 group it sees held"
+            );
+        }
+        if !heard.changed {
+            return;
+        }
+        match chase {
+            Some(cf_console_client::Chase::Group(group)) => tracing::info!(
+                repo = %group.repo,
+                labels = %group.labels.join(","),
+                size = %group.size.as_deref().unwrap_or(""),
+                job = %group.job.as_ref().and_then(|job| job.job_id).map(|id| id.to_string()).unwrap_or_default(),
+                "this host chases one group of held jobs, the one the console names: Actions runners of their own \
+                 start for it alone"
+            ),
+            Some(cf_console_client::Chase::Nothing) => tracing::info!(
+                "this host chases no held jobs: the console names it for none, and no Actions runner of their own \
+                 starts here"
+            ),
+            None => tracing::info!(
+                "this host chases every group of held jobs it sees: the console names no host for them"
+            ),
+            // Said at WARN above.
+            Some(cf_console_client::Chase::Unreadable(_)) => {}
         }
     }
 
@@ -3255,6 +3514,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         shared
             .machines
             .make_room_for(answer.make_room_for.as_deref().and_then(Size::from_label));
+        self.heard_chase(answer.chase.as_ref());
         for command in answer.commands {
             // A result names its command by the id. One the console would not read back cannot be answered, and a
             // result it refuses would hold up every report after it: such a command is not done at all.
@@ -3288,6 +3548,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 continue;
             }
             tracing::info!(id = %command.id, kind = %command.kind, "a command of the console");
+            if command.kind == log_tail::KIND
+                && let Some(path) = &shared.log_file
+            {
+                let (ok, message, log) = log_tail::answer(path.clone(), command.args.as_ref()).await;
+                self.push_result_with(command.id, ok, message, log);
+                continue;
+            }
             // An update says what came of it when it is over.
             let Some((ok, message)) = self.command(&command).await else {
                 continue;
@@ -3367,6 +3634,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         }
         if shared.settings.is_some() {
             kinds.push("settings");
+        }
+        if shared.log_file.is_some() {
+            kinds.push(log_tail::KIND);
         }
         // A trusted host runs main's own jobs and nothing else, a test run neither.
         if shared.console.is_some() && shared.config.policy.trusted.is_none() {
@@ -4117,13 +4387,37 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
     };
     let (first, longest, healthy) = shared.config.backoff;
     let session_stop = stop.clone();
+    // A session whose close failed (the console's limit, a network gone) is still open at GitHub, which opens no other
+    // for the scale set until it drops that one by itself: it is closed before the next one opens.
+    let unclosed: Arc<Mutex<Option<MessageSession>>> = Arc::default();
     supervise(
         stop,
         Backoff::new(first, longest, healthy),
         || {
             let (shared, client, state, bell) = (shared.clone(), client.clone(), state.clone(), bell.clone());
             let (name, labels, repo, stop) = (name.clone(), labels.clone(), repo.clone(), session_stop.clone());
+            let unclosed = unclosed.clone();
             async move {
+                let leftover = unclosed.lock().expect("unclosed").take();
+                if let Some(old) = leftover {
+                    match old.close().await {
+                        Ok(()) | Err(cf_scaleset::Error::SessionLost(_)) => {
+                            tracing::info!(set = %name, "the session that could not be closed before is closed");
+                        }
+                        // GitHub would refuse the next session while this one is open: closing it is tried again
+                        // after the wait.
+                        Err(error) if error.is_transient() => {
+                            *unclosed.lock().expect("unclosed") = Some(old);
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            tracing::info!(
+                                set = %name, %error,
+                                "the session of before could not be closed; it expires by itself"
+                            );
+                        }
+                    }
+                }
                 let set = client.ensure_scale_set(&name, &labels).await?;
                 state.lock().expect("set").id = set.id;
                 tracing::info!(
@@ -4155,6 +4449,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                         machine: shared.config.machine.clone(),
                         size,
                         capped,
+                        reach: Reach::of(&LabelSet::new(&labels)),
                         first_labels: shared.config.policy.first_labels.clone(),
                     },
                     session.clone(),
@@ -4204,7 +4499,11 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                 match session.close().await {
                     Ok(()) => tracing::info!(set = %name, "the session is closed"),
                     Err(error) => {
-                        tracing::info!(set = %name, %error, "the session could not be closed; it expires by itself");
+                        tracing::info!(
+                            set = %name, %error,
+                            "the session could not be closed; that is tried again before the next one opens"
+                        );
+                        *unclosed.lock().expect("unclosed") = Some(session);
                     }
                 }
                 listened
@@ -4264,4 +4563,50 @@ fn held_key_file(path: Option<&Path>) -> Option<String> {
         return None;
     }
     std::fs::symlink_metadata(path).ok().map(|_| text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpu_wait;
+
+    #[test]
+    fn the_cpu_wait_says_in_plain_words_what_it_stops_only_over_its_limit() {
+        // Just over the owner's 40%: the plain sentence.
+        let over = cpu_wait(5230, 40, 40, 35);
+        assert_eq!(over.wait, 5230);
+        assert_eq!(
+            over.why.as_deref(),
+            Some(
+                "the machines waited 52.30% of the last 30 s for the host's CPUs, more than 40%: only deploys and \
+                 jobs put first start past the CPUs until that falls to 35%"
+            )
+        );
+        // Closed, the limit in force is the reopen figure: the text names the owner's limit and where it opens.
+        for (wait, shown) in [(6000, "60.00%"), (3800, "38.00%")] {
+            assert_eq!(
+                cpu_wait(wait, 35, 40, 35).why,
+                Some(format!(
+                    "the machines waited {shown} of the last 30 s for the host's CPUs: since they went over 40%, only \
+                     deploys and jobs put first start past the CPUs until that falls to 35%"
+                ))
+            );
+        }
+        for (wait, in_force, owner) in [(4000, 40, 40), (3500, 35, 40), (0, 40, 40), (10_000, 100, 100)] {
+            assert_eq!(
+                cpu_wait(wait, in_force, owner, in_force).why,
+                None,
+                "{wait} at {in_force}%"
+            );
+        }
+        assert_eq!(
+            cpu_wait(4001, 40, 40, 35).why.map(|why| why.contains("40.01%")),
+            Some(true)
+        );
+        assert_eq!(
+            cpu_wait(1005, 10, 10, 5)
+                .why
+                .map(|why| why.contains("10.05%") && why.ends_with("to 5%")),
+            Some(true)
+        );
+    }
 }

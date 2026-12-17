@@ -304,6 +304,7 @@ async fn a_report_gets_the_answer_and_arrives_as_the_contract_has_it() {
         ok: true,
         message: "done".into(),
         at: "2026-10-10T08:00:00Z".into(),
+        log: None,
     });
     let answer = w.client.report(&report).await.expect("answer");
     assert!(answer.paused);
@@ -381,6 +382,7 @@ async fn a_report_the_console_would_refuse_is_not_sent() {
             ok: true,
             message: String::new(),
             at: "2026-10-10".into(),
+            log: None,
         })
         .collect();
     cases.push(("51 results", r));
@@ -414,6 +416,7 @@ async fn a_report_the_console_would_refuse_is_not_sent() {
         ok: true,
         message: String::new(),
         at: "2026-10-10".into(),
+        log: None,
     }];
     cases.push(("a result without an id", r));
     let mut r = report("mac-a");
@@ -422,6 +425,7 @@ async fn a_report_the_console_would_refuse_is_not_sent() {
         ok: true,
         message: String::new(),
         at: "2026-10-10".into(),
+        log: None,
     }];
     cases.push(("a result id of 65", r));
     for (label, report) in cases {
@@ -442,6 +446,7 @@ async fn every_bound_at_its_maximum_is_sent_and_accepted() {
             ok: true,
             message: "m".repeat(1000),
             at: "2026-10-10".into(),
+            log: None,
         })
         .collect();
     r.status.runners = (0..MAX_RUNNERS)
@@ -912,4 +917,223 @@ async fn the_peak_without_cache_goes_as_memory_peak_no_cache_bytes_and_is_left_o
     assert_eq!(events[0]["machine"]["memoryPeakBytes"], json!(3450u64 << 20));
     let unknown = events[1]["machine"].as_object().expect("a machine");
     assert!(!unknown.contains_key("memoryPeakNoCacheBytes"), "{unknown:?}");
+}
+
+fn call_line(
+    credential: cf_ghapp::Credential,
+    group: cf_ghapp::Group,
+    counts: [u64; 3],
+) -> cf_ghapp::CallCount {
+    let [counted, not_modified, refused] = counts;
+    cf_ghapp::CallCount {
+        credential,
+        group,
+        counts: cf_ghapp::Counts {
+            counted,
+            not_modified,
+            refused,
+        },
+    }
+}
+
+// added: the REST calls' totals travel as the shape agreed with the console says, and a console from before takes the
+// report all the same.
+#[tokio::test]
+async fn github_calls_travel_as_agreed_and_a_console_from_before_takes_them() {
+    use cf_ghapp::{Credential, Group};
+    let w = world().await;
+    let mut report = report("mac-a");
+    report.status.github_calls = cf_console_client::GithubCallTotals::of(
+        "2026-12-05T19:10:02Z".into(),
+        &[
+            call_line(Credential::Installation(175509793), Group::Queue, [412, 3051, 2]),
+            call_line(Credential::App, Group::Tokens, [9, 0, 0]),
+            call_line(Credential::None, Group::Visibility, [12, 0, 0]),
+        ],
+    );
+    w.client.report(&report).await.expect("the console took it");
+    assert_eq!(
+        w.fake.reports()[0]["status"]["githubCalls"],
+        json!({
+          "since": "2026-12-05T19:10:02Z",
+          "counts": [
+            { "credential": "installation", "id": 175509793, "group": "queue", "counted": 412, "notModified": 3051, "refused": 2 },
+            { "credential": "app", "group": "tokens", "counted": 9, "notModified": 0, "refused": 0 },
+            { "credential": "none", "group": "visibility", "counted": 12, "notModified": 0, "refused": 0 }
+          ]
+        })
+    );
+    let back: cf_console_client::Report =
+        serde_json::from_value(w.fake.reports()[0].clone()).expect("read back");
+    assert_eq!(back.status.github_calls, report.status.github_calls);
+
+    report.status.github_calls = None;
+    w.client.report(&report).await.expect("the console took it");
+    let status = w.fake.reports()[1]["status"].clone();
+    assert!(status.get("githubCalls").is_none(), "{status}");
+    // A Runner from before sends none: it reads as none.
+    let mut old = w.fake.reports()[1].clone();
+    old["status"]
+        .as_object_mut()
+        .expect("status")
+        .remove("githubCalls");
+    let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
+    assert_eq!(read.status.github_calls, None);
+}
+
+// added: at most MAX_GITHUB_CALLS lines in the order given, those all 0 left out, and none at all when nothing is left.
+#[test]
+fn github_calls_keep_the_first_lines_in_order_and_leave_out_zeros() {
+    use cf_console_client::{GithubCallTotals, MAX_GITHUB_CALLS};
+    use cf_ghapp::{Credential, Group};
+    let since = || "2026-12-05T19:10:02Z".to_string();
+    assert_eq!(GithubCallTotals::of(since(), &[]), None);
+    assert_eq!(
+        GithubCallTotals::of(since(), &[call_line(Credential::App, Group::Tokens, [0, 0, 0])]),
+        None
+    );
+    let lines: Vec<_> = (1..=(MAX_GITHUB_CALLS as i64 + 2))
+        .flat_map(|id| {
+            [
+                call_line(Credential::Installation(id), Group::Queue, [0, 0, 0]),
+                call_line(Credential::Installation(id), Group::Workflows, [0, id as u64, 0]),
+            ]
+        })
+        .collect();
+    let totals = GithubCallTotals::of(since(), &lines).expect("lines");
+    assert_eq!(totals.counts.len(), MAX_GITHUB_CALLS);
+    let ids: Vec<i64> = totals.counts.iter().map(|c| c.id.expect("an ID")).collect();
+    assert_eq!(ids, (1..=MAX_GITHUB_CALLS as i64).collect::<Vec<_>>());
+    assert!(totals.counts.iter().all(|c| c.group == "workflows"));
+    assert_eq!(totals.since, since());
+}
+
+// added: the CPU overcommit and the wait limit in force travel as whole numbers at the top of the status, and a report
+// without them, a Runner's from before, reads as none.
+#[tokio::test]
+async fn the_cpu_overcommit_travels_at_the_top_of_the_status() {
+    let w = world().await;
+    let mut report = report("mac-a");
+    report.status.cpu_overcommit_percent = Some(150);
+    report.status.overcommit_wait_percent = Some(45);
+    w.client.report(&report).await.expect("the console took it");
+    let sent = &w.fake.reports()[0]["status"];
+    assert_eq!(sent["cpuOvercommitPercent"], json!(150));
+    assert_eq!(sent["overcommitWaitPercent"], json!(45));
+    report.status.cpu_overcommit_percent = None;
+    report.status.overcommit_wait_percent = None;
+    w.client.report(&report).await.expect("the console took it");
+    let old = w.fake.reports()[1].clone();
+    assert!(old["status"].get("cpuOvercommitPercent").is_none(), "{old}");
+    assert!(old["status"].get("overcommitWaitPercent").is_none(), "{old}");
+    let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
+    assert_eq!(read.status.cpu_overcommit_percent, None);
+    assert_eq!(read.status.overcommit_wait_percent, None);
+}
+
+#[test]
+fn the_cpu_wait_travels_with_the_host_and_a_report_without_it_is_what_it_was() {
+    let mut with = status("host-g");
+    let host = with.host.as_mut().expect("a host");
+    host.cpu_wait = Some(cf_console_client::CpuWait {
+        wait: 5230,
+        why: Some("over".into()),
+    });
+    let sent = serde_json::to_value(&with).expect("json");
+    assert_eq!(sent["host"]["cpuWait"], json!({"wait": 5230, "why": "over"}));
+    // Under the limit there is nothing to say of it.
+    with.host.as_mut().expect("a host").cpu_wait = Some(cf_console_client::CpuWait { wait: 100, why: None });
+    let sent = serde_json::to_value(&with).expect("json");
+    assert_eq!(sent["host"]["cpuWait"], json!({"wait": 100}));
+
+    // None, the host's report has no such key: an older console sees the report it saw before.
+    let without = status("host-g");
+    let sent = serde_json::to_value(&without).expect("json");
+    assert!(sent["host"].get("cpuWait").is_none(), "{sent}");
+    // A report of a Runner from before reads back with none.
+    let mut older = sent.clone();
+    older["host"]
+        .as_object_mut()
+        .expect("an object")
+        .remove("cpuWait");
+    let read: cf_console_client::Status = serde_json::from_value(older).expect("read");
+    assert_eq!(read, without);
+}
+
+// added: the hold in force travels as whole seconds at the top of the status, 0 included, and a report without it, a
+// Runner's from before, reads as none.
+#[tokio::test]
+async fn the_hold_travels_at_the_top_of_the_status() {
+    let w = world().await;
+    let mut report = report("mac-a");
+    for (i, seconds) in [120, 0, 300].into_iter().enumerate() {
+        report.status.hold_seconds = Some(seconds);
+        w.client.report(&report).await.expect("the console took it");
+        assert_eq!(w.fake.reports()[i]["status"]["holdSeconds"], json!(seconds));
+    }
+    report.status.hold_seconds = None;
+    w.client.report(&report).await.expect("the console took it");
+    let old = w.fake.reports()[3].clone();
+    assert!(old["status"].get("holdSeconds").is_none(), "{old}");
+    let read: cf_console_client::Report = serde_json::from_value(old).expect("read");
+    assert_eq!(read.status.hold_seconds, None);
+}
+
+fn result_with_log(id: &str, log: Option<String>) -> cf_console_client::CommandResult {
+    cf_console_client::CommandResult {
+        id: id.into(),
+        ok: true,
+        message: "2 lines".into(),
+        at: "2026-12-06T10:00:00Z".into(),
+        log,
+    }
+}
+
+#[tokio::test]
+async fn a_log_tails_lines_go_in_their_result_and_every_other_result_leaves_the_field_out() {
+    let w = world().await;
+    let mut r = report("mac-a");
+    r.results = vec![
+        result_with_log("tail", Some("one\ntwo".into())),
+        result_with_log("other", None),
+    ];
+    w.client.report(&r).await.expect("accepted");
+    let sent = &w.fake.reports()[0]["results"];
+    assert_eq!(sent[0]["log"], json!("one\ntwo"));
+    assert_eq!(
+        sent[1].as_object().expect("result").keys().collect::<Vec<_>>(),
+        ["at", "id", "message", "ok"],
+        "no `log`, not even null: a console from before reads what it always read"
+    );
+    // A Runner from before, or one reading results it kept before, reads a result with no `log`.
+    let old: cf_console_client::CommandResult =
+        serde_json::from_value(json!({"id": "x", "ok": false, "message": "m", "at": "2026-12-06"}))
+            .expect("read");
+    assert_eq!(old.log, None);
+}
+
+#[tokio::test]
+async fn a_report_too_big_for_its_log_tails_goes_without_their_lines_and_says_so() {
+    let w = world().await;
+    let mut r = report("mac-a");
+    // Lines whose JSON is twice their size: nine of 64 KiB are over 512 KiB.
+    let lines = "\"\\".repeat(cf_console_client::LOG_MAX / 2);
+    assert_eq!(lines.len(), cf_console_client::LOG_MAX);
+    r.results = (0..9)
+        .map(|i| result_with_log(&format!("t{i}"), Some(lines.clone())))
+        .chain([result_with_log("plain", None)])
+        .collect();
+    w.client.report(&r).await.expect("sent all the same");
+    let sent = w.fake.reports()[0]["results"]
+        .as_array()
+        .expect("results")
+        .clone();
+    assert_eq!(sent.len(), 10);
+    for result in &sent[..9] {
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["message"], json!(cf_console_client::LOG_DID_NOT_FIT));
+        assert!(result.get("log").is_none(), "{result}");
+    }
+    assert_eq!(sent[9]["ok"], json!(true));
+    assert_eq!(sent[9]["message"], json!("2 lines"));
 }

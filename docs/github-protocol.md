@@ -82,11 +82,36 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   five minutes at most, and a paused or full host none. It carries all the set's labels, so GitHub could give it a
   queued job of the repository that asks for only some of them and wants another size: while one waits, it gets
   none, and the log says why. The console's report names the held jobs per repository and
-  label set (`heldJobs`).
+  label set (`heldJobs`, with the oldest one's REST job ID), and how each Actions runner of its own ended
+  (`ownRunnerEnds`: it took a job, waited out its five minutes, or its set's queue held none it could take).
+- What a host can say of a job, for the console to follow it across hosts (`JobRef`): the scale set messages name
+  a job by its repository, run (`workflowRunId`, REST `run_id`), name (`jobDisplayName`, REST `name`) and request
+  (`runnerRequestId`, which no REST field or webhook carries; an assignment leaves it 0), never by its REST job ID;
+  the REST read of the queue names the job ID and not its request. So a waiting job carries its run and name, and a
+  held one its job ID, and the two are not tied together here. A take-back and a cancel come as the same
+  `JobCompleted` `canceled` with no Actions runner (J2): the report's `leftJobs` reads one four minutes or more after
+  the assignment as a take-back, and the job's later webhooks tell them apart for certain.
 - GitHub hands a job only to a scale set whose polls show room, and takes back one that waits in line unacquired after
   five minutes. A larger size on a Mac that keeps running smaller jobs would never show room, and its job never come.
-  So the Runner makes room for it (`making.rs`): smaller sizes are held back while it waits, and its scale set offers a
-  place in line while GitHub has the job back, or after its polls found no room for ten minutes.
+  So the Runner makes room for it (`making.rs`): smaller sizes are held back while it waits, for `hold_seconds` at most
+  (2 minutes unless set), and again once the size has been passed for ten minutes, until one starts, and its scale
+  set offers a place in line while GitHub has the job back, or after its polls found no room for ten minutes. That
+  place is a Mac's own call only for a scale set no other kind of host serves (a host label such as `cf-macos`): a
+  place for a job a Linux host of the pool could run now would win it from that host, so such a set gets one only for
+  the size the console names, as on a headless host, and room made for its job ends once GitHub takes the job back.
+- A deploy on a host the queue keeps full needs a place, not room. As a machine's job ends, GitHub looks at its queue
+  and hands that machine's own scale set its next job against the polls that still counted the ended one (inferred:
+  the end is among the looks above, and the smaller room of the last two polls is read). The deploy set's poll can show
+  the room only after that, so with jobs of the same set queued a deploy waiting at GitHub never gets in, however long
+  (previews waited 8 to 15 minutes on 2026-12-05, a set with 20 jobs and more queued). So the console names a deploy
+  size (`makeRoomFor`: `cf-deploy` or `cf-deploy-4g`) to one host, and that host's deploy set offers a place in line
+  whatever sizes the host runs, also when the host overcommits its CPUs and only the vCPUs our machines book keep the
+  deploy out (not cores busy with other work or machines waiting for them). GitHub hands
+  the deploy there at its next look; it goes first in line (`Budget::line`), and the room the next machine
+  leaves is its own while the job GitHub hands that machine's set waits behind it. One place at a time: none while a
+  deploy of the size waits there. No room is made for a deploy, so a place no job comes to, a name taken back and a
+  take-back hold nothing back; a deploy already in line stays first when the name goes, and one GitHub takes back after
+  five minutes is handed to the same place at once if its set still offers it (J2).
 - A message lost with a session cannot be asked for again. The Runner asks the REST view of each Actions runner it
   believes awaits a job before a session opens (`reconcile`), and before it removes the registration of a machine
   that ended unheard (`Service::sweep`). A removal's own answer is evidence too: 204 only for a registration that held
@@ -149,9 +174,18 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   keeps what the answer to the latest call of each installation said (`GitHubApp::rate_budgets`, a refusal for the
   limit as none left until its wait is over, never undone by an answer to a call sent before it) and reports it as
   `githubRateLimits` until its reset passes.
+- Every try of a REST call is counted where `Http` answers it (`cf_ghapp::GithubCalls`, one per process, from the
+  Runner's start), per credential (an installation's token, the App's own JWT, no token) and group of endpoints named
+  by the call site (`repositories`, `workflows`, `variables`, `queue`, `runners`, `tokens`, `releases`, `visibility`,
+  `other`): `counted` (any answer but a 304 and a refusal for the limit), `notModified` (304) and `refused` (the
+  limit's 403 or 429). A try with no answer counts in none. The report carries the totals as `githubCalls`, so the
+  console sees which host spends an installation's limit on what. The Actions service's calls (sessions, messages,
+  `runner-registration`) and a release file's download are not REST calls and are not counted.
 - Which job goes first is the Runner's to choose only among the jobs it holds: those that wait for room on the Mac,
   across its scale sets, and the offers of one message. Within one scale set, GitHub chooses which assigned job each
   Actions runner gets. A job message names its repository, its name, its run, the run's event and its workflow file at
   a ref (`jobWorkflowRef`, `owner/repo/.github/workflows/ci.yml@refs/heads/main`); it names no head branch and no run
   attempt. The one `JobAssigned` kept from the probes (`cf-scaleset`'s `types.rs`) shows none of them, perhaps only
-  because it was cut short; a job whose message names none of them waits as a pull request's would (`turns.rs`). A job that should never wait behind pull requests runs on labels of its own.
+  because it was cut short; a job whose message names none of them waits as a pull request's would (`turns.rs`). A job that should never wait behind pull requests runs on labels of its own. A deploy asks for `cf-deploy` or `cf-deploy-4g`: it waits only behind jobs put first, and its scale set offers
+  room before the others' once the queue read shows a deploy queued, since that read, not the job message, is what
+  the Runner knows before GitHub hands a job over.

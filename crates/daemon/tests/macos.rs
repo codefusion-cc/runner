@@ -6,6 +6,7 @@ mod support;
 use cf_budget::GIB;
 use cf_budget::Refusal as BudgetRefusal;
 use cf_daemon::MachineConfig;
+use cf_daemon::Reach;
 use cf_daemon::names::job_name;
 use cf_daemon::testing::pass;
 use cf_daemon::{Capped, Claim, EventKind, Slots};
@@ -350,7 +351,7 @@ async fn a_macos_scale_set_offers_room_by_the_macos_vcpus() {
     w.m = w.parts.machines_with(|config| config.macos = Some(settings(2)));
     let set = |id: i64| -> cf_daemon::SetKey { (support::world::REPO.to_string(), id) };
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, Some(Capped::MacOs)),
+        w.m.offer_room(&set(1), SIZE, Some(Capped::MacOs), Reach::Alone),
         1,
         "6 of 8 free"
     );
@@ -362,10 +363,14 @@ async fn a_macos_scale_set_offers_room_by_the_macos_vcpus() {
         panic!("the promise is claimed");
     };
     w.start_on(ticket).await.expect("the machine starts");
-    assert_eq!(w.m.offer_room(&set(2), SIZE, None), 1, "a Linux cf-2g of 2 fits");
+    assert_eq!(
+        w.m.offer_room(&set(2), SIZE, None, Reach::Alone),
+        1,
+        "a Linux cf-2g of 2 fits"
+    );
     w.m.withdraw_offer(&set(2));
     assert_eq!(
-        w.m.offer_room(&set(1), SIZE, Some(Capped::MacOs)),
+        w.m.offer_room(&set(1), SIZE, Some(Capped::MacOs), Reach::Alone),
         0,
         "6 more past 8"
     );

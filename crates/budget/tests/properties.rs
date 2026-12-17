@@ -6,9 +6,9 @@
 mod common;
 
 use cf_budget::{
-    Assigned, Budget, CPU_WINDOW, Charge, EvictionCause, GIB, Hold, HostFacts, HostReading, Level, Limits,
-    MIB, Millis, Mode, Now, OVERCOMMIT_WAIT, Pressure, Profile, Refusal, Settings, Size, SlotId, Thermal,
-    Usage, admit,
+    Assigned, Budget, CPU_WAIT_FRESH, CPU_WAIT_REOPEN, CPU_WINDOW, Charge, EvictionCause, GIB, HOLD_WAIT,
+    Hold, HostFacts, HostReading, Level, Limits, MIB, Millis, Mode, Now, Pressure, Profile, Refusal,
+    Settings, Size, SlotId, Thermal, Turn, Usage, admit,
 };
 use common::*;
 use proptest::prelude::*;
@@ -38,7 +38,8 @@ enum Op {
         both: bool,
     },
     Claim(Size),
-    Assign(Size),
+    /// A job GitHub assigned; one put first ([`Turn::first`]) when the flag says so.
+    Assign(Size, bool),
     Withdraw(usize),
     Confirm(usize),
     Release(usize),
@@ -152,6 +153,11 @@ fn size() -> impl Strategy<Value = Size> {
     prop::sample::select(Size::ALL.to_vec())
 }
 
+/// Any size a scale set may ask for, deploy sizes included.
+fn any_size() -> impl Strategy<Value = Size> {
+    prop::sample::select(Size::EVERY.to_vec())
+}
+
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         40 => (prop_oneof![6 => 500..5000u64, 1 => 0..9000u64], shape())
@@ -161,7 +167,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0..900_000u64).prop_map(|ms| Op::Sleep { ms }),
         1 => (1..100_000u64, any::<bool>()).prop_map(|(ms, both)| Op::Back { ms, both }),
         16 => size().prop_map(Op::Claim),
-        5 => size().prop_map(Op::Assign),
+        5 => (size(), prop::bool::weighted(0.2)).prop_map(|(size, first)| Op::Assign(size, first)),
         1 => (0..4usize).prop_map(Op::Withdraw),
         5 => (0..8usize).prop_map(Op::Confirm),
         5 => (0..8usize).prop_map(Op::Release),
@@ -186,9 +192,25 @@ fn settings() -> impl Strategy<Value = Settings> {
     })
 }
 
-/// [`settings`], and now and then a headless host that overcommits its CPUs: a job that waits holds it for
-/// `OVERCOMMIT_WAIT` at most, and one that lacks only CPUs not at all.
+/// [`settings`], and now and then a headless host that overcommits its CPUs, where one that lacks only CPUs holds it
+/// not at all; on either, a job that waits holds the host for the default `HOLD_WAIT` or for a hold the owner set,
+/// none at all among them.
 fn any_settings() -> impl Strategy<Value = Settings> {
+    let hold = prop_oneof![
+        1 => Just(None),
+        1 => prop::sample::select(vec![0u64, 1, 5, 60, 300]).prop_map(|seconds| Some(Millis::secs(seconds))),
+    ];
+    (some_settings(), hold).prop_map(|(settings, hold_wait)| {
+        settings
+            .limited(&Limits {
+                hold_wait,
+                ..Limits::default()
+            })
+            .expect("a hold within five minutes")
+    })
+}
+
+fn some_settings() -> impl Strategy<Value = Settings> {
     let overcommitting = (prop::sample::select(vec![8u64, 16, 32]), 4..16u32, 150..=200u32).prop_map(
         |(gb, cores, percent)| {
             Settings::for_headless(
@@ -282,6 +304,8 @@ struct World {
     held: Vec<Held>,
     /// Assigned jobs that wait, oldest first, with when each began to wait.
     waiting: Vec<(SlotId, Size, Millis)>,
+    /// The assigned jobs put first, waiting or not.
+    firsts: Vec<SlotId>,
     gone: Vec<SlotId>,
     swapouts: u64,
     swap_used: u64,
@@ -367,6 +391,11 @@ impl World {
                 <= self.settings.total_bytes
     }
 
+    /// How long a job that began to wait at `since` has waited, in ms.
+    fn waited(&self, since: Millis) -> u64 {
+        self.now.elapsed.0.saturating_sub(since.0)
+    }
+
     /// Whether an assigned job waits that everything else has to let go first.
     fn someone_waits(&self) -> bool {
         self.waiting
@@ -379,16 +408,19 @@ impl World {
     /// budget counts what they hold too, so it holds up at least these; one the host itself keeps out holds up
     /// nobody.
     ///
-    /// On a host that overcommits its CPUs, a job holds up those behind it only for `OVERCOMMIT_WAIT`, and only
-    /// while it lacks more than CPUs: surely so while its vCPUs fit on the CPUs beside ours, where no CPU refuses it.
+    /// On any host a job holds up those behind it only for the hold the settings give (`HOLD_WAIT` unless set). On a
+    /// host that overcommits its CPUs, only while it lacks more than CPUs: surely so while its vCPUs fit on the CPUs
+    /// beside ours, where no CPU refuses it.
     fn holds_up(&self, size: Size, since: Millis) -> bool {
         if !self.can_run(size) {
             return false;
         }
+        if self.waited(since) >= self.settings.hold_wait.0 {
+            return false;
+        }
         if self.settings.overcommits() {
             let ours: u32 = self.held.iter().map(|slot| slot.cpus).sum();
-            let young = self.now.elapsed.0.saturating_sub(since.0) < OVERCOMMIT_WAIT.0;
-            if !young || ours + self.settings.vcpus_of(size) > self.settings.away.cpus {
+            if ours + self.settings.vcpus_of(size) > self.settings.away.cpus {
                 return false;
             }
         }
@@ -412,7 +444,9 @@ impl World {
     /// Everything that must be true the moment a slot is granted. A job that was assigned without asking does
     /// not wait for its person to leave and counts against the cap and CPUs of a Mac without its person; nothing
     /// else is different for it.
-    fn check_grant(&self, size: Size, assigned: bool) -> Result<(), TestCaseError> {
+    /// One put `first` may take one machine of its size beyond the owner's counts: the cap and the CPUs bind it only
+    /// up to that machine. Nothing passes the floor.
+    fn check_grant(&self, size: Size, assigned: bool, first: bool) -> Result<(), TestCaseError> {
         prop_assert!(!self.hold, "granted under a hold");
         let reading = self.watched_calm();
         prop_assert!(
@@ -428,15 +462,24 @@ impl World {
             };
         }
         let vm = size.vm_bytes();
-        prop_assert!(self.committed() + vm <= limits.cap_bytes, "over the cap in force");
-        prop_assert!(self.committed() + vm <= self.settings.away.cap_bytes);
+        let (beyond_bytes, beyond_cpus) = if first {
+            (vm, self.settings.vcpus_of(size))
+        } else {
+            (0, 0)
+        };
+        prop_assert!(
+            self.committed() + vm <= limits.cap_bytes + beyond_bytes,
+            "over the cap in force"
+        );
+        prop_assert!(self.committed() + vm <= self.settings.away.cap_bytes + beyond_bytes);
         let cpus: u32 = self.held.iter().map(|slot| slot.cpus).sum();
         prop_assert!(
-            cpus + self.settings.vcpus_of(size) <= self.settings.booked_cpus(limits.cpus),
+            cpus + self.settings.vcpus_of(size) <= self.settings.booked_cpus(limits.cpus) + beyond_cpus,
             "CPUs overcommitted past the share the owner allows"
         );
         prop_assert!(
-            cpus + self.settings.vcpus_of(size) <= limits.cpus || reading.cpu_busy_percent.is_some(),
+            cpus + self.settings.vcpus_of(size) <= limits.cpus + beyond_cpus
+                || reading.cpu_busy_percent.is_some(),
             "past the CPUs on a host that did not say how busy it is"
         );
         let to_come: u64 = self
@@ -494,7 +537,7 @@ impl World {
                 let free = self.budget.free(self.now);
                 match self.budget.claim(self.now, *size) {
                     Ok(grant) => {
-                        self.check_grant(*size, false)?;
+                        self.check_grant(*size, false, false)?;
                         prop_assert!(!self.someone_waits(), "a claim went past a job that waits");
                         prop_assert_eq!(fits, Ok(()));
                         prop_assert!(free.of(*size) >= 1);
@@ -516,16 +559,71 @@ impl World {
                     Err(refusal) => {
                         prop_assert_eq!(fits, Err(refusal));
                         prop_assert_eq!(free.of(*size), 0, "said free, then refused: {:?}", refusal);
+                        // The jobs that hold the host: on any host, each one that waited the hold only while it
+                        // fits, to start in turn. A refusal for jobs in line comes from them, or on a
+                        // host that overcommits from one that lacks only CPUs and keeps the memory it needs.
+                        let waiting = self.budget.status(self.now).waiting;
+                        let holding: Vec<_> = waiting.iter().filter(|waiter| waiter.holds).collect();
+                        for waiter in &holding {
+                            let since = self
+                                .waiting
+                                .iter()
+                                .find(|(slot, ..)| *slot == waiter.slot)
+                                .map(|w| w.2);
+                            let first = self.firsts.contains(&waiter.slot);
+                            if since.is_some_and(|since| self.waited(since) < self.settings.hold_wait.0)
+                                || first && !self.settings.overcommits()
+                            {
+                                continue;
+                            }
+                            // Past its hold it fits, by this test's own count of the host: `why` says that only of
+                            // the first in line.
+                            if let Err(not) = self.check_grant(waiter.size, true, first) {
+                                prop_assert!(
+                                    false,
+                                    "held up past the hold by {:?}, which does not fit: {}",
+                                    waiter,
+                                    not
+                                );
+                            }
+                        }
+                        // On a host that overcommits, one that lacks only CPUs keeps the memory it needs from the
+                        // claim for the hold, and `HOLD_WAIT` at least.
+                        let keeps_memory = self.settings.overcommits()
+                            && waiting.iter().any(|waiter| {
+                                matches!(waiter.why, Some(Refusal::Cpus { .. } | Refusal::CpusBusy { .. }))
+                                    && waiter.waited < self.settings.hold_wait.max(HOLD_WAIT)
+                            });
+                        prop_assert!(
+                            !matches!(refusal, Refusal::AssignedFirst { .. })
+                                || !holding.is_empty()
+                                || keeps_memory,
+                            "held up by nobody"
+                        );
                     }
                 }
             }
-            Op::Assign(size) => {
+            Op::Assign(size, first) => {
                 let ahead = self.someone_waits();
-                match self.budget.assign(self.now, *size) {
+                let assigned = if *first {
+                    let turn = Turn {
+                        repo: "acme/hosts".into(),
+                        first: true,
+                        ..Turn::default()
+                    };
+                    self.budget.assign_in_turn(self.now, *size, turn)
+                } else {
+                    self.budget.assign(self.now, *size)
+                };
+                match assigned {
                     Assigned::Start(grant) => {
-                        prop_assert!(!ahead, "started past a job that waits");
+                        // One put first goes before every job in line.
+                        prop_assert!(!ahead || *first, "started past a job that waits");
                         prop_assert!(self.can_run(*size));
-                        self.check_grant(*size, true)?;
+                        self.check_grant(*size, true, *first)?;
+                        if *first {
+                            self.firsts.push(grant.slot);
+                        }
                         self.name_is_new(grant.slot)?;
                         prop_assert_eq!((grant.vm_bytes, grant.expires), (size.vm_bytes(), None));
                         self.held.push(Held {
@@ -540,6 +638,9 @@ impl World {
                     Assigned::Waits { slot, .. } => {
                         prop_assert!(self.can_run(*size), "waits for what can never be");
                         self.name_is_new(slot)?;
+                        if *first {
+                            self.firsts.push(slot);
+                        }
                         // A job that comes later has waited no longer, whatever a clock that went back says.
                         let since = self
                             .waiting
@@ -727,10 +828,12 @@ impl World {
             let next = self.waiting.iter().position(|(id, ..)| *id == grant.slot);
             prop_assert!(next.is_some(), "a job started that did not wait");
             let next = next.unwrap();
+            let first = self.firsts.contains(&grant.slot);
             prop_assert!(
-                self.waiting[..next]
-                    .iter()
-                    .all(|&(_, size, since)| !self.holds_up(size, since)),
+                first
+                    || self.waiting[..next]
+                        .iter()
+                        .all(|&(_, size, since)| !self.holds_up(size, since)),
                 "started past a job that holds up those behind it"
             );
             let (id, size, _) = self.waiting.remove(next);
@@ -739,7 +842,7 @@ impl World {
                 (id, size, None),
                 "not the job that waited longest"
             );
-            self.check_grant(size, true)?;
+            self.check_grant(size, true, first)?;
             self.held.push(Held {
                 id,
                 size,
@@ -773,13 +876,22 @@ impl World {
             self.waiting.len(),
             "a job that waits was lost or made up"
         );
+        // A job put first may run on one machine beyond the cap and the CPUs.
+        let beyond = self.held.iter().filter(|slot| self.firsts.contains(&slot.id));
+        let (beyond_bytes, beyond_cpus) = beyond
+            .map(|slot| (slot.size.vm_bytes(), slot.cpus))
+            .max()
+            .unwrap_or_default();
         prop_assert!(
-            self.committed() <= self.settings.away.cap_bytes,
+            self.committed() <= self.settings.away.cap_bytes + beyond_bytes,
             "more promised than the cap"
         );
-        prop_assert!(self.committed() + self.settings.away.floor_bytes <= self.settings.total_bytes);
+        // That machine is held to the floor by the reading alone, which here may show more than the host has.
         prop_assert!(
-            self.budget.cpus_committed() <= self.settings.booked_cpus(self.settings.away.cpus),
+            self.committed() - beyond_bytes + self.settings.away.floor_bytes <= self.settings.total_bytes
+        );
+        prop_assert!(
+            self.budget.cpus_committed() <= self.settings.booked_cpus(self.settings.away.cpus) + beyond_cpus,
             "more vCPUs than the CPU cap allows overcommitted"
         );
         let free = self.budget.free(self.now);
@@ -804,7 +916,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
 
     #[test]
-    fn nothing_is_promised_that_the_rules_do_not_allow(settings in any_settings(), ops in prop::collection::vec(op(), 1..400)) {
+    fn nothing_is_promised_that_the_rules_do_not_allow(settings in any_settings(), opens in any::<bool>(), ops in prop::collection::vec(op(), 1..400)) {
         let mut world = World {
             budget: Budget::new(settings.clone()).unwrap(),
             settings,
@@ -817,9 +929,16 @@ proptest! {
             swap_used: 0,
             hold: false,
             last_stop: None,
+            firsts: Vec::new(),
         };
+        // Half the runs start cold. The others open with eighty calm seconds and a claim of the smallest size: they
+        // grant at least once wherever the host runs that size, so none has to be thrown away for granting nothing.
+        let opening: Vec<Op> = (0..if opens { 20 } else { 0 })
+            .map(|_| Op::Read { after_ms: 4000, reading: fine() })
+            .chain(opens.then_some(Op::Claim(Size::G2)))
+            .collect();
         let mut granted = 0;
-        for op in &ops {
+        for op in opening.iter().chain(&ops) {
             let before = world.held.len();
             world.step(op)?;
             granted += usize::from(matches!(op, Op::Claim(_)) && world.held.len() > before);
@@ -835,7 +954,7 @@ proptest! {
         prop_assert_eq!((world.budget.committed_bytes(), world.budget.cpus_committed(), world.budget.slots()), (0, 0, 0));
         prop_assert_eq!(world.budget.waiting(), 0);
         // Not a rule, but a guard for this test: it must not pass because nothing was ever granted.
-        prop_assume!(granted > 0 || ops.len() < 150);
+        prop_assert!(granted > 0 || !opens || !world.can_run(Size::G2), "nothing was ever granted");
     }
 
     /// More memory, fewer VMs, more of them already grown or looser limits never turn a yes into a no; the other
@@ -1197,5 +1316,132 @@ proptest! {
             }
             prop_assert_eq!(budget.cpus_committed(), before + granted.map_or(0, |grant| grant.cpus));
         }
+    }
+}
+
+proptest! {
+    /// The CPU wait rule (`Settings::overcommit_wait_percent`) only ever adds a refusal of its own to what the
+    /// budget decides without it: a twin of the budget that hears no wait admits everything it admits; it refuses
+    /// for the wait only past the CPUs, on a host that overcommits, with a figure from readings of the last 30 s over
+    /// the limit, or over the reopen figure 5 points under it while it closed the host; it never admits what the
+    /// rule without that band refuses, a start past the CPUs on a figure over the limit; and wherever room, the busy
+    /// share and a wait at or under the reopen figure allow a machine, it starts. A deploy is never held to the wait:
+    /// it decides as its twin does whatever the figure. A host that books 1:1 decides as its twin does, room and all.
+    #[test]
+    fn the_wait_rule_only_refuses_past_the_cpus_on_a_fresh_wait_over_its_limit(
+        (settings, _) in overcommitting(),
+        limit in 10..=100u32,
+        busy in prop::option::of(0..=100u32),
+        steps in prop::collection::vec(
+            (
+                any_size(),
+                0..=40u64,
+                prop::collection::vec((0..16usize, 0..=12_000u32, 0..=60u64), 0..8),
+            ),
+            0..16,
+        ),
+    ) {
+        let mut settings = settings;
+        settings.overcommit_wait_percent = limit;
+        let total = settings.total_bytes;
+        let cpus = settings.away.cpus;
+        let overcommits = settings.overcommits();
+        let mut heard = Budget::new(settings.clone()).unwrap();
+        let mut deaf = Budget::new(settings.clone()).unwrap();
+        for budget in [&mut heard, &mut deaf] {
+            read_busy(budget, 0, 60, total, busy);
+        }
+        let mut at = 60;
+        let mut slots = Vec::new();
+        for (size, gap, readings) in steps {
+            if gap > 0 {
+                for budget in [&mut heard, &mut deaf] {
+                    read_busy(budget, at + 1, at + gap, total, busy);
+                }
+                at += gap;
+            }
+            for (which, share, age) in readings {
+                if let Some(&slot) = slots.get(which % slots.len().max(1)) {
+                    heard.cpu_wait(slot, Millis::secs(at.saturating_sub(age)), share).unwrap();
+                }
+            }
+            let now = secs(at);
+            let wait = heard.host_cpu_wait(now.elapsed);
+            prop_assert!(wait.is_none_or(|wait| wait <= 10_000));
+            if !overcommits {
+                prop_assert_eq!(heard.free(now), deaf.free(now));
+                prop_assert_eq!(heard.status(now).cpu_wait, None);
+            }
+            let past = heard.cpus_committed() + settings.vcpus_of(size) > cpus;
+            let reopen = limit.saturating_sub(CPU_WAIT_REOPEN);
+            if !overcommits || !past || size.is_deploy() || wait.is_none_or(|wait| wait <= reopen * 100) {
+                prop_assert_eq!(heard.fits(now, size), deaf.fits(now, size));
+            }
+            let without = deaf.fits(now, size);
+            match heard.claim(now, size) {
+                Ok(grant) => {
+                    prop_assert_eq!(without, Ok(()), "admitted what the rules without the wait refuse");
+                    prop_assert!(
+                        !(overcommits && past) || size.is_deploy() || wait.is_none_or(|wait| wait <= limit * 100),
+                        "admitted past the CPUs on a wait over the limit"
+                    );
+                    heard.confirm(grant.slot).unwrap();
+                    let twin = deaf.claim(now, size).unwrap();
+                    prop_assert_eq!(twin.slot, grant.slot);
+                    deaf.confirm(twin.slot).unwrap();
+                    slots.push(grant.slot);
+                }
+                Err(Refusal::CpusWaiting { wait: seen, limit_percent }) => {
+                    prop_assert!(overcommits && past, "refused for the wait on or under the CPUs");
+                    prop_assert!(!size.is_deploy(), "a deploy refused for the wait");
+                    prop_assert!(limit_percent == limit || limit_percent == reopen, "{} of {}", limit_percent, limit);
+                    prop_assert_eq!(Some(seen), wait, "refused on a figure no fresh reading gives");
+                    prop_assert!(seen > limit_percent * 100);
+                    prop_assert_eq!(without, Ok(()), "the wait took the place of another refusal");
+                }
+                Err(why) => {
+                    prop_assert_eq!(without, Err(why));
+                }
+            }
+            prop_assert_eq!(heard.cpus_committed(), deaf.cpus_committed());
+        }
+    }
+
+    /// Readings older than [`CPU_WAIT_FRESH`] are no word at all, whatever they say, and the figure is never more
+    /// than the most any fresh reading said.
+    #[test]
+    fn old_readings_say_nothing_and_the_figure_stays_within_the_readings(
+        machines in 1..8usize,
+        readings in prop::collection::vec((0..8usize, 0..=12_000u32, 0..=90u64), 0..32),
+    ) {
+        let mut vcpus = [None; 4];
+        vcpus[Size::G2.index()] = Some(2);
+        let settings = Settings::for_headless(HostFacts { total_bytes: 64 * GIB, cores: 16 }, 0)
+            .limited(&Limits { ci_cpus: Some(16), vcpus, cpu_overcommit_percent: Some(200), ..Limits::default() })
+            .unwrap();
+        let mut budget = Budget::new(settings).unwrap();
+        read_busy(&mut budget, 0, 60, 64 * GIB, Some(0));
+        let slots: Vec<_> = (0..machines)
+            .map(|_| {
+                let grant = budget.claim(secs(60), Size::G2).unwrap();
+                budget.confirm(grant.slot).unwrap();
+                grant.slot
+            })
+            .collect();
+        let now = 200u64;
+        let mut fresh_most = None::<u32>;
+        for (which, share, age) in readings {
+            if age <= CPU_WAIT_FRESH.0 / 1000 {
+                fresh_most = fresh_most.max(Some(share.min(10_000)));
+            }
+            budget.cpu_wait(slots[which % machines], Millis::secs(now - age), share).unwrap();
+        }
+        let figure = budget.host_cpu_wait(Millis::secs(now));
+        prop_assert!(fresh_most.is_some() || figure.is_none(), "{:?} from no fresh reading", figure);
+        if let (Some(figure), Some(most)) = (figure, fresh_most) {
+            prop_assert!(figure <= most, "{} over the most a fresh reading said, {}", figure, most);
+        }
+        let later = budget.host_cpu_wait(Millis::secs(now + CPU_WAIT_FRESH.0 / 1000 + 1));
+        prop_assert_eq!(later, None, "every reading is past 30 s by then");
     }
 }

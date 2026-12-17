@@ -1,16 +1,18 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use cf_console_client::{JobRef, LeftJob};
 use cf_ghapp::Clock;
 use cf_scaleset::{Error, JobBase, Message, Statistics};
 use time::OffsetDateTime;
 
+use crate::evidence::{Left, left_why};
 use crate::first::goes_first;
 use crate::machines::Answer;
 use crate::names::runner_name;
 use crate::roster::{JobInfo, Roster, Runner};
 use crate::traits::{
-    Capped, Claim, EventKind, Events, Hosts, JobEvent, Jobs, Registry, RunnerSpec, Slots, Ticket,
+    Capped, Claim, EventKind, Events, Hosts, JobEvent, Jobs, Reach, Registry, RunnerSpec, Slots, Ticket,
 };
 use crate::turns::turn_of;
 use cf_budget::{DEFER_LIMIT, Size, Turn};
@@ -61,6 +63,9 @@ pub struct ScalerConfig {
     pub size: Size,
     /// The kind its jobs are of when the host runs only so many of them at once ([`Capped`]); none for any other.
     pub capped: Option<Capped>,
+    /// Which hosts can run its jobs ([`Reach::of`] its labels): on a host that decides alone, only a set no headless
+    /// host serves is offered a place in line without the console naming its size.
+    pub reach: Reach,
     /// The labels whose jobs go first ([`crate::first`]): a job that asks for one of them is put first in line.
     pub first_labels: Vec<String>,
 }
@@ -257,12 +262,26 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
                 .iter_mut()
                 .find(|assigned| same_job(&assigned.job, job))
             {
-                Some(assigned) => assigned.left = None,
+                Some(assigned) => {
+                    assigned.left = None;
+                    assigned.given = now;
+                }
                 None => self.assigned_since.push(Assigned {
                     job: job.clone(),
                     since: now,
+                    given: now,
                     left: None,
                 }),
+            }
+        }
+        // A job assigned here that completes with no Actions runner left unstarted: the report names it.
+        for done in message
+            .completed
+            .iter()
+            .filter(|done| done.runner_name.is_empty())
+        {
+            if let Some(assigned) = self.pending.iter().find(|p| same_job(p, &done.job)) {
+                self.left_here(now, assigned, Some(&done.job), Left::Completed);
             }
         }
         // A job an Actions runner took, here or elsewhere, waits in no line. One taken back (a cancel with no Actions
@@ -343,7 +362,9 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             Some(stats) => {
                 // A start or an end GitHub's word did not tie to its assignment leaves no job behind for long.
                 let gone = self.pending.len().saturating_sub(stats.unstarted());
-                self.pending.drain(..gone);
+                for job in self.pending.drain(..gone).collect::<Vec<_>>() {
+                    self.left_here(now, &job, None, Left::Counted);
+                }
                 self.wanted = Some(stats.assigned());
                 self.counted_mark = Some(self.hosts.unheard_mark());
                 *self.last.lock().expect("statistics") = Some(stats);
@@ -572,10 +593,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             .roster
             .runners(&repo, set)
             .into_iter()
-            .filter(|runner| {
-                let age = now.duration_since(runner.started).unwrap_or(Duration::ZERO);
-                !(runner.busy || runner.adopted || runner.done.is_some() || age < IDLE_GRACE)
-            })
+            .filter(|runner| !runner.adopted && runner.idle_past_grace(now))
             .map(|runner| runner.name)
             .collect();
         self.hosts.retire(&repo, set, n, &idle);
@@ -588,17 +606,78 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             repo: self.config.repo.clone(),
             first: job.is_some_and(|job| goes_first(&self.config.first_labels, &job.request_labels)),
             macos: self.config.capped == Some(Capped::MacOs),
+            pool: self.config.reach.pool(),
             ..job.map(turn_of).unwrap_or_default()
         }
     }
 
     /// Gives each place in line the turn of the job it stands for now: jobs started, ended or went away since it was
-    /// taken, and the places that went were the newest, whatever job went.
+    /// taken, and the places that went were the newest, whatever job went. The report names that job with it.
     fn retune(&self) {
         let idle = self.idle();
         for (k, &ticket) in self.waiting.iter().enumerate() {
             self.slots.set_turn(ticket, self.turn_for(idle + k));
+            let job = self.pending.get(idle + k).map(|job| self.job_ref(job, None));
+            self.slots.stands_for(ticket, job);
         }
+    }
+
+    /// The job as the report names it: what `heard` (a later message of it) says, else what its assignment said.
+    fn job_ref(&self, assigned: &JobBase, heard: Option<&JobBase>) -> JobRef {
+        let base = heard.unwrap_or(assigned);
+        let repo = [base.repository(), assigned.repository()]
+            .into_iter()
+            .find(|repo| !repo.is_empty())
+            .unwrap_or_else(|| self.config.repo.clone());
+        let run = if base.workflow_run_id > 0 {
+            base.workflow_run_id
+        } else {
+            assigned.workflow_run_id
+        };
+        let name = if base.job_display_name.is_empty() {
+            &assigned.job_display_name
+        } else {
+            &base.job_display_name
+        };
+        let request = base.runner_request_id.max(assigned.runner_request_id);
+        JobRef::of_message(repo, run, name, request)
+    }
+
+    /// Tells of a job assigned here that left at `now` before an Actions runner here started it.
+    fn left_here(&self, now: SystemTime, assigned: &JobBase, heard: Option<&JobBase>, how: Left) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        // The counts name no job: the one this scaler lets go of is its oldest, which need not be the one that went.
+        let named = how != Left::Counted;
+        let given = named
+            .then(|| {
+                self.assigned_since
+                    .iter()
+                    .find(|since| same_job(&since.job, assigned))
+            })
+            .flatten()
+            .map(|since| since.given);
+        let job = if named {
+            self.job_ref(assigned, heard)
+        } else {
+            JobRef::of_message(self.config.repo.clone(), 0, "", 0)
+        };
+        let why = left_why(how, given, now);
+        tracing::info!(
+            repo = %job.repo, run = job.run_id, job = job.name.as_deref().unwrap_or_default(), %why,
+            "a job assigned here left before it started here"
+        );
+        events.left_unstarted(
+            now,
+            LeftJob {
+                job,
+                size: self.config.size.label().to_string(),
+                assigned_at: given.map(|given| crate::service::iso(crate::secs(given))),
+                left_at: crate::service::iso(crate::secs(now)),
+                why: why.to_string(),
+            },
+        );
     }
 
     /// The Actions runners of this scale set that wait for a job here.
@@ -627,7 +706,8 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
     ///
     /// A paused machine, or one that waits for its machines to end, offers only what runs and what it promised: GitHub
     /// takes a job in line back after five minutes and then hands it to a machine that runs it. A job in line past
-    /// [`PLACE_LIMIT`] gets no room either, nor does any new job while it waits.
+    /// [`PLACE_LIMIT`] gets no room either, nor does any new job while it waits; while room is made again for its size,
+    /// one such job still counts.
     pub fn capacity(&self) -> usize {
         let held = self.active() + self.promised.len();
         let set = (self.config.repo.clone(), self.config.scale_set_id);
@@ -647,12 +727,13 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             self.slots.withdraw_offer(&set);
             (0, Room::None)
         } else {
-            let open = self.slots.offer_room(&set, size, self.config.capped);
-            let room = if self.slots.offers_place(size) {
+            let reach = self.config.reach;
+            let open = self.slots.offer_room(&set, size, self.config.capped, reach);
+            let room = if self.slots.offers_place(size, reach) {
                 Room::None
             } else if open > 0 {
                 Room::Offered
-            } else if self.slots.open_slots(size) > 0 {
+            } else if self.slots.open_slots(size, reach) > 0 {
                 Room::Elsewhere
             } else {
                 Room::None
@@ -663,18 +744,28 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
         held + self.waiting.len() - overdue + open
     }
 
-    /// How many of the jobs the places in line stand for were first assigned here [`PLACE_LIMIT`] ago or more.
+    /// How many of the jobs the places in line stand for were first assigned here [`PLACE_LIMIT`] ago or more: one
+    /// fewer while room is made again for the size, which comes only after its jobs were passed that long. That room
+    /// is for one job; the others are GitHub's to run elsewhere.
     fn overdue(&self) -> usize {
+        if self.waiting.is_empty() {
+            return 0;
+        }
         let now = self.clock.now();
         let stood_for = self.pending.iter().skip(self.idle()).take(self.waiting.len());
-        stood_for
+        let overdue = stood_for
             .filter(|job| {
                 self.assigned_since.iter().any(|assigned| {
                     same_job(&assigned.job, job)
                         && now.duration_since(assigned.since).unwrap_or(Duration::ZERO) >= PLACE_LIMIT
                 })
             })
-            .count()
+            .count();
+        if self.slots.makes_room_again(self.config.size) {
+            overdue.saturating_sub(1)
+        } else {
+            overdue
+        }
     }
 }
 
@@ -818,6 +909,8 @@ struct Assigned {
     job: JobBase,
     /// When it was first assigned here.
     since: SystemTime,
+    /// When it was last assigned here.
+    given: SystemTime,
     /// When GitHub took it back, while it is away.
     left: Option<SystemTime>,
 }

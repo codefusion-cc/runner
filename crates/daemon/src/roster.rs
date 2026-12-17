@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use crate::scaler::IDLE_GRACE;
 use crate::traits::Ticket;
 
 /// What an Actions runner works on.
@@ -69,6 +70,12 @@ impl Runner {
     /// Whether it waits for a job: it took none, and its machine is not going away.
     pub fn waits(&self) -> bool {
         !self.busy && self.done.is_none()
+    }
+
+    /// Whether it still waits for a job [`IDLE_GRACE`] or more after it started, at `now`: a job GitHub handed its
+    /// scale set for it has had the time to reach it, so it waits for none. Only such a one is retired.
+    pub fn idle_past_grace(&self, now: SystemTime) -> bool {
+        self.waits() && now.duration_since(self.started).unwrap_or(Duration::ZERO) >= IDLE_GRACE
     }
 }
 

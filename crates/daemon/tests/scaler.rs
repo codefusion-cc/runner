@@ -3,6 +3,7 @@
 
 mod support;
 
+use cf_daemon::Reach;
 use std::time::Duration;
 
 use cf_daemon::testing::{pass, settings_for};
@@ -1586,9 +1587,8 @@ async fn on_a_host_that_overcommits_a_job_in_line_past_two_minutes_keeps_its_pla
     assert_eq!(h.machines.snapshot().waiting, 1, "the second waits for cores");
     assert_eq!(capacity, 2, "the running job and the one in line");
     // Two minutes pass for GitHub's side and for the host's budget alike.
-    h.clock
-        .advance(Duration::from_millis(cf_budget::OVERCOMMIT_WAIT.0));
-    pass(&h.machines, cf_budget::OVERCOMMIT_WAIT.0 / 1000);
+    h.clock.advance(Duration::from_millis(cf_budget::HOLD_WAIT.0));
+    pass(&h.machines, cf_budget::HOLD_WAIT.0 / 1000);
     assert_eq!(h.machines.snapshot().waiting, 1, "2 min: it still waits here");
     assert_eq!(
         h.scaler.scale(None).await.unwrap(),
@@ -1602,4 +1602,468 @@ async fn on_a_host_that_overcommits_a_job_in_line_past_two_minutes_keeps_its_pla
     h.scaler.scale(None).await.unwrap();
     assert_eq!(h.machines.snapshot().waiting, 0, "the CPUs freed: it starts here");
     assert_eq!(h.hosts.started().len(), 2);
+}
+
+/// A Mac of two cf-2g machines, one running, and a cf-4g job that waits for the memory ours hold beside it: one whose
+/// scale set no message ever tells of again, so nothing withdraws its place.
+async fn a_cf4g_in_line_beside_one_running() -> (Harness, Ticket) {
+    let mut h = harness(2).await;
+    let first = pull_job(REPO, 1);
+    h.scaler
+        .scale(Some(&assigned(vec![first.clone()], 1)))
+        .await
+        .unwrap();
+    let runner = newest(&h);
+    h.hosts.boot_all();
+    h.scaler.scale(Some(&started(&runner, first))).await.unwrap();
+    let Claim::Waits { ticket, why } = h.machines.claim(cf_budget::Size::G4, None) else {
+        panic!("the cf-4g job got a machine");
+    };
+    assert_eq!(why, "full");
+    (h, ticket)
+}
+
+// added: on a host at 100%, a job in line holds it for two minutes: the scale sets of other sizes offer no room until
+// then, and room for one more at two minutes, while the job keeps its place.
+#[tokio::test]
+async fn a_job_in_line_closes_a_full_host_to_other_offers_for_two_minutes_and_no_longer() {
+    let (mut h, cf4g) = a_cf4g_in_line_beside_one_running().await;
+    let room = h.scaler.room_handle();
+    assert_eq!(h.scaler.scale(None).await.unwrap(), 1, "the running job only");
+    assert_eq!(*room.lock().unwrap(), Room::None);
+    h.clock.advance(Duration::from_secs(119));
+    pass(&h.machines, 119);
+    assert_eq!(h.scaler.scale(None).await.unwrap(), 1, "1 min 59 s");
+    assert_eq!(*room.lock().unwrap(), Room::None);
+    h.clock.advance(Duration::from_secs(1));
+    pass(&h.machines, 1);
+    assert_eq!(
+        h.scaler.scale(None).await.unwrap(),
+        2,
+        "2 min: the running job and room for one more cf-2g"
+    );
+    assert_eq!(*room.lock().unwrap(), Room::Offered);
+    let line = h.machines.snapshot().line;
+    assert_eq!(
+        line.iter().map(|job| (job.size, job.holds)).collect::<Vec<_>>(),
+        [(cf_budget::Size::G4, false)],
+        "it keeps its place and holds the host no more"
+    );
+    h.machines.withdraw(cf4g);
+}
+
+// added: a place whose job GitHub took back stays in line until the service's counts drop, which a take-back that
+// comes without new counts does not do; the place held the host for as long. Now it holds it two minutes at most.
+#[tokio::test]
+async fn a_place_whose_job_was_taken_back_without_new_counts_holds_the_host_two_minutes_at_most() {
+    let (mut h, _running) = busy_mac().await;
+    let waits = pull_job(REPO, 2);
+    h.scaler
+        .scale(Some(&assigned(vec![waits.clone()], 2)))
+        .await
+        .unwrap();
+    assert_eq!(h.machines.snapshot().waiting, 1);
+    let taken_back = Message {
+        completed: vec![completed("", "canceled", waits)],
+        ..Message::default()
+    };
+    h.scaler.scale(Some(&taken_back)).await.unwrap();
+    h.clock.advance(Duration::from_secs(119));
+    pass(&h.machines, 119);
+    h.scaler.scale(None).await.unwrap();
+    let holds = |h: &Harness| {
+        h.machines
+            .snapshot()
+            .line
+            .iter()
+            .map(|job| job.holds)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(holds(&h), [true], "1 min 59 s: the place outlived its job");
+    h.clock.advance(Duration::from_secs(1));
+    pass(&h.machines, 1);
+    h.scaler.scale(None).await.unwrap();
+    assert_eq!(holds(&h), [false], "2 min");
+    // Past the place limit it is still there: only new counts take it away.
+    h.clock.advance(cf_daemon::PLACE_LIMIT);
+    pass(&h.machines, cf_daemon::PLACE_LIMIT.as_secs());
+    h.scaler.scale(None).await.unwrap();
+    assert_eq!(holds(&h), [false]);
+    h.scaler.scale(Some(&stats(1))).await.unwrap();
+    assert_eq!(h.machines.snapshot().waiting, 0, "new counts give the place back");
+}
+
+/// How long the cf-2g jobs of [`a_cf6g_passed_by_cf2g_jobs`] run.
+const LOAD_JOB_S: u64 = 10 * 60;
+
+/// What a cf-6g's scale set offered GitHub at one poll while room was made again for it.
+#[derive(Debug)]
+struct Offer {
+    second: u64,
+    offered: usize,
+}
+
+/// The mini under a steady cf-2g load of another scale set, three 10-minute jobs a third apart, and a cf-6g job its
+/// own scale set is assigned once the load is steady: smaller jobs pass it until room is made again, past
+/// [`cf_daemon::PLACE_LIMIT`]. The scale set polls every 5 s. With `take_back`, GitHub takes the job back after 5
+/// minutes in line, and hands it here again at the first poll that offers room for it. Says what each poll offered
+/// while room was made again, and after how many seconds the cf-6g's machine started.
+async fn a_cf6g_passed_by_cf2g_jobs(take_back: bool) -> (Vec<Offer>, Option<u64>) {
+    let h = harness_on(support::world::mini(), Options::default()).await;
+    let mut cf6g = h.scaler_of_size(cf_budget::Size::G6);
+    let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
+    let load = support::world::Load::thirds(cf_budget::Size::G2, LOAD_JOB_S);
+    let mut steady = support::world::Steady::start(&mut w, &load, true).await;
+    let job = pull_job(REPO, 2);
+    let capacity = cf6g.scale(Some(&assigned(vec![job.clone()], 1))).await.unwrap();
+    assert_eq!(capacity, 1, "its place in line");
+    assert_eq!(h.machines.snapshot().waiting, 1, "a full host: it waits");
+    let (mut came, mut away) = (0, false);
+    let mut offers = Vec::new();
+    for second in 1..=3 * LOAD_JOB_S {
+        steady.pass(&w, 1);
+        if second % 5 == 0 {
+            if take_back && !away && second - came >= 300 {
+                let taken_back = Message {
+                    completed: vec![completed("", "canceled", job.clone())],
+                    statistics: counts(0),
+                    ..Message::default()
+                };
+                cf6g.scale(Some(&taken_back)).await.unwrap();
+                away = true;
+            }
+            let offered = cf6g.scale(None).await.unwrap();
+            if !h.hosts.started().is_empty() {
+                return (offers, Some(second));
+            }
+            if h.machines.makes_room_again(cf_budget::Size::G6) {
+                offers.push(Offer { second, offered });
+            }
+            if away && offered > 0 {
+                cf6g.scale(Some(&assigned(vec![job.clone()], 1))).await.unwrap();
+                (came, away) = (second, false);
+            }
+        }
+        steady.settle(&mut w).await;
+    }
+    (offers, None)
+}
+
+/// What the polls offered while room was made again: the job's place, no less and no more. The room made is for it,
+/// so a slot of the size that opens is its, not one more to offer.
+fn offered_its_place_and_no_more(offers: &[Offer]) {
+    assert!(!offers.is_empty(), "room was never made again");
+    for offer in offers {
+        assert_eq!(offer.offered, 1, "{offer:?}");
+    }
+}
+
+// added: a cf-6g that smaller jobs pass is past the place limit by the time room is made again for it; its scale set
+// still offers GitHub its place while that room is made, and it starts within the bound.
+#[tokio::test]
+async fn a_cf6g_passed_past_the_place_limit_keeps_its_offer_while_room_is_made_again() {
+    let (offers, started) = a_cf6g_passed_by_cf2g_jobs(false).await;
+    offered_its_place_and_no_more(&offers);
+    let after = started.expect("the cf-6g job never started");
+    assert_eq!(
+        offers.last().map(|offer| offer.second),
+        Some(after - 5),
+        "offered at every poll of the room until it started"
+    );
+    assert!(
+        after <= support::world::passed_bound(LOAD_JOB_S),
+        "the cf-6g job waited {after} s"
+    );
+}
+
+// added: the same with GitHub taking the job back every 5 minutes: handed here again at the next poll that offers
+// room for it, it starts within the bound.
+#[tokio::test]
+async fn a_cf6g_taken_back_past_the_place_limit_is_offered_room_again_and_starts() {
+    let (offers, started) = a_cf6g_passed_by_cf2g_jobs(true).await;
+    offered_its_place_and_no_more(&offers);
+    let after = started.unwrap_or_else(|| panic!("the cf-6g job never started: {offers:?}"));
+    assert!(
+        after <= support::world::passed_bound(LOAD_JOB_S),
+        "the cf-6g job waited {after} s"
+    );
+}
+
+/// What a cf-6g scale set with `places` jobs in line offers GitHub on the mini beside a cf-4g, whose job holds the
+/// memory a cf-6g needs: at 9:59, at 10:00 when they are past the place limit, at 11:59, at 12:00 when room is made again for the
+/// size, at 41:59, and at 42:00 when that room ends.
+async fn offers_past_the_place_limit(places: i64) -> Vec<usize> {
+    let h = harness_on(support::world::mini(), Options::default()).await;
+    let mut cf6g = h.scaler_of_size(cf_budget::Size::G6);
+    let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
+    let runner = w.running_sized(cf_budget::Size::G4).await;
+    let job = cf_daemon::names::job_name(&runner);
+    w.parts.vms.usage(job, support::world::MINI_PEAK, 0);
+    w.parts.vms.resident(job, Some(support::world::MINI_HELD));
+    h.machines
+        .with_host(|host| host.set(|r| r.available_bytes = 5 * cf_budget::GIB));
+    pass(&h.machines, 1);
+    let jobs = (0..places).map(|i| pull_job(REPO, 2 + i)).collect();
+    let capacity = cf6g.scale(Some(&assigned(jobs, places))).await.unwrap();
+    assert_eq!(capacity, places as usize, "their places in line");
+    let mut offers = Vec::new();
+    let mut at = 0;
+    for second in [599, 600, 719, 720, 2519, 2520] {
+        h.clock.advance(Duration::from_secs(second - at));
+        pass(&h.machines, second - at);
+        at = second;
+        offers.push(cf6g.scale(None).await.unwrap());
+        let making = h.machines.makes_room_again(cf_budget::Size::G6);
+        assert_eq!(
+            making,
+            (720..2520).contains(&second),
+            "room made again at {second} s"
+        );
+        if making {
+            assert_eq!(
+                h.machines.open_slots(cf_budget::Size::G6, Reach::Alone),
+                0,
+                "no cf-6g fits at {second} s"
+            );
+        }
+    }
+    assert!(h.hosts.started().is_empty());
+    offers
+}
+
+// added: the place is spared only while room is made again. A cf-6g that never fits beside a cf-4g on the mini is past
+// the place limit at 10:00 and offered nothing, as on main; room is made again at 12:00 and its place is offered for
+// the 30 minutes of it; at 42:00 that room ends and the place is past the limit again.
+#[tokio::test]
+async fn a_place_past_the_place_limit_is_offered_only_while_room_is_made_again_for_its_size() {
+    assert_eq!(offers_past_the_place_limit(1).await, [1, 0, 0, 1, 1, 0]);
+}
+
+// added: of two places of the size past the place limit, only one is spared while room is made again: the room is
+// for one job, and the other is GitHub's to run elsewhere.
+#[tokio::test]
+async fn of_two_places_past_the_place_limit_one_is_offered_while_room_is_made_again() {
+    assert_eq!(offers_past_the_place_limit(2).await, [2, 0, 0, 1, 1, 0]);
+}
+
+// --- what the report says of assigned jobs: which job waits in line, and those that left before they started ------
+
+/// What the report would carry now of the jobs that left this host unstarted.
+fn left_jobs(h: &Harness) -> Vec<cf_console_client::LeftJob> {
+    use cf_ghapp::Clock as _;
+    h.machines.evidence().left_jobs(h.clock.now())
+}
+
+fn iso_now(h: &Harness) -> String {
+    use cf_ghapp::Clock as _;
+    let secs = h
+        .clock
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    cf_daemon::iso(i64::try_from(secs).unwrap())
+}
+
+/// GitHub's word that a job ended with no Actions runner, as its end names it: with its request ID.
+fn ended_unstarted(job: &JobBase, request: i64, assigned_now: i64) -> Message {
+    let mut named = job.clone();
+    named.runner_request_id = request;
+    Message {
+        completed: vec![completed("", "canceled", named)],
+        statistics: counts(assigned_now),
+        ..Message::default()
+    }
+}
+
+#[tokio::test]
+async fn a_job_in_line_is_named_and_one_github_takes_back_is_reported_as_left_with_its_times() {
+    let (mut h, running) = busy_mac().await;
+    let waits = pull_job(REPO, 2);
+    h.scaler
+        .scale(Some(&assigned(vec![waits.clone()], 2)))
+        .await
+        .unwrap();
+    let given = iso_now(&h);
+    let line = h.machines.snapshot().line;
+    assert_eq!(line.len(), 1);
+    assert_eq!(
+        line[0].job,
+        Some(cf_console_client::JobRef {
+            repo: REPO.into(),
+            job_id: None,
+            run_id: Some(2),
+            name: Some("check".into()),
+            request_id: None,
+        }),
+        "the place in line names the job it stands for, as the assignment named it"
+    );
+    // GitHub takes it back five minutes later: a cancel with no Actions runner.
+    h.clock.advance(Duration::from_secs(5 * 60));
+    h.scaler
+        .scale(Some(&ended_unstarted(&waits, 42, 1)))
+        .await
+        .unwrap();
+    let left = left_jobs(&h);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(
+        left[0],
+        cf_console_client::LeftJob {
+            job: cf_console_client::JobRef {
+                repo: REPO.into(),
+                job_id: None,
+                run_id: Some(2),
+                name: Some("check".into()),
+                request_id: Some(42),
+            },
+            size: "cf-2g".into(),
+            assigned_at: Some(given),
+            left_at: iso_now(&h),
+            why: "taken-back".into(),
+        }
+    );
+    assert!(h.machines.snapshot().line.is_empty(), "it waits no more");
+    // The job that started here and completes is no job that left unstarted, nor is a redelivered end.
+    h.scaler
+        .scale(Some(&Message {
+            completed: vec![completed(&running, "succeeded", pull_job(REPO, 1))],
+            ..Message::default()
+        }))
+        .await
+        .unwrap();
+    h.scaler
+        .scale(Some(&ended_unstarted(&waits, 42, 0)))
+        .await
+        .unwrap();
+    assert_eq!(left_jobs(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancel_sooner_reads_as_a_cancel_and_a_job_the_counts_drop_as_unknown() {
+    let (mut h, _running) = busy_mac().await;
+    let cancelled = pull_job(REPO, 2);
+    let dropped = pull_job(REPO, 3);
+    h.scaler
+        .scale(Some(&assigned(vec![cancelled.clone(), dropped.clone()], 3)))
+        .await
+        .unwrap();
+    h.clock.advance(Duration::from_secs(4 * 60 - 1));
+    h.scaler
+        .scale(Some(&ended_unstarted(&cancelled, 0, 2)))
+        .await
+        .unwrap();
+    // The counts say one job fewer, and no message named it.
+    h.clock.advance(Duration::from_secs(1));
+    let counted = Message::initial(Statistics {
+        total_assigned_jobs: 1,
+        total_running_jobs: 1,
+        ..Statistics::default()
+    });
+    h.scaler.scale(Some(&counted)).await.unwrap();
+    let left = left_jobs(&h);
+    let seen: Vec<(Option<i64>, &str, Option<i64>)> = left
+        .iter()
+        .map(|left| (left.job.run_id, left.why.as_str(), left.job.request_id))
+        .collect();
+    // The counts name no job, so the report names none: the scaler lets go of its oldest, which may not be the one.
+    assert_eq!(seen, [(Some(2), "cancelled", None), (None, "unknown", None)]);
+    assert_eq!(
+        left[1].job,
+        cf_console_client::JobRef::of_message(REPO.to_string(), 0, "", 0)
+    );
+    assert_eq!(left[1].job.name, None);
+    assert!(left[0].assigned_at.is_some());
+    assert_eq!(left[1].assigned_at, None);
+}
+
+#[tokio::test]
+async fn a_job_assigned_and_started_here_never_reads_as_left() {
+    let (mut h, running) = busy_mac().await;
+    h.clock.advance(Duration::from_secs(10 * 60));
+    h.scaler
+        .scale(Some(&Message {
+            completed: vec![completed(&running, "succeeded", pull_job(REPO, 1))],
+            statistics: counts(0),
+            ..Message::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(left_jobs(&h), []);
+}
+
+/// The mini with a cf-4g machine of 2 vCPUs of another scale set running, holding 4109 MiB, and a cf-6g scale set of
+/// `reach` that polls every 5 s for 15 minutes. Its first poll finds room, GitHub assigns it its job, and the Mac's
+/// other programs take the memory before the job starts; GitHub takes the job back a minute later. Says what each
+/// poll offered after that, and whether the host held the other sizes back for the job while it was here and after.
+async fn a_cf6g_job_taken_back(reach: Reach) -> (Vec<usize>, bool, bool) {
+    let mut settings = support::world::mini();
+    settings.vcpus[cf_budget::Size::G4.index()] = 2;
+    let h = harness_on(settings, Options::default()).await;
+    let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
+    let runner = w.running_sized(cf_budget::Size::G4).await;
+    w.parts
+        .vms
+        .usage(cf_daemon::names::job_name(&runner), support::world::MINI_PEAK, 0);
+    w.parts.vms.resident(
+        cf_daemon::names::job_name(&runner),
+        Some(support::world::MINI_HELD),
+    );
+    h.machines
+        .with_host(|host| host.set(|r| r.available_bytes = 14 * cf_budget::GIB));
+    cf_daemon::testing::pass(&h.machines, 1);
+    let mut cf6g = h.scaler_reaching(cf_budget::Size::G6, reach);
+    assert_eq!(cf6g.scale(None).await.unwrap(), 1, "a cf-6g fits");
+    h.machines
+        .with_host(|host| host.set(|r| r.available_bytes = 5 * cf_budget::GIB));
+    cf_daemon::testing::pass(&h.machines, 1);
+    let job = pull_job(REPO, 2);
+    assert_eq!(
+        cf6g.scale(Some(&assigned(vec![job.clone()], 1))).await.unwrap(),
+        1,
+        "its place"
+    );
+    assert_eq!(h.machines.snapshot().waiting, 1, "it waits for memory");
+    let making = |h: &Harness| h.machines.snapshot().room(cf_budget::Size::G2).why == Some("making-room");
+    let (mut offers, mut held_here, mut held_after) = (Vec::new(), true, false);
+    for second in 1..=15 * 60 {
+        h.clock.advance(Duration::from_secs(1));
+        cf_daemon::testing::pass(&h.machines, 1);
+        if second < 60 {
+            held_here &= making(&h);
+        } else if second == 60 {
+            let taken_back = Message {
+                completed: vec![completed("", "canceled", job.clone())],
+                statistics: counts(0),
+                ..Message::default()
+            };
+            cf6g.scale(Some(&taken_back)).await.unwrap();
+        } else {
+            held_after |= making(&h);
+        }
+        if second > 60 && second % 5 == 0 {
+            offers.push(cf6g.scale(None).await.unwrap());
+        }
+    }
+    (offers, held_here, held_after)
+}
+
+// A Mac offers a place in line, and keeps room for a job GitHub took back, only to a scale set no headless host
+// serves (`ScalerConfig::reach`): the scaler carries the set's reach to its polls and to its jobs' places.
+#[tokio::test]
+async fn on_a_mac_room_for_a_job_taken_back_and_its_place_are_kept_only_for_a_set_no_headless_host_serves() {
+    let (offers, held_here, held_after) = a_cf6g_job_taken_back(Reach::Pool).await;
+    assert!(held_here, "room is made while the job is here");
+    assert!(!held_after, "room kept for a pool job GitHub took back");
+    assert!(
+        offers.iter().all(|offered| *offered == 0),
+        "a pool set's place: {offers:?}"
+    );
+
+    let (offers, held_here, held_after) = a_cf6g_job_taken_back(Reach::Alone).await;
+    assert!(held_here && held_after);
+    assert_eq!(
+        offers.first(),
+        Some(&1),
+        "its place while GitHub has the job back"
+    );
 }

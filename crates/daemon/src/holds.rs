@@ -105,6 +105,12 @@ pub struct LocalStatus {
     /// before the start, while GitHub's rate limit is used up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
+    /// The jobs GitHub assigned that wait in line for room, first in line first. Left out while none waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line: Vec<StatusWaiting>,
+    /// The machines kept for deploy jobs, one entry a deploy label that keeps any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_for_deploys: Vec<StatusKept>,
 }
 
 impl LocalStatus {
@@ -135,6 +141,34 @@ pub struct StatusSize {
     pub size: String,
     /// How many more fit now; none for a size the host never runs.
     pub free: Option<u32>,
+    /// Why none fits, in the budget's word, while none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// The machines of one deploy label kept for deploy jobs, in [`LocalStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusKept {
+    /// The deploy label.
+    pub size: String,
+    /// How many are kept.
+    pub kept: u32,
+    /// How many of them no deploy job holds now.
+    pub free: u32,
+}
+
+/// One job in line in [`LocalStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusWaiting {
+    /// Its size's label.
+    pub size: String,
+    /// When it began to wait, RFC 3339.
+    pub since: String,
+    /// What keeps it out, in the budget's word; none when it starts at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacks: Option<String>,
+    /// Whether no machine of any size starts past it.
+    pub holds: bool,
 }
 
 /// A moment as the holds and the status write it: RFC 3339, UTC, to the millisecond.
