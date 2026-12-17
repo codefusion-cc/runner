@@ -170,6 +170,7 @@ dependencies = [
 name = "cf-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cf-budget",
  "cf-console-client",
  "cf-fake-console",
@@ -182,6 +183,7 @@ dependencies = [
  "cf-lifecycle",
  "cf-scaleset",
  "cf-secret",
+ "cf-test-program",
  "cf-trusted",
  "cf-vmhost",
  "cf-vmm",
@@ -364,7 +366,9 @@ dependencies = [
 name = "cf-secret"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -381,6 +385,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-test-program"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "cf-trusted"
 version = "0.1.0"
 dependencies = [
@@ -393,6 +404,7 @@ dependencies = [
 name = "cf-vmhost"
 version = "0.1.0"
 dependencies = [
+ "cf-clock",
  "cf-guest-proto",
  "cf-image",
  "cf-nft",
@@ -427,6 +439,8 @@ dependencies = [
  "cf-netlink",
  "cf-nft",
  "cf-secret",
+ "cf-supervisor",
+ "cf-test-program",
  "cf-vmhost",
  "cf-vmm",
  "libc",
@@ -498,6 +512,7 @@ dependencies = [
  "cf-image",
  "cf-scaleset",
  "cf-secret",
+ "cf-test-program",
  "cf-trusted",
  "cf-vmhost",
  "cf-vmm",
@@ -1784,9 +1799,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2410,6 +2425,7 @@ dependencies = [
  "cf-image",
  "cf-scaleset",
  "cf-secret",
+ "cf-test-program",
  "cf-vmm-ch",
  "ed25519-dalek",
  "flate2",

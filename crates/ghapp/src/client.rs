@@ -12,6 +12,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::calls::Group;
 use crate::error::{Error, RateBudget};
 use crate::http::{Http, Response, rate_budget};
 use crate::rest::{Installed, MAX_PAGES, Rest, decode};
@@ -405,19 +406,19 @@ impl GitHubApp {
     /// A call authenticated with an installation token; a 401 drops the token and tries once with a new one.
     async fn as_installation(
         &self,
-        installation: i64,
+        (installation, group): (i64, Group),
         repo: Option<&str>,
         method: Method,
         path: &str,
     ) -> Result<Response, Error> {
-        self.as_installation_with(installation, repo, method, path, None)
+        self.as_installation_with((installation, group), repo, method, path, None)
             .await
     }
 
     /// [`Self::as_installation`] with `If-None-Match`.
     async fn as_installation_with(
         &self,
-        installation: i64,
+        (installation, group): (i64, Group),
         repo: Option<&str>,
         method: Method,
         path: &str,
@@ -433,6 +434,7 @@ impl GitHubApp {
                     installation,
                     repo,
                 },
+                group,
                 method,
                 path,
                 etag,
@@ -448,7 +450,7 @@ impl GitHubApp {
     /// read for ever.
     async fn pages(
         &self,
-        installation: i64,
+        installation: (i64, Group),
         repo: Option<&str>,
         first: &str,
         (from, read): (&str, usize),
@@ -508,7 +510,7 @@ impl GitHubApp {
         }
         let path = format!("/repos/{repo}/actions/runners/{runner_id}");
         match self
-            .as_installation(installation, Some(repo), Method::GET, &path)
+            .as_installation((installation, Group::Runners), Some(repo), Method::GET, &path)
             .await
         {
             Ok(response) => Ok(Some(decode::<RunnerState>("Actions runner", &response)?.busy)),
@@ -525,7 +527,10 @@ impl GitHubApp {
         }
         let mut all = vec![];
         let first = "/installation/repositories?per_page=100";
-        for page in self.pages(installation, None, first, (first, 0)).await? {
+        for page in self
+            .pages((installation, Group::Repositories), None, first, (first, 0))
+            .await?
+        {
             all.extend(decode::<Page>("repositories", &page)?.repositories);
         }
         Ok(all)
@@ -558,9 +563,13 @@ impl GitHubApp {
             .unwrap_or_default();
         let path = format!("/repos/{repo}/contents/.github/workflows");
         let (tag, entries) = match self
-            .read_if(installation, repo, &path, known.listing.as_ref(), |listing| {
-                decode::<Vec<Entry>>("workflow listing", listing)
-            })
+            .read_if(
+                (installation, Group::Workflows),
+                repo,
+                &path,
+                known.listing.as_ref(),
+                |listing| decode::<Vec<Entry>>("workflow listing", listing),
+            )
             .await
         {
             Ok(read) => read,
@@ -582,7 +591,7 @@ impl GitHubApp {
                 None => {
                     let response = self
                         .as_installation(
-                            installation,
+                            (installation, Group::Workflows),
                             Some(repo),
                             Method::GET,
                             &format!("/repos/{repo}/git/blobs/{}", e.sha),
@@ -671,12 +680,18 @@ impl GitHubApp {
         let key = (repo.to_string(), path.to_string());
         let known = self.inner.variables.lock().expect("variables").get(&key).cloned();
         let (tag, first) = self
-            .read_if(installation, repo, path, known.as_ref(), |response| {
-                Ok(VariablesPage {
-                    variables: read(response)?,
-                    next: self.inner.rest.next_page(response),
-                })
-            })
+            .read_if(
+                (installation, Group::Variables),
+                repo,
+                path,
+                known.as_ref(),
+                |response| {
+                    Ok(VariablesPage {
+                        variables: read(response)?,
+                        next: self.inner.rest.next_page(response),
+                    })
+                },
+            )
             .await?;
         let mut all = first.variables.clone();
         let cache = |kept: Option<Tagged<VariablesPage>>| {
@@ -689,7 +704,10 @@ impl GitHubApp {
         match first.next.clone() {
             Some(next) => {
                 cache(None);
-                for page in self.pages(installation, Some(repo), path, (&next, 1)).await? {
+                for page in self
+                    .pages((installation, Group::Variables), Some(repo), path, (&next, 1))
+                    .await?
+                {
                     all.extend(read(&page)?);
                 }
             }
@@ -814,9 +832,13 @@ impl GitHubApp {
         path: &str,
         last: &QueueCache,
     ) -> Result<Tagged<Listing>, Error> {
-        self.read_if(installation, repo, path, last.listings.get(path), |response| {
-            read_runs(repo, response)
-        })
+        self.read_if(
+            (installation, Group::Queue),
+            repo,
+            path,
+            last.listings.get(path),
+            |response| read_runs(repo, response),
+        )
         .await
     }
 
@@ -824,7 +846,7 @@ impl GitHubApp {
     /// none), or `known` when GitHub says it is unchanged since. An error changes nothing the caller keeps.
     async fn read_if<T>(
         &self,
-        installation: i64,
+        installation: (i64, Group),
         repo: &str,
         path: &str,
         known: Option<&Tagged<T>>,
@@ -856,7 +878,10 @@ impl GitHubApp {
             .as_ref()
             .map(|k| k.etag.as_str())
             .filter(|tag| !tag.is_empty());
-        let (etag, read) = match self.get_if(installation, repo, &path, etag).await? {
+        let (etag, read) = match self
+            .get_if((installation, Group::Queue), repo, &path, etag)
+            .await?
+        {
             Some(response) => (etag_of(&response), Arc::new(read_jobs(run, &response)?)),
             None => {
                 let known = known.expect("a 304 answers a known ETag");
@@ -873,7 +898,7 @@ impl GitHubApp {
     /// A GET as an installation that names the ETag of the answer known: `None` when GitHub says it is unchanged.
     async fn get_if(
         &self,
-        installation: i64,
+        installation: (i64, Group),
         repo: &str,
         path: &str,
         etag: Option<&str>,

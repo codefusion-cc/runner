@@ -26,7 +26,8 @@ fn escape(text: &str) -> String {
 /// policy got no CPU for 150 seconds). `KeepAlive` starts the Runner again when it ends, whatever the reason; the
 /// machines that stand are found again by the one that starts. `ThrottleInterval` keeps a Runner that cannot
 /// start (no image, no key) to two tries and two log lines a minute; one that ran longer starts again at once.
-/// `ExitTimeOut` gives it the time to close its sessions at GitHub before launchd ends it for good.
+/// `ExitTimeOut` gives it the time to close its sessions at GitHub before launchd ends it for good. No process of the
+/// agent may dump core, soft limit and hard: a dump would put the secrets the Runner holds on disk.
 pub fn plist(program: &Path, config: &Path, state_dir: &Path, log: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -54,6 +55,16 @@ pub fn plist(program: &Path, config: &Path, state_dir: &Path, log: &Path) -> Str
 	<integer>60</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>Core</key>
+		<integer>0</integer>
+	</dict>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>Core</key>
+		<integer>0</integer>
+	</dict>
 	<key>StandardOutPath</key>
 	<string>{log}</string>
 	<key>StandardErrorPath</key>
@@ -253,6 +264,39 @@ mod tests {
         // Nothing that lowers the priority of the Runner or of the vm-hosts it starts.
         for key in ["Nice", "LowPriorityIO", "LowPriorityBackgroundIO", "Background"] {
             assert!(!text.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn no_process_of_the_runner_may_dump_core() {
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("agent.plist");
+        std::fs::write(
+            &path,
+            plist(
+                Path::new("/p"),
+                Path::new("/c"),
+                Path::new("/s"),
+                Path::new("/s/l"),
+            ),
+        )
+        .expect("list");
+        // As launchd reads it: the soft limit and the hard one, so that no process of the agent can raise it.
+        for limits in ["SoftResourceLimits", "HardResourceLimits"] {
+            let read = std::process::Command::new("/usr/bin/plutil")
+                .args(["-extract", &format!("{limits}.Core"), "raw", "-o", "-"])
+                .arg(&path)
+                .output()
+                .expect("plutil");
+            assert_eq!(
+                (
+                    read.status.success(),
+                    String::from_utf8_lossy(&read.stdout).trim()
+                ),
+                (true, "0"),
+                "{limits}: {}",
+                String::from_utf8_lossy(&read.stderr)
+            );
         }
     }
 

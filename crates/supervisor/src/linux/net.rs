@@ -26,6 +26,13 @@ impl IfReq {
         Self { name, value: [0; 24] }
     }
 
+    /// With this MTU as the value.
+    fn mtu(device: &str, mtu: u16) -> Self {
+        let mut request = Self::new(device);
+        request.value[..4].copy_from_slice(&i32::from(mtu).to_ne_bytes());
+        request
+    }
+
     /// With a `sockaddr_in` of this address as the value.
     fn address(device: &str, address: [u8; 4]) -> Self {
         let mut request = Self::new(device);
@@ -235,6 +242,10 @@ pub struct Network {
     pub questions: u32,
     /// What is next to the machine, which the firewall keeps the job from ([`firewall::beside`]).
     pub beside: Vec<(cf_nft::Ip, u8)>,
+    /// The device's MTU as it is now.
+    pub mtu: String,
+    /// Why the device kept its own MTU instead of the lease's, for the console log.
+    pub mtu_refused: Option<String>,
 }
 
 /// Brings the network up and loads the firewall. An error leaves the job without a start: a job never runs
@@ -262,6 +273,17 @@ pub fn up(told: Vec<(cf_nft::Ip, u8)>) -> Result<Network, String> {
     }
 
     let (lease, questions) = lease(mac)?;
+    // The host's MTU for the link (pasta's 65520 on Linux): the same bytes in a 40th of the frames. A device that
+    // cannot take it keeps its own, which still works: the guest's TCP then asks for segments of its own size.
+    let mtu_refused = lease.mtu.and_then(|mtu| {
+        ioctl(
+            &control,
+            libc::SIOCSIFMTU as libc::c_ulong,
+            &mut IfReq::mtu(DEVICE, mtu),
+        )
+        .err()
+        .map(|error| format!("the lease's MTU {mtu} was refused: {error}"))
+    });
     context(
         "address",
         ioctl(
@@ -319,5 +341,8 @@ pub fn up(told: Vec<(cf_nft::Ip, u8)>) -> Result<Network, String> {
         took: started.elapsed(),
         questions,
         beside: own,
+        mtu: fs::read_to_string(format!("{class}/mtu"))
+            .map_or_else(|_| "unknown".into(), |mtu| mtu.trim().into()),
+        mtu_refused,
     })
 }

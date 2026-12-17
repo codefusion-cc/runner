@@ -7,6 +7,7 @@
 //! lives in an [`AppKey`] whose `Debug` shows nothing, and appears in no error. Nothing here panics on what GitHub or
 //! the network does: every call returns a [`Result`].
 
+mod calls;
 mod client;
 mod clock;
 mod credentials;
@@ -18,6 +19,7 @@ mod release;
 mod rest;
 mod source;
 
+pub use calls::{CallCount, Counts, Credential, GithubCalls, Group};
 pub use client::{
     API, DEFAULT_RUNNER_GROUP, GitHubApp, Installation, JOBS_PAGE, MAX_RUN_SETS, PlainJit, RUNS_LISTED, Repo,
     WAITING_RUNS, Waiting, WaitingJob,

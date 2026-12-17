@@ -254,6 +254,56 @@ release_stays() {
   return 1
 }
 
+# A download of $1 into the file $2, with more options of curl after them. A failure that may pass (no answer, a
+# connection reset or cut, a download that stalls FETCH_STALL_S s, a 408, 429 or 5xx) is tried again after a pause of
+# FETCH_PAUSE_S s, twice that, three times …, FETCH_TRIES times in all; what came before a cut is kept, and the next try
+# asks for the rest, or starts the file over where the server sends no range. Any other answer (a 404) fails at once.
+# A failure says which file and why on standard error and leaves no file. Its status is its own, not `set -e`'s, which
+# a `&&` after it turns off.
+fetch() {
+  local url=$1 file=$2 tries=0 code status why final
+  shift 2
+  rm -f -- "$file"
+  while :; do
+    local from=(-o "$file")
+    [[ ! -s $file ]] || from=(-C - -o "$file")
+    status=0 final=0
+    code=$(
+      trap - ERR
+      curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time "${FETCH_STALL_S:-60}" "$@" "${from[@]}" \
+        -w '%{http_code}' "$url"
+    ) || status=$?
+    ((status)) || return 0
+    if ((status == 33)); then
+      # The server sent the whole file for a range (curl keeps none of it): the next try takes it whole.
+      rm -f -- "$file"
+      why="the server sent no rest of the file"
+    elif ((status == 22)); then
+      # Only curl's 22 is the server's answer: after a redirect, %{http_code} is still the redirect's when the place it
+      # leads to does not answer.
+      why="the server answered $code"
+      [[ $code =~ ^(408|429|5..)$ ]] || final=1
+    else
+      why="curl failed with status $status"
+    fi
+    if ((final || ++tries >= ${FETCH_TRIES:-5})); then
+      echo "host-setup: $step: no download of $file from $url: $why" >&2
+      rm -f -- "$file"
+      return 1
+    fi
+    echo "host-setup: $step: $file: $why, trying again in $((tries * ${FETCH_PAUSE_S:-5}))s" >&2
+    sleep "$((tries * ${FETCH_PAUSE_S:-5}))"
+  done
+}
+
+# The files $2… of the release whose downloads are at $1, into this folder by `fetch`, in turn; the first that fails
+# ends it, and its status is this one's.
+fetch_files() {
+  local base=$1 f
+  shift
+  for f; do fetch "$base/$f" "$f" || return; done
+}
+
 # Sourced (the tests), it only defines the above.
 if (return 0 2>/dev/null); then return 0; fi
 case ${1-} in
@@ -588,7 +638,10 @@ build_here() {
   if [[ ! -x $home/.cargo/bin/rustup ]]; then
     change "install rustup"
     ((dry)) ||
-      as_user 'curl --proto =https --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none --no-modify-path'
+      as_user "step=$step; $(declare -f fetch)
+        trap 'rm -f rustup-init.sh' EXIT
+        fetch https://sh.rustup.rs rustup-init.sh --proto =https --tlsv1.2 &&
+        sh rustup-init.sh -y -q --profile minimal --default-toolchain none --no-modify-path"
   fi
   step=checkout
   if [[ ! -d $checkout/.git ]]; then
@@ -646,8 +699,7 @@ place_binary() {
       download=$(mktemp -d)
       if [[ -n $version ]]; then
         local asset=$GITHUB_REPO/releases/download/runner-$version/$USER_NAME-linux-$platform
-        curl -fsSL --retry 5 --retry-all-errors -o "$download/$USER_NAME" "$asset" ||
-          { rm -rf "$download"; fail "no download from $asset"; }
+        fetch "$asset" "$download/$USER_NAME" || { rm -rf "$download"; fail "the Runner is not placed"; }
       else
         cp -- "$binary" "$download/$USER_NAME"
       fi
@@ -710,9 +762,12 @@ place_image() {
     local files
     files=$(github_get "$RELEASES_API/tags/$image" | jq -r '.assets[].name' | tr '\n' ' ')
     [[ $files =~ ^([A-Za-z0-9._-]+\ )+$ ]] || fail "release $image has no files, or one whose name is not plain"
-    as_user "rm -rf 'downloads/$image' && mkdir -p 'downloads/$image' && cd 'downloads/$image' &&
-      for f in $files; do curl -fsSL --retry 5 -o \"\$f\" '$GITHUB_REPO/releases/download/$image/'\"\$f\"; done &&
-      '$program' image install \"\$PWD\" --version '$image' --state-dir '$state'$into && cd && rm -rf 'downloads/$image'"
+    # Downloaded as the Runner's user, by this script's own functions; a file that does not download whole stops it there.
+    as_user "step=$step; $(declare -f fetch fetch_files)
+      rm -rf 'downloads/$image' && mkdir -p 'downloads/$image' && cd 'downloads/$image' &&
+      fetch_files '$GITHUB_REPO/releases/download/$image' $files &&
+      '$program' image install \"\$PWD\" --version '$image' --state-dir '$state'$into && cd && rm -rf 'downloads/$image'" ||
+      fail "image $image is not installed"
   fi
 }
 

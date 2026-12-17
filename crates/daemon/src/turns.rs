@@ -23,6 +23,8 @@ pub fn turn_of(job: &JobBase) -> Turn {
         refusable: false,
         first: false,
         macos: false,
+        // The scale set's to say ([`crate::scaler::ScalerConfig::reach`]).
+        pool: false,
     }
 }
 

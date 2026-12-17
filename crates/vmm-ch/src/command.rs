@@ -16,8 +16,15 @@ pub const GATEWAY: [u8; 4] = [10, 0, 2, 2];
 pub const PREFIX: u8 = 24;
 /// The guest's MAC address: every machine has a namespace of its own, so they never meet.
 pub const MAC: &str = "52:54:00:0c:f0:01";
-/// The MTU of the guest's link, as on the Mac.
-pub const MTU: u16 = 1500;
+/// The MTU of the guest's link inside the namespace: pasta's own default, the largest frame a tap takes rounded
+/// down to whole 4 bytes. pasta and the monitor move each frame in userspace, so the same bytes in frames of this
+/// size cost them about a 40th of the wakeups 1500-byte frames do, which a busy host feels in every download.
+/// No TCP leaves the host at this size: pasta ends the guest's connections and opens its own. A UDP datagram goes
+/// out as the guest made it, from a socket of pasta's on the host, so one larger than the path takes is split by the
+/// host or refused: a job that sizes UDP by its device's MTU (a WireGuard tunnel set up without one) has to name an
+/// MTU itself. pasta gives the link's to the guest in its DHCP answer (option 26) and the supervisor sets it on the
+/// guest's device. A Mac's machines keep vmnet's 1500.
+pub const MTU: u16 = 65520;
 /// pasta's device in the namespace.
 pub const PASTA_DEVICE: &str = "pasta0";
 
@@ -106,7 +113,9 @@ pub fn monitor(
 }
 
 /// The network device of a machine, on the tap device open as `fd`. Its MTU is the tap's, which the sandbox set:
-/// the monitor runs without the capability to set it (`mtu=` here would have it try, and fail).
+/// the monitor runs without the capability to set it (`mtu=` here would have it try, and fail). The monitor asks
+/// the tap's MTU by its name, which its own empty network namespace does not know, so the guest is not told it
+/// through the device; it learns it by DHCP ([`MTU`]).
 pub fn net(fd: i32) -> [String; 2] {
     ["--net".into(), format!("fd=[{fd}],mac={MAC}")]
 }
@@ -346,6 +355,8 @@ mod tests {
         assert_eq!(after("--gateway"), "10.0.2.2");
         assert_eq!(after("--dns-forward"), "10.0.2.2");
         assert_eq!(after("--ns-ifname"), PASTA_DEVICE);
+        // pasta's own default, which Debian 12's and Ubuntu 24.04's both take (68 to 65535) and hand out by DHCP.
+        assert_eq!(after("--mtu"), "65520");
         assert_eq!(&args[args.len() - 3..], ["--", "/bin/sandbox", "nat"]);
     }
 }

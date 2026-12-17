@@ -6,6 +6,7 @@ use cf_secret::Secret;
 use reqwest::Method;
 use serde::Deserialize;
 
+use crate::calls::{Call, Credential, Group};
 use crate::client::{DEFAULT_RUNNER_GROUP, Installation, PlainJit};
 use crate::clock::Clock;
 use crate::credentials::{AppCredentials, AppKey};
@@ -72,14 +73,25 @@ impl KeyTokens {
         self.signer.token()
     }
 
-    /// A call authenticated as the App. A 401 whose `Date` header shows the machine's clock is off is tried once
-    /// more with a token signed by GitHub's time.
-    async fn as_app(&self, method: Method, path: &str) -> Result<Response, Error> {
+    /// A call in `group` authenticated as the App. A 401 whose `Date` header shows the machine's clock is off is tried
+    /// once more with a token signed by GitHub's time.
+    async fn as_app(&self, group: Group, method: Method, path: &str) -> Result<Response, Error> {
         let url = self.rest.url(path);
         let mut learned = false;
         loop {
             let jwt = self.jwt()?;
-            match self.rest.request(method.clone(), &url, &jwt, None, None).await {
+            match self
+                .rest
+                .request(
+                    Call::new(Credential::App, group),
+                    method.clone(),
+                    &url,
+                    &jwt,
+                    None,
+                    None,
+                )
+                .await
+            {
                 Err(Error::Status(s)) if s.status == 401 && !learned => {
                     learned = true;
                     match s.server_time {
@@ -111,7 +123,7 @@ impl KeyTokens {
             if pages == MAX_PAGES {
                 return Err(Rest::too_many_pages(first));
             }
-            let response = self.as_app(Method::GET, &page).await?;
+            let response = self.as_app(Group::Tokens, Method::GET, &page).await?;
             next = self.rest.next_page(&response);
             pages += 1;
             all.extend(decode::<Vec<Installation>>("installations", &response)?);
@@ -130,6 +142,7 @@ impl KeyTokens {
         }
         let response = self
             .as_app(
+                Group::Tokens,
                 Method::POST,
                 &format!("/app/installations/{installation}/access_tokens"),
             )
@@ -154,7 +167,7 @@ impl KeyTokens {
 
     async fn find_installation(&self, repo: &str) -> Result<i64, Error> {
         let response = self
-            .as_app(Method::GET, &format!("/repos/{repo}/installation"))
+            .as_app(Group::Tokens, Method::GET, &format!("/repos/{repo}/installation"))
             .await?;
         Ok(decode::<Installation>("repository installation", &response)?.id)
     }
@@ -175,6 +188,7 @@ impl KeyTokens {
             .rest
             .as_installation(
                 self.installed(installation, repo),
+                Group::Runners,
                 Method::POST,
                 &path,
                 None,
@@ -210,6 +224,7 @@ impl KeyTokens {
         let response = once
             .as_installation(
                 self.installed(installation, repo),
+                Group::Runners,
                 Method::POST,
                 &path,
                 None,
