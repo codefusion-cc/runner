@@ -7639,7 +7639,7 @@ struct Holding {
     taken: Arc<AtomicUsize>,
 }
 
-fn holding(rig: &Rig, fails: Option<&'static str>) -> Holding {
+fn holding(rig: &Rig, fails: Option<&'static str>, console_http: Http) -> Holding {
     let file = rig.folder.path().join("app").join("app.pem");
     std::fs::create_dir_all(file.parent().expect("a folder")).expect("the App's folder");
     std::fs::write(&file, "a key file").expect("the key file");
@@ -7666,7 +7666,7 @@ fn holding(rig: &Rig, fails: Option<&'static str>) -> Holding {
         client: Client::new(
             &rig.console.url(),
             Secret::new(rig.token.expose().clone()),
-            Http::new(Duration::from_millis(300), fast()),
+            console_http,
         ),
         outbox: rig.outbox.clone(),
     });
@@ -7706,7 +7706,7 @@ fn answered_scaleset_calls(console: &FakeConsole, machine: &str) -> usize {
 async fn a_host_that_holds_the_key_takes_it_out_once_the_consoles_scale_set_calls_answered_it() {
     let mut rig = Rig::new(2).await;
     rig.stop_pump().await;
-    let held = holding(&rig, None);
+    let held = holding(&rig, None, http());
     assert_eq!(held.service.key_kept().as_deref(), Some(KEY_NOT_ASKED));
     held.service.report().await;
     let status = last_status(&rig.console);
@@ -7774,7 +7774,7 @@ async fn a_host_whose_console_does_not_answer_its_scale_set_calls_keeps_the_key_
             Some(answer) => rig.console.scaleset_answer(Some(answer)),
             None => assert!(rig.console.set_broker(MACHINE, false)),
         }
-        let held = holding(&rig, None);
+        let held = holding(&rig, None, Http::new(Duration::from_millis(300), fast()));
         rig.service = Arc::new(held.service);
         rig.pump();
         rig.service.discover().await;
@@ -7818,7 +7818,7 @@ async fn a_host_whose_console_does_not_answer_its_scale_set_calls_keeps_the_key_
 async fn a_key_that_cannot_be_taken_out_stays_and_the_report_says_why() {
     let mut rig = Rig::new(2).await;
     rig.stop_pump().await;
-    let held = holding(&rig, Some("the settings file is read-only"));
+    let held = holding(&rig, Some("the settings file is read-only"), http());
     held.service.discover().await;
     assert_eq!(held.taken.load(Ordering::SeqCst), 1);
     assert!(held.file.exists());
@@ -7853,7 +7853,8 @@ async fn the_key_is_taken_out_once_the_console_answered_about_any_repository_the
         rig.stop_pump().await;
         rig.github.add_repo(OTHER, true);
         rig.github.set_workflow(OTHER, "ci.yml", WORKFLOW);
-        let held = holding(&rig, None);
+        // Count repository choices, not transport retries after a slow reply on a loaded host.
+        let held = holding(&rig, None, http().without_retries());
         rig.console.answer_next(first);
         held.service.discover().await;
         let asked: Vec<(String, u16)> = rig
