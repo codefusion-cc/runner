@@ -29,10 +29,14 @@ const USAGE: &str = "usage: codefusion-runner
   image install <folder> --version <v> --state-dir <folder> [--engine <socket>]
                                         with --engine, a container-image release, whose root file
                                         system goes to that engine as codefusion-runner-guest:<v>
-  vm --state-dir <folder> [--host-cpus <list>] [--engine <socket> --machine <name>]
+  macos-image install <folder> --version <v> --config <file>
+                                        install a macOS image bundle into the store the settings' `macos`
+                                        names, each file checked against its manifest
+  vm --state-dir <folder> [--host-cpus <list>] [--engine <socket> --machine <name>] [--job-disk-dir <folder>]
                                         the vm-host of one job; on Linux --host-cpus are the CPUs its
                                         machine runs on (such as 4-7), by default the fastest; with
-                                        --engine the job runs in a container of that engine
+                                        --engine the job runs in a container of that engine; with
+                                        --job-disk-dir a Linux job's disk goes in that folder
   vmm                                   the virtual machine monitor this build carries (Linux)
   boot-proof [--memory-mb N] [--timeout-s N, at most 3600] [--host-cpus <list>]
              [--engine <socket> --image <version>]
@@ -84,6 +88,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--engine",
             socket,
         ] => install(folder, version, state, Some(socket)),
+        [
+            "macos-image",
+            "install",
+            folder,
+            "--version",
+            version,
+            "--config",
+            config,
+        ] => macos_install(folder, version, config),
         ["vm", "--state-dir", state, options @ ..] => vm_host(state, options),
         [
             command @ ("daemon" | "enroll" | "check" | "install" | "uninstall"),
@@ -158,6 +171,48 @@ fn install(folder: &str, version: &str, state: &str, engine: Option<&str>) -> Re
     Ok(())
 }
 
+/// Installs a macOS image bundle into the store of the settings' `macos`: refused when the store's volume is not
+/// mounted, so nothing fills the Mac's own disk in its place.
+#[cfg(target_os = "macos")]
+fn macos_install(folder: &str, version: &str, config: &str) -> Result<(), String> {
+    use cf_vmhost::macos::{Installed, MacStore, VOLUMES, host_version, volume_mounted};
+    let config = crate::config::Config::load(Path::new(config))?;
+    let macos = config
+        .macos
+        .ok_or("the settings have no `macos`: name the store there first")?;
+    volume_mounted(&macos.store, Path::new(VOLUMES), "the macOS store")?;
+    let installed = MacStore::new(&macos.store).install(
+        Path::new(folder),
+        version,
+        &macos.image_sha256,
+        host_version().as_deref(),
+    )?;
+    match installed {
+        Installed::New(manifest) => println!(
+            "ok: macOS image {} (macOS {} {}) installed in {}",
+            manifest.version,
+            manifest.macos_version,
+            manifest.macos_build,
+            macos.store.display()
+        ),
+        Installed::Already(manifest) => {
+            println!("ok: macOS image {} was installed already", manifest.version)
+        }
+    }
+    if macos.image != version {
+        eprintln!(
+            "note: the settings' macos.image is {}; jobs run that one until it is {version}",
+            macos.image
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_install(_folder: &str, _version: &str, _config: &str) -> Result<(), String> {
+    Err("macOS images are installed on a Mac only".into())
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn service(command: &str, config: &str, options: &[&str]) -> Result<(), String> {
     let config = Path::new(config);
@@ -221,8 +276,16 @@ fn host_options<'a>(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn vm_host(state: &str, options: &[&str]) -> Result<(), String> {
-    let host = host_options(options, "--machine", |_, _| Err(USAGE.into()))?;
-    crate::vm::host(state, &host)
+    let mut job_disks = None;
+    let host = host_options(options, "--machine", |option, value| match option {
+        "--job-disk-dir" if job_disks.is_none() => {
+            job_disks = Some(cf_vmhost::JobDisks::new(value));
+            Ok(())
+        }
+        "--job-disk-dir" => Err(format!("{option} is given twice")),
+        _ => Err(USAGE.into()),
+    })?;
+    crate::vm::host(state, &host, job_disks)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

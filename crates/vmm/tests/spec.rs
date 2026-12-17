@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use cf_vmm::testing::{FakeVmm, Script, Stop};
-use cf_vmm::{Disk, MIN_MEMORY, Network, SpecError, VmExit, VmSpec, Vmm, VmmError};
+use cf_vmm::{Disk, GuestKind, MIN_MEMORY, MacOsGuest, Network, SpecError, VmExit, VmSpec, Vmm, VmmError};
 
 fn spec() -> VmSpec {
     VmSpec {
@@ -17,6 +17,7 @@ fn spec() -> VmSpec {
         network: Network::Nat,
         console: PathBuf::from("console.log"),
         layer_bytes: None,
+        macos: None,
     }
 }
 
@@ -193,4 +194,86 @@ fn the_guest_kernel_keeps_the_pressure_accounts_a_jobs_stalls_are_read_from() {
 #[test]
 fn a_panicking_guest_kernel_restarts_at_once_rather_than_hanging() {
     assert!(cf_vmm::COMMAND_LINE.split(' ').any(|word| word == "panic=-1"));
+}
+
+fn macos() -> MacOsGuest {
+    MacOsGuest {
+        aux: PathBuf::from("aux.img"),
+        hardware_model: PathBuf::from("hardware-model.bin"),
+        share: PathBuf::from("share"),
+    }
+}
+
+#[test]
+fn a_machine_is_linux_unless_it_is_given_a_macos_guest_which_needs_a_disk_of_its_own() {
+    assert_eq!(spec().guest(), GuestKind::Linux);
+    assert_eq!(GuestKind::default(), GuestKind::Linux);
+    let mac = VmSpec {
+        macos: Some(macos()),
+        ..spec()
+    };
+    assert_eq!(mac.guest(), GuestKind::MacOs);
+    assert_eq!(mac.validate(), Ok(()));
+    for disks in [vec![], vec![disk("cf-image", true)]] {
+        let without = VmSpec {
+            disks,
+            macos: Some(macos()),
+            ..spec()
+        };
+        assert_eq!(without.validate(), Err(SpecError::NoSystemDisk));
+    }
+    // A Linux machine with only a read-only disk is fine, as before.
+    let linux = VmSpec {
+        disks: vec![disk("cf-image", true)],
+        ..spec()
+    };
+    assert_eq!(linux.validate(), Ok(()));
+}
+
+#[test]
+fn the_guest_kind_travels_as_linux_or_macos_and_is_linux_when_left_out() {
+    assert_eq!(serde_json::to_string(&GuestKind::MacOs).unwrap(), r#""macos""#);
+    assert_eq!(serde_json::to_string(&GuestKind::Linux).unwrap(), r#""linux""#);
+    assert!(serde_json::from_str::<GuestKind>(r#""windows""#).is_err());
+}
+
+#[test]
+fn a_scripted_machine_with_no_channel_powers_off_heeds_a_request_or_needs_a_kill() {
+    let vmm = FakeVmm::new([
+        Script::Machine {
+            powers_off_after: Some(Duration::from_millis(50)),
+            heeds_request: false,
+            stop: Stop::Obeys,
+        },
+        Script::Machine {
+            powers_off_after: None,
+            heeds_request: true,
+            stop: Stop::Obeys,
+        },
+        Script::Machine {
+            powers_off_after: None,
+            heeds_request: false,
+            stop: Stop::Hangs,
+        },
+    ]);
+    let first = vmm.start(&spec()).unwrap();
+    assert!(first.channel(1).is_err(), "nobody listens in it");
+    assert_eq!(first.wait(Duration::from_secs(5)), Some(VmExit::Guest));
+
+    let second = vmm.start(&spec()).unwrap();
+    assert_eq!(second.wait(Duration::from_millis(50)), None);
+    second.request_stop().unwrap();
+    assert_eq!(second.wait(Duration::from_secs(1)), Some(VmExit::Guest));
+
+    let third = vmm.start(&spec()).unwrap();
+    third.request_stop().unwrap();
+    third.stop().unwrap();
+    assert_eq!(
+        third.wait(Duration::from_millis(50)),
+        None,
+        "it hangs in its stop"
+    );
+    third.kill();
+    assert_eq!(third.wait(Duration::ZERO), Some(VmExit::Stopped));
+    assert_eq!((vmm.requests(), vmm.stops(), vmm.kills()), (2, 1, 1));
 }

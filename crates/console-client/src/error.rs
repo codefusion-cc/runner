@@ -83,6 +83,7 @@ impl Error {
                 body,
                 retry_after,
                 server_time: None,
+                rate: None,
             })
         };
         match self {

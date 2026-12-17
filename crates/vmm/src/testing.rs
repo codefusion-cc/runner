@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::{Channel, DiskIo, ExitCell, Psi, Vm, VmExit, VmSpec, Vmm, VmmError};
+use crate::{Channel, DiskIo, ExitCell, Owner, Psi, Vm, VmExit, VmSpec, Vmm, VmmError};
 
 /// What the guest of one scripted machine does with its end of the channel. When it returns, the machine has
 /// powered itself off.
@@ -27,6 +27,15 @@ pub enum Script {
         refuse_channel: usize,
         /// The guest.
         guest: Guest,
+        /// What [`Vm::stop`] does to the machine.
+        stop: Stop,
+    },
+    /// The machine starts and nobody talks to it, as a macOS guest that runs its job from its share.
+    Machine {
+        /// When its guest powers it off by itself; `None` for never.
+        powers_off_after: Option<Duration>,
+        /// Whether its guest shuts down when asked to ([`Vm::request_stop`]).
+        heeds_request: bool,
         /// What [`Vm::stop`] does to the machine.
         stop: Stop,
     },
@@ -83,9 +92,28 @@ pub struct FakeVmm {
     containers: bool,
     linger: Duration,
     dropped: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    kills: Arc<AtomicUsize>,
+    process: Arc<Mutex<Option<Owner>>>,
 }
 
 impl FakeVmm {
+    /// How often a machine of this monitor was asked to shut down by itself ([`Vm::request_stop`]).
+    pub fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    /// How often a machine of this monitor was killed ([`Vm::kill`]).
+    pub fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
+    }
+
+    /// The process each machine of this monitor runs in from now on ([`Vm::process`]), from the start this one;
+    /// `None` for one that cannot be found.
+    pub fn run_in(&self, process: Option<Owner>) {
+        *self.process.lock().unwrap() = process;
+    }
+
     /// The same monitor, as an engine whose machines are containers ([`Vmm::containers`]).
     #[must_use]
     pub fn of_containers(self) -> Self {
@@ -111,6 +139,7 @@ impl FakeVmm {
     pub fn new(scripts: impl IntoIterator<Item = Script>) -> Self {
         Self {
             scripts: Mutex::new(scripts.into_iter().collect()),
+            process: Arc::new(Mutex::new(Owner::this())),
             ..Self::default()
         }
     }
@@ -164,25 +193,71 @@ impl Vmm for FakeVmm {
             .unwrap()
             .pop_front()
             .ok_or_else(|| VmmError::Start("the test scripted no further machine".into()))?;
-        match script {
-            Script::FailToStart(error) => Err(error),
+        let (guest, refuse_channel, stop, heeds_request) = match script {
+            Script::FailToStart(error) => return Err(error),
             Script::Boot {
                 refuse_channel,
                 guest,
                 stop,
-            } => Ok(Box::new(FakeVm {
-                power: Arc::default(),
-                guest: Mutex::new(Some(guest)),
-                refuse_channel: Mutex::new(refuse_channel),
+            } => (Some(guest), refuse_channel, stop, false),
+            Script::Machine {
+                powers_off_after,
+                heeds_request,
                 stop,
-                stops: self.stops.clone(),
-                resident: self.resident.clone(),
-                stalls: self.stalls.clone(),
-                disks: self.disks.clone(),
-                layers: self.layers.clone(),
-                linger: self.linger,
-                dropped: self.dropped.clone(),
-            })),
+            } => {
+                let power = Arc::new(ExitCell::default());
+                if let Some(after) = powers_off_after {
+                    let power = power.clone();
+                    std::thread::spawn(move || {
+                        if power.wait(after).is_none() {
+                            power.end(VmExit::Guest);
+                        }
+                    });
+                }
+                return Ok(Box::new(self.machine(
+                    power,
+                    None,
+                    usize::MAX,
+                    stop,
+                    heeds_request,
+                )));
+            }
+        };
+        Ok(Box::new(self.machine(
+            Arc::default(),
+            guest,
+            refuse_channel,
+            stop,
+            heeds_request,
+        )))
+    }
+}
+
+impl FakeVmm {
+    fn machine(
+        &self,
+        power: Arc<ExitCell>,
+        guest: Option<Guest>,
+        refuse_channel: usize,
+        stop: Stop,
+        heeds_request: bool,
+    ) -> FakeVm {
+        FakeVm {
+            power,
+            guest: Mutex::new(guest),
+            refuse_channel: Mutex::new(refuse_channel),
+            stop,
+            heeds_request,
+            requests: self.requests.clone(),
+            kills: self.kills.clone(),
+            process: *self.process.lock().unwrap(),
+            stops: self.stops.clone(),
+            resident: self.resident.clone(),
+            stalls: self.stalls.clone(),
+            disks: self.disks.clone(),
+            layers: self.layers.clone(),
+            linger: self.linger,
+            dropped: self.dropped.clone(),
         }
     }
 }
@@ -192,6 +267,10 @@ struct FakeVm {
     guest: Mutex<Option<Guest>>,
     refuse_channel: Mutex<usize>,
     stop: Stop,
+    heeds_request: bool,
+    requests: Arc<AtomicUsize>,
+    kills: Arc<AtomicUsize>,
+    process: Option<Owner>,
     stops: Arc<Mutex<usize>>,
     resident: Arc<Mutex<Option<u64>>>,
     stalls: Arc<Mutex<Option<Psi>>>,
@@ -245,7 +324,20 @@ impl Vm for FakeVm {
     }
 
     fn kill(&self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
         self.power.end(VmExit::Stopped);
+    }
+
+    fn request_stop(&self) -> Result<(), VmmError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.heeds_request {
+            self.power.end(VmExit::Guest);
+        }
+        Ok(())
+    }
+
+    fn process(&self) -> Option<Owner> {
+        self.process
     }
 
     fn resident(&self) -> Option<u64> {

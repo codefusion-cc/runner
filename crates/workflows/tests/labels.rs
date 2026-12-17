@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use cf_workflows::{
-    DOCKER_LABEL, LabelSet, MAX_LABEL_BYTES, MAX_SET_LABELS, POOL_LABEL, SizeError, TRUSTED_LABEL,
-    is_host_label, is_trusted_label, self_hosted, self_hosted_with, size_gb,
+    DOCKER_LABEL, LabelSet, MACOS_GPU_LABEL, MAX_LABEL_BYTES, MAX_SET_LABELS, POOL_LABEL, SizeError,
+    TRUSTED_LABEL, is_host_label, is_trusted_label, self_hosted, self_hosted_with, size_gb,
 };
 use proptest::prelude::*;
 
@@ -1038,4 +1038,32 @@ fn a_platform_with_a_version_is_another_platform() {
             "{ours}"
         );
     }
+}
+
+#[test]
+fn cf_macos_gpu_is_a_host_label_that_asks_for_a_macos_machine_and_nothing_else_does() {
+    assert_eq!(MACOS_GPU_LABEL, "cf-macos-gpu");
+    assert!(is_host_label(MACOS_GPU_LABEL));
+    // GitHub matches without case, so any spelling asks for it; alone it names no size and is not served.
+    let set = LabelSet::served(["CF-6G", "Cf-MacOS-GPU"]).expect("served beside a size");
+    assert!(set.macos_gpu());
+    assert_eq!(set.host_labels().collect::<Vec<_>>(), ["cf-macos-gpu"]);
+    assert!(
+        LabelSet::served([MACOS_GPU_LABEL]).is_none(),
+        "a host label alone names no machine"
+    );
+    // Every other set stays a Linux job: a size, Docker, another host label, a near miss.
+    for labels in [
+        vec!["cf-6g"],
+        vec!["self-hosted"],
+        vec!["cf-docker"],
+        vec!["cf-4g", "cf-macos"],
+        vec!["cf-4g", "cf-macos-gpus"],
+        vec!["cf-4g", "cf-gpu"],
+    ] {
+        let set = LabelSet::served(&labels).expect("served");
+        assert!(!set.macos_gpu(), "{labels:?}");
+    }
+    // GitHub's own macOS labels stay another platform's; ours is no such label.
+    assert!(LabelSet::served(["cf-6g", "macos-gpu"]).is_none());
 }

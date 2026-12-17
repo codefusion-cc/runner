@@ -102,6 +102,8 @@ fn request(job: &str, script: &str, deadline_s: u64) -> JobRequest {
         deadline_s,
         docker: false,
         trusted: None,
+        guest: Default::default(),
+        macos_store: None,
     }
 }
 

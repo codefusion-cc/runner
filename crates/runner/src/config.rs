@@ -107,9 +107,24 @@ pub struct Config {
     /// defaults (all but two on a host of its own). The sizes' vCPUs follow it unless `vcpus` names them.
     #[serde(default)]
     pub ci_cpus: Option<u32>,
-    /// The free disk under which no job starts, in GB of 2^30 bytes (`3`), at the file system of the state folder:
-    /// at least 1 and under the file system's size. Left out for 25. Set alone, it also lowers `disk_stop_gb` to
-    /// itself when that is higher.
+    /// How far all machines' vCPUs may add up past the CPUs CI may use, in percent of them, a whole number from 100
+    /// (none, the default) to 200; a machine past them starts only while the cores have room to spare. A Linux host
+    /// nobody works at only, and never a trusted one. Experimental: README's "Experimental settings".
+    #[serde(default)]
+    pub cpu_overcommit_percent: Option<u32>,
+    /// How long a job GitHub assigned that waits for room holds the host at most, in seconds: until then nothing else
+    /// starts, after it others start beside or ahead of it while it keeps its place. 0 to 300, the five minutes after
+    /// which GitHub takes back a job no Actions runner took; left out for 120.
+    #[serde(default)]
+    pub hold_seconds: Option<u32>,
+    /// With `cpu_overcommit_percent` above 100: no machine starts past the CPUs CI may use while the running machines'
+    /// vCPUs waited for the host's CPUs more than this share of the time, a whole percent from 10 to 100 (stops
+    /// nothing). Left out for 40. Experimental: README's "Experimental settings".
+    #[serde(default)]
+    pub overcommit_wait_percent: Option<u32>,
+    /// The free disk under which no job starts, in GB of 2^30 bytes (`3`), at the file system of the state folder
+    /// and at that of `job_disk_dir` when it is set: at least 1 and under each file system's size. Left out for 25.
+    /// Set alone, it also lowers `disk_stop_gb` to itself when that is higher.
     #[serde(default)]
     pub disk_hold_gb: Option<serde_json::Number>,
     /// The free disk under which the job that wrote the most is stopped, in GB: at least 1 and no more than
@@ -117,14 +132,27 @@ pub struct Config {
     #[serde(default)]
     pub disk_stop_gb: Option<serde_json::Number>,
     /// The size of each job's disk, in GB: a machine's scratch disk, or the most a container writes into its layer
-    /// (the engine's `StorageOpt` size where it bounds one). 4 to 512 and no larger than the file system of the state
-    /// folder; left out for 40.
+    /// (the engine's `StorageOpt` size where it bounds one). 4 to 512 and no larger than the file system the disks
+    /// are on: the state folder's, or `job_disk_dir`'s; left out for 40.
     #[serde(default)]
     pub job_disk_gb: Option<serde_json::Number>,
+    /// The folder Linux jobs' disks and their templates go in, instead of the state folder: absolute, on an APFS
+    /// volume (`/Volumes/External/codefusion-runner/jobs`), through no link, and writable by this user alone. For a
+    /// Mac whose own disk is small. Only on a Mac whose jobs have machines; on Linux, put `state_dir` where the disks
+    /// should go. While the folder is not ready (its volume not mounted, say), no Linux job runs here and the
+    /// console says why; a job whose disk goes away with its volume ends as failed. Left out, the disks stay in the
+    /// state folder.
+    #[serde(default)]
+    pub job_disk_dir: Option<PathBuf>,
     /// vCPUs of a machine of each size named, by its label (`{"cf-4g": 3}`), 1 to 64 and no more than CI may use;
     /// the sizes left out keep the host's defaults.
     #[serde(default)]
     pub vcpus: BTreeMap<String, u32>,
+    /// Machines kept for deploy jobs, by deploy label (`{"cf-deploy-4g": 1}`): their memory and vCPUs count as booked
+    /// for every other job, and only a deploy job of that size or a smaller one books them. Empty or left out keeps
+    /// none. Refused at start when the host could never hold them all at once.
+    #[serde(default)]
+    pub deploy_reserve: BTreeMap<String, u32>,
     /// The git checkout that belongs to the Runner alone, which the console's `update` fetches, checks out at a
     /// commit and builds in. Without it the Runner is updated by hand: a person's checkout is never touched.
     #[serde(default)]
@@ -139,6 +167,13 @@ pub struct Config {
     /// Left out, it serves every job its labels allow.
     #[serde(default)]
     pub only_labels: Vec<String>,
+    /// Host labels whose jobs go first (`runs-on: [cf-2g, cf-ops]`): short, light jobs such as the plan and apply of
+    /// the hosts' infrastructure. Such a job goes before every other job that waits for room here, and may take one
+    /// machine of its size beyond `max_jobs`, `ci_memory_gb`, `ci_cpus` and the cap, never past the memory the host
+    /// keeps for itself; nothing that runs is stopped for it. Left out, `["cf-ops"]`, which changes nothing on a host
+    /// that serves no such job; `[]` puts no job first.
+    #[serde(default = "first_labels")]
+    pub first_labels: Vec<String>,
     /// What jobs the host is for; left out, `shared`.
     #[serde(default)]
     pub class: Class,
@@ -159,6 +194,81 @@ pub struct Config {
     /// Only with `container`, and required there.
     #[serde(default)]
     pub engine: Option<PathBuf>,
+    /// macOS jobs (`cf-macos-gpu`): a macOS machine with a GPU, from an image in a store of its own. Left out, no
+    /// macOS job runs here. Set, the host has the label `cf-macos-gpu`, which it adds to `labels` itself, and
+    /// offers it only while the store is there with its image installed.
+    #[serde(default)]
+    pub macos: Option<MacOsConfig>,
+}
+
+/// The `macos` settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacOsConfig {
+    /// The store's folder, absolute, on an APFS volume (`/Volumes/External/codefusion-runner/macos`): the images
+    /// and each job's clones of their disks. It may be on another volume than `state_dir`; the disk settings hold
+    /// for that volume too.
+    pub store: PathBuf,
+    /// The installed macOS image every macOS job runs (`codefusion-runner macos-image install`).
+    pub image: String,
+    /// The SHA-256 of that image's `manifest.json` (`shasum -a 256 manifest.json`), 64 lowercase hex digits: an
+    /// install of a bundle whose manifest is another is refused, and so is a store that holds another.
+    pub image_sha256: String,
+    /// The most macOS jobs at once: 1 or 2, Apple's limit; left out for 1.
+    #[serde(default = "macos_max_jobs")]
+    pub max_jobs: usize,
+    /// The vCPUs of each macOS machine, whatever its size: from 2 to the CPUs CI may use on the host; left out for 4.
+    /// The budget counts them against `ci_cpus` as it counts a Linux machine's.
+    #[serde(default = "macos_cpus")]
+    pub cpus: u32,
+}
+
+impl MacOsConfig {
+    /// What the daemon and the vm-host take of it.
+    pub fn settings(&self) -> cf_vmhost::macos::MacOsSettings {
+        cf_vmhost::macos::MacOsSettings {
+            store: self.store.clone(),
+            image: self.image.clone(),
+            image_sha256: self.image_sha256.clone(),
+            max_jobs: self.max_jobs,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if !plain_absolute(&self.store) {
+            return Err(format!(
+                "macos.store: `{}` is not an absolute path without `..`",
+                self.store.display()
+            ));
+        }
+        if !cf_image::store::is_version(&self.image) {
+            return Err(format!("macos.image: `{}` is no version", self.image));
+        }
+        if !cf_vmhost::macos::is_sha256(&self.image_sha256) {
+            return Err(
+                "macos.image_sha256: the SHA-256 of the image's manifest.json, 64 lowercase hex digits"
+                    .into(),
+            );
+        }
+        if !(1..=cf_vmhost::macos::APPLE_LIMIT).contains(&self.max_jobs) {
+            return Err("macos.max_jobs: 1 or 2; Apple runs two macOS machines on a Mac at most".into());
+        }
+        if !(Settings::MACOS_VCPUS_LEAST..=CI_CPUS_MAX).contains(&self.cpus) {
+            return Err(format!(
+                "macos.cpus: from {} to the CPUs CI may use on this host",
+                Settings::MACOS_VCPUS_LEAST
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn macos_max_jobs() -> usize {
+    1
+}
+
+const fn macos_cpus() -> u32 {
+    4
 }
 
 fn sandbox<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Sandbox, D::Error> {
@@ -181,6 +291,26 @@ const fn deadline_minutes() -> u64 {
 
 const fn docker_max_jobs() -> usize {
     1
+}
+
+/// Refuses a list of `key` that names a label twice or one that is no host label.
+fn host_labels(key: &str, labels: &[String]) -> Result<(), String> {
+    for (i, label) in labels.iter().enumerate() {
+        if !cf_workflows::is_host_label(label) {
+            return Err(format!(
+                "{key}: `{label}` is no host label: {}",
+                cf_workflows::HOST_LABEL_RULE
+            ));
+        }
+        if labels[..i].contains(label) {
+            return Err(format!("{key}: `{label}` is listed twice"));
+        }
+    }
+    Ok(())
+}
+
+fn first_labels() -> Vec<String> {
+    vec!["cf-ops".into()]
 }
 
 fn labels() -> Vec<String> {
@@ -214,6 +344,14 @@ impl Config {
                     list.push(CONTAINER_LABEL.into());
                 }
             }
+        }
+        if config.macos.is_some()
+            && !config
+                .labels
+                .iter()
+                .any(|label| label == cf_workflows::MACOS_GPU_LABEL)
+        {
+            config.labels.push(cf_workflows::MACOS_GPU_LABEL.into());
         }
         config.check()?;
         Ok(config)
@@ -306,6 +444,35 @@ impl Config {
         {
             return Err(format!("ci_cpus: between 1 and {CI_CPUS_MAX}"));
         }
+        if self
+            .cpu_overcommit_percent
+            .is_some_and(|percent| !Settings::CPU_OVERCOMMIT.contains(&percent))
+        {
+            return Err(format!(
+                "cpu_overcommit_percent: a whole number from {} (none) to {}",
+                Settings::CPU_OVERCOMMIT.start(),
+                Settings::CPU_OVERCOMMIT.end()
+            ));
+        }
+        let hold_most = Settings::HOLD_WAIT_MOST.0 / 1000;
+        if let Some(seconds) = self
+            .hold_seconds
+            .filter(|&seconds| u64::from(seconds) > hold_most)
+        {
+            return Err(format!(
+                "hold_seconds: {seconds} is over {hold_most}, after which GitHub takes back a job no Actions runner took"
+            ));
+        }
+        if self
+            .overcommit_wait_percent
+            .is_some_and(|percent| !Settings::OVERCOMMIT_WAIT_LIMITS.contains(&percent))
+        {
+            return Err(format!(
+                "overcommit_wait_percent: a whole number from {} to {} (stops nothing)",
+                Settings::OVERCOMMIT_WAIT_LIMITS.start(),
+                Settings::OVERCOMMIT_WAIT_LIMITS.end()
+            ));
+        }
         for (key, gb, most) in [
             ("ci_memory_gb", &self.ci_memory_gb, CI_MEMORY_GB_MAX),
             ("disk_hold_gb", &self.disk_hold_gb, DISK_GB_MAX),
@@ -323,17 +490,7 @@ impl Config {
         if self.labels.len() > 8 {
             return Err("labels: 8 at most".into());
         }
-        for (i, label) in self.labels.iter().enumerate() {
-            if !cf_workflows::is_host_label(label) {
-                return Err(format!(
-                    "labels: `{label}` is no host label: {}",
-                    cf_workflows::HOST_LABEL_RULE
-                ));
-            }
-            if self.labels[..i].contains(label) {
-                return Err(format!("labels: `{label}` is listed twice"));
-            }
-        }
+        host_labels("labels", &self.labels)?;
         for (i, label) in self.only_labels.iter().enumerate() {
             if !self.labels.contains(label) {
                 return Err(format!("only_labels: `{label}` is not one of the host's labels"));
@@ -342,12 +499,40 @@ impl Config {
                 return Err(format!("only_labels: `{label}` is listed twice"));
             }
         }
+        host_labels("first_labels", &self.first_labels)?;
         for (label, vcpus) in &self.vcpus {
-            if Size::from_label(label).is_none() {
+            let Some(size) = Size::from_label(label) else {
                 return Err(format!("vcpus: `{label}` is no size"));
+            };
+            if size.is_deploy() {
+                return Err(format!(
+                    "vcpus: `{label}` has the vCPUs of {}; set those",
+                    size.machine().label()
+                ));
             }
             if !(1..=64).contains(vcpus) {
                 return Err(format!("vcpus: {label} between 1 and 64"));
+            }
+        }
+        for (label, count) in &self.deploy_reserve {
+            if !Size::DEPLOY.iter().any(|size| size.label() == label) {
+                return Err(format!(
+                    "deploy_reserve: `{label}` is no deploy label: cf-deploy or cf-deploy-4g, in lowercase"
+                ));
+            }
+            if !(0..=8).contains(count) {
+                return Err(format!("deploy_reserve: {label} between 0 and 8"));
+            }
+        }
+        if self.deploy_reserve.values().any(|count| *count > 0) {
+            if self.class == Class::Trusted {
+                return Err("deploy_reserve: a trusted host serves no deploy sets".into());
+            }
+            if self.sandbox == Sandbox::Container {
+                return Err(
+                    "deploy_reserve: a container host serves no deploy sets; deploys run in machines of their own"
+                        .into(),
+                );
             }
         }
         if !(1..=8).contains(&self.docker_max_jobs) {
@@ -367,7 +552,76 @@ impl Config {
             }
         }
         self.check_sandbox()?;
+        self.check_macos()?;
+        self.check_job_disk_dir()?;
         self.check_class()
+    }
+
+    /// Where Linux jobs' disks go when not in the state folder: a folder of their own on a Mac whose jobs have
+    /// machines, apart from the state folder and the macOS store. Whether it is ready is looked at as the Runner runs.
+    fn check_job_disk_dir(&self) -> Result<(), String> {
+        let Some(dir) = &self.job_disk_dir else {
+            return Ok(());
+        };
+        if !plain_absolute(dir) {
+            return Err(format!(
+                "job_disk_dir: `{}` is not an absolute path without `..`",
+                dir.display()
+            ));
+        }
+        if cfg!(not(target_os = "macos")) {
+            return Err(
+                "job_disk_dir: on Linux, put `state_dir` where the jobs' disks should go and leave this out"
+                    .into(),
+            );
+        }
+        if self.sandbox == Sandbox::Container {
+            return Err("job_disk_dir: a container host gives its jobs no disks".into());
+        }
+        let clash = |other: &Path| dir.starts_with(other) || other.starts_with(dir);
+        if clash(&self.state_dir) {
+            return Err(format!(
+                "job_disk_dir: `{}` and the state folder may not hold each other; leave it out to keep the disks there",
+                dir.display()
+            ));
+        }
+        if let Some(macos) = &self.macos
+            && clash(&macos.store)
+        {
+            return Err(format!(
+                "job_disk_dir: `{}` and the macOS store may not hold each other",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// What macOS jobs need: their settings, a Mac whose jobs have machines, and no trusted class.
+    fn check_macos(&self) -> Result<(), String> {
+        let Some(macos) = &self.macos else {
+            if self
+                .labels
+                .iter()
+                .any(|label| label == cf_workflows::MACOS_GPU_LABEL)
+            {
+                return Err(format!(
+                    "labels: `{}` is for a host with `macos` settings",
+                    cf_workflows::MACOS_GPU_LABEL
+                ));
+            }
+            return Ok(());
+        };
+        macos.check()?;
+        if cfg!(not(target_os = "macos")) {
+            return Err("macos: macOS jobs run on a Mac only".into());
+        }
+        if self.sandbox == Sandbox::Container {
+            return Err("macos: a container host runs no macOS machine".into());
+        }
+        if self.class == Class::Trusted {
+            return Err("macos: a trusted host runs main's own Linux jobs alone".into());
+        }
+        Ok(())
     }
 
     /// What a host whose jobs run in containers must have, and what one whose jobs have machines may not.
@@ -431,6 +685,17 @@ impl Config {
         if self.max_jobs.is_some_and(|jobs| jobs != 1) {
             return Err("max_jobs: a trusted host runs one job at a time; say 1 or leave it out".into());
         }
+        if self.cpu_overcommit_percent.is_some_and(|percent| percent != 100) {
+            return Err(
+                "cpu_overcommit_percent: a trusted host runs one machine on its CPUs; say 100 or leave it out".into(),
+            );
+        }
+        if self.overcommit_wait_percent.is_some() {
+            return Err(
+                "overcommit_wait_percent: a trusted host runs one machine on its CPUs and never past them; leave it out"
+                    .into(),
+            );
+        }
         if !self.docker_repos.is_empty() {
             return Err("docker_repos: a trusted host gives no job Docker".into());
         }
@@ -454,6 +719,13 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// Whether this host serves the deploy sets (`cf-deploy`, `cf-deploy-4g`): only a shared host whose jobs run in
+    /// machines of their own. A deploy job holds deploy tokens, so it never runs in a container beside the host's
+    /// kernel, and a trusted host keeps to its own runner group.
+    pub fn serves_deploys(&self) -> bool {
+        self.sandbox == Sandbox::Vm && self.class != Class::Trusted
     }
 
     /// A trusted host's rules, defaults where the file names none; none on a shared host.
@@ -481,15 +753,26 @@ impl Config {
             vcpus: Size::ALL.map(|size| self.vcpus.get(size.label()).copied()),
             ci_bytes: gb_bytes(self.ci_memory_gb.as_ref()),
             ci_cpus: self.ci_cpus,
+            cpu_overcommit_percent: self.cpu_overcommit_percent,
+            hold_wait: self.hold_seconds.map(|seconds| Millis::secs(seconds.into())),
+            overcommit_wait_percent: self.overcommit_wait_percent,
             disk_hold_bytes: gb_bytes(self.disk_hold_gb.as_ref()),
             disk_evict_bytes: gb_bytes(self.disk_stop_gb.as_ref()),
             job_disk_bytes: gb_bytes(self.job_disk_gb.as_ref()),
+            macos_vcpus: self.macos.as_ref().map(|macos| macos.cpus),
+            deploy_reserve: Size::DEPLOY
+                .map(|size| self.deploy_reserve.get(size.label()).copied().unwrap_or(0)),
         }
     }
 
     /// The longest a job may run.
     pub const fn deadline(&self) -> Duration {
         Duration::from_secs(self.deadline_minutes * 60)
+    }
+
+    /// The job disks' own folder ([`Config::job_disk_dir`]), when the file names one.
+    pub fn job_disks(&self) -> Option<cf_vmhost::JobDisks> {
+        self.job_disk_dir.clone().map(cf_vmhost::JobDisks::new)
     }
 
     /// Where the records of machines are kept.
@@ -504,7 +787,7 @@ impl Config {
 
     /// Where the service writes its log.
     pub fn log(&self) -> PathBuf {
-        self.state_dir.join("logs").join("runner.log")
+        cf_daemon::log_tail::log_file(&self.state_dir)
     }
 
     /// The installed program: a copy of its own, so that a build folder can go away.
@@ -585,6 +868,14 @@ const CI_MEMORY_GB_MAX: f64 = 4096.0;
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
+/// An absolute path that goes through no `..`.
+fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+}
+
 fn gb_bytes(gb: Option<&serde_json::Number>) -> Option<u64> {
     // In range by the check: a finite number above 0 and at most DISK_GB_MAX, far inside a u64.
     gb.and_then(serde_json::Number::as_f64)
@@ -717,6 +1008,18 @@ mod tests {
             (
                 |v| v["docker_repos"] = serde_json::json!(["codefusion-cc/codefusion"]),
                 "docker_repos",
+            ),
+            (
+                |v| v["cpu_overcommit_percent"] = 150.into(),
+                "cpu_overcommit_percent",
+            ),
+            (
+                |v| v["cpu_overcommit_percent"] = 101.into(),
+                "cpu_overcommit_percent",
+            ),
+            (
+                |v| v["overcommit_wait_percent"] = 45.into(),
+                "overcommit_wait_percent",
             ),
             (
                 |v| v["public_repos"] = serde_json::json!(["codefusion-cc/codefusion"]),
@@ -883,6 +1186,85 @@ mod tests {
         assert!(with(|v| v["use"] = "sometimes".into()).is_err());
     }
 
+    /// Left out, the disks stay in the state folder and nothing names another folder. Set, it is a folder of its own
+    /// on a Mac whose jobs have machines, which an external volume may hold; never relative, through `..`, the state
+    /// folder or the macOS store, nor on Linux or a container host.
+    #[test]
+    fn a_job_disk_dir_is_optional_and_a_folder_of_its_own_on_a_mac_whose_jobs_have_machines() {
+        let off = with(|_| ()).expect("none");
+        assert_eq!((off.job_disk_dir.as_deref(), off.job_disks()), (None, None));
+        let jobs = "/Volumes/External/codefusion-runner/jobs";
+        let set = with(|v| v["job_disk_dir"] = jobs.into());
+        let refused = |change: &dyn Fn(&mut serde_json::Value), words: &str| {
+            let error = with(|v| change(v)).expect_err(words);
+            assert!(
+                error.starts_with("job_disk_dir:") && error.contains(words),
+                "{error} does not say {words}"
+            );
+        };
+        refused(
+            &|v| v["job_disk_dir"] = "jobs".into(),
+            "absolute path without `..`",
+        );
+        refused(&|v| v["job_disk_dir"] = "".into(), "absolute path without `..`");
+        refused(
+            &|v| v["job_disk_dir"] = "/Volumes/External/../Users/someone/jobs".into(),
+            "absolute path without `..`",
+        );
+        if cfg!(not(target_os = "macos")) {
+            assert!(
+                set.expect_err("Linux")
+                    .contains("on Linux, put `state_dir` where"),
+                "Linux moves the state folder instead"
+            );
+            return;
+        }
+        let set = set.expect("an external volume");
+        assert_eq!(set.job_disk_dir.as_deref(), Some(Path::new(jobs)));
+        assert_eq!(set.job_disks(), Some(cf_vmhost::JobDisks::new(jobs)));
+        let state = "/Users/someone/Library/Application Support/CodeFusion Runner";
+        refused(
+            &|v| v["job_disk_dir"] = state.into(),
+            "the state folder may not hold each other",
+        );
+        refused(
+            &|v| v["job_disk_dir"] = format!("{state}/jobs").into(),
+            "the state folder may not hold each other",
+        );
+        refused(
+            &|v| v["job_disk_dir"] = "/Users/someone/Library".into(),
+            "the state folder may not hold each other",
+        );
+        // A name that only starts like the state folder's is another folder.
+        with(|v| v["job_disk_dir"] = format!("{state} jobs").into()).expect("another folder");
+        refused(
+            &|v| {
+                macos(v);
+                v["job_disk_dir"] = "/Volumes/External/codefusion-runner/macos/jobs".into();
+            },
+            "the macOS store may not hold each other",
+        );
+        refused(
+            &|v| {
+                macos(v);
+                v["job_disk_dir"] = "/Volumes/External/codefusion-runner".into();
+            },
+            "the macOS store may not hold each other",
+        );
+        with(|v| {
+            macos(v);
+            v["job_disk_dir"] = jobs.into();
+        })
+        .expect("beside the store");
+        refused(
+            &|v| {
+                container(v);
+                v["job_disk_dir"] = jobs.into();
+            },
+            "a container host gives its jobs no disks",
+        );
+    }
+
     #[test]
     fn a_build_folder_is_optional_absolute_and_on_no_external_volume() {
         assert_eq!(with(|_| ()).expect("no build folder").build_folder, None);
@@ -974,6 +1356,246 @@ mod tests {
             assert!(with(|v| v["docker_max_jobs"] = max.into()).is_err(), "{max}");
         }
         assert!(with(|v| v["docker_max_jobs"] = 8.into()).is_ok());
+    }
+
+    fn macos(v: &mut serde_json::Value) {
+        v["macos"] = serde_json::json!({
+            "store": "/Volumes/External/codefusion-runner/macos",
+            "image": "v1",
+            "image_sha256": "ab".repeat(32),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_settings_give_the_host_cf_macos_gpu_and_one_or_two_jobs_at_once() {
+        let host = with(macos).expect("macOS settings");
+        let set = host.macos.as_ref().expect("macos");
+        assert_eq!(
+            (set.store.to_str(), set.image.as_str(), set.max_jobs),
+            (Some("/Volumes/External/codefusion-runner/macos"), "v1", 1)
+        );
+        assert_eq!(host.labels, ["cf-macos", "cf-macos-gpu"]);
+        assert!(
+            host.only_labels.is_empty(),
+            "the host still serves its other jobs"
+        );
+        let listed = with(|v| {
+            macos(v);
+            v["labels"] = serde_json::json!(["cf-macos-gpu", "cf-macos"]);
+        })
+        .expect("the label listed already");
+        assert_eq!(listed.labels, ["cf-macos-gpu", "cf-macos"], "not added twice");
+        for (max, ok) in [(0, false), (1, true), (2, true), (3, false)] {
+            let made = with(|v| {
+                macos(v);
+                v["macos"]["max_jobs"] = max.into();
+            });
+            assert_eq!(made.is_ok(), ok, "max_jobs {max}: {made:?}");
+            if let Err(error) = made {
+                assert!(error.contains("macos.max_jobs: 1 or 2"), "{error}");
+            }
+        }
+        assert_eq!(
+            with(|v| {
+                macos(v);
+                v["macos"]["max_jobs"] = 2.into();
+            })
+            .expect("two")
+            .macos
+            .expect("macos")
+            .settings()
+            .max_jobs,
+            2
+        );
+    }
+
+    /// A macOS machine's vCPUs: 4 left out, at least 2, and counted by the budget, which refuses more than CI may use
+    /// on the host.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpus_are_4_left_out_and_at_least_2() {
+        assert_eq!(with(macos).expect("default").limits().macos_vcpus, Some(4));
+        assert_eq!(with(|_| ()).expect("none").limits().macos_vcpus, None);
+        for (cpus, ok) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (6, true),
+            (CI_CPUS_MAX, true),
+            (CI_CPUS_MAX + 1, false),
+        ] {
+            let made = with(|v| {
+                macos(v);
+                v["macos"]["cpus"] = cpus.into();
+            });
+            assert_eq!(made.is_ok(), ok, "cpus {cpus}: {made:?}");
+            match made {
+                Ok(config) => assert_eq!(config.limits().macos_vcpus, Some(cpus)),
+                Err(error) => assert!(error.contains("macos.cpus: from 2"), "{error}"),
+            }
+        }
+        refused_cpus(-1);
+        refused_cpus("6");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refused_cpus(cpus: impl Into<serde_json::Value>) {
+        let made = with(|v| {
+            macos(v);
+            v["macos"]["cpus"] = cpus.into();
+        });
+        assert!(made.is_err(), "{made:?}");
+    }
+
+    #[test]
+    fn macos_settings_with_a_store_or_image_no_job_could_use_are_refused() {
+        let refused = |change: &dyn Fn(&mut serde_json::Value), words: &str| {
+            let error = with(|v| {
+                macos(v);
+                change(v);
+            })
+            .expect_err(words);
+            assert!(error.contains(words), "{error} does not say {words}");
+        };
+        refused(&|v| v["macos"]["store"] = "relative/macos".into(), "macos.store");
+        refused(
+            &|v| v["macos"]["store"] = "/Volumes/External/../Users/macos".into(),
+            "without `..`",
+        );
+        refused(&|v| v["macos"]["image"] = "../v1".into(), "macos.image");
+        refused(&|v| v["macos"]["image"] = "".into(), "macos.image");
+        refused(
+            &|v| v["macos"]["image_sha256"] = "AB".repeat(32).into(),
+            "macos.image_sha256",
+        );
+        refused(
+            &|v| v["macos"]["image_sha256"] = "ab".repeat(31).into(),
+            "macos.image_sha256",
+        );
+        refused(&|v| v["macos"]["image_sha256"] = "".into(), "macos.image_sha256");
+        refused(&|v| v["macos"]["cache"] = true.into(), "unknown field `cache`");
+        refused(
+            &|v| {
+                v["macos"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("image")
+                    .map(drop)
+                    .unwrap_or(())
+            },
+            "missing field `image`",
+        );
+        #[cfg(not(target_os = "macos"))]
+        refused(&|_| (), "macOS jobs run on a Mac only");
+        #[cfg(target_os = "macos")]
+        refused(&container, "a container host runs no macOS machine");
+        let error =
+            with(|v| v["labels"] = serde_json::json!(["cf-macos", "cf-macos-gpu"])).expect_err("no settings");
+        assert!(
+            error.contains("`cf-macos-gpu` is for a host with `macos` settings"),
+            "{error}"
+        );
+        assert_eq!(with(|_| ()).expect("none").macos, None);
+    }
+
+    /// Deploy jobs hold deploy tokens: they run only in machines of their own on a shared host. A container host and
+    /// a trusted host make no deploy set and serve none a workflow names, whatever other labels it has.
+    #[test]
+    fn only_a_shared_host_of_machines_serves_deploy_sets() {
+        use cf_workflows::LabelSet;
+        let deploys = |labels: &[&str]| LabelSet::new(labels.iter().copied());
+        let machines = crate::service::serve_policy(&with(|_| ()).expect("config"));
+        assert!(machines.deploy_sets);
+        assert!(machines.serves_labels(&deploys(&["cf-deploy"])));
+        assert!(machines.serves_labels(&deploys(&["cf-deploy-4g"])));
+        for host in [
+            with(container).expect("a container host"),
+            with(|v| {
+                container(v);
+                v["labels"] = serde_json::json!(["cf-linux", "cf-container", "cf-ops"]);
+                v["only_labels"] = serde_json::json!(["cf-ops"]);
+            })
+            .expect("labels of its own"),
+        ] {
+            assert!(!host.serves_deploys());
+            let policy = crate::service::serve_policy(&host);
+            assert!(!policy.deploy_sets, "a container host makes no deploy set");
+            for labels in [
+                &["cf-deploy"][..],
+                &["cf-deploy-4g"],
+                &["cf-deploy", "cf-container"],
+                &["cf-deploy-4g", "cf-ops"],
+            ] {
+                assert_eq!(
+                    policy.labels_refusal(&deploys(labels)),
+                    Some("this host serves no deploy jobs"),
+                    "{labels:?}"
+                );
+            }
+            assert!(policy.serves_labels(&deploys(&["cf-2g", "cf-container"])));
+        }
+    }
+
+    #[test]
+    fn deploy_reserve_names_deploy_labels_and_counts_a_machine_host_serves() {
+        let reserve = |reserve: serde_json::Value| with(move |v| v["deploy_reserve"] = reserve);
+        assert_eq!(
+            reserve(serde_json::json!({}))
+                .expect("none")
+                .limits()
+                .deploy_reserve,
+            [0, 0]
+        );
+        assert_eq!(
+            reserve(serde_json::json!({"cf-deploy": 1, "cf-deploy-4g": 2}))
+                .expect("both")
+                .limits()
+                .deploy_reserve,
+            [1, 2]
+        );
+        assert_eq!(
+            reserve(serde_json::json!({"cf-deploy-4g": 1}))
+                .expect("one")
+                .limits()
+                .deploy_reserve,
+            [0, 1]
+        );
+        let refused = |value: serde_json::Value, said: &str| {
+            let error = reserve(value).expect_err("refused");
+            assert!(error.contains(said), "{error}");
+        };
+        refused(
+            serde_json::json!({"cf-2g": 1}),
+            "deploy_reserve: `cf-2g` is no deploy label: cf-deploy or cf-deploy-4g, in lowercase",
+        );
+        refused(
+            serde_json::json!({"cf-deploy": 9}),
+            "deploy_reserve: cf-deploy between 0 and 8",
+        );
+        let error = with(|v| {
+            container(v);
+            v["deploy_reserve"] = serde_json::json!({"cf-deploy": 1});
+        })
+        .expect_err("a container host");
+        assert_eq!(
+            error,
+            "deploy_reserve: a container host serves no deploy sets; deploys run in machines of their own"
+        );
+        assert!(
+            with(|v| {
+                container(v);
+                v["deploy_reserve"] = serde_json::json!({"cf-deploy": 0});
+            })
+            .is_ok(),
+            "0 keeps nothing"
+        );
+        let error =
+            with(|v| v["vcpus"] = serde_json::json!({"cf-deploy-4g": 2})).expect_err("a twin's vCPUs");
+        assert!(
+            error.contains("vcpus: `cf-deploy-4g` has the vCPUs of cf-4g; set those"),
+            "{error}"
+        );
     }
 
     /// A container host: its engine.
@@ -1098,6 +1720,35 @@ mod tests {
             Some("only_labels: `cf-2g` is not one of the host's labels"),
             "a size is no host label"
         );
+    }
+
+    #[test]
+    fn cf_ops_jobs_go_first_unless_the_file_names_other_labels_or_none() {
+        assert_eq!(with(|_| ()).expect("config").first_labels, ["cf-ops"]);
+        let set = |first: serde_json::Value| with(|v| v["first_labels"] = first);
+        assert_eq!(
+            set(serde_json::json!([])).expect("set").first_labels,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            set(serde_json::json!(["cf-release", "cf-ops"]))
+                .expect("set")
+                .first_labels,
+            ["cf-release", "cf-ops"],
+            "a label the host does not have is fine: no such job comes"
+        );
+        assert_eq!(
+            set(serde_json::json!(["cf-ops", "cf-ops"])).err().as_deref(),
+            Some("first_labels: `cf-ops` is listed twice")
+        );
+        // A deploy label asks for a size of machine: its jobs go first already.
+        for wrong in ["cf-2g", "cf-deploy", "cf-deploy-4g", "ops", "CF-OPS", ""] {
+            let refused = set(serde_json::json!([wrong])).err().unwrap_or_default();
+            assert!(
+                refused.starts_with(&format!("first_labels: `{wrong}` is no host label")),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
@@ -1282,6 +1933,150 @@ mod tests {
         ] {
             assert!(with(|v| v["ci_cpus"] = cpus.clone()).is_err(), "{cpus}");
         }
+    }
+
+    #[test]
+    fn the_cpu_wait_limit_is_a_whole_percent_from_10_to_100() {
+        assert_eq!(
+            Config::parse(WHOLE)
+                .expect("config")
+                .limits()
+                .overcommit_wait_percent,
+            None,
+            "the budget's 40 unless set"
+        );
+        for percent in [10, 11, 45, 99, 100] {
+            assert_eq!(
+                with(|v| v["overcommit_wait_percent"] = percent.into())
+                    .map(|c| c.limits().overcommit_wait_percent),
+                Ok(Some(percent)),
+            );
+        }
+        for percent in [0, 1, 9, 101, 1000] {
+            let error = with(|v| v["overcommit_wait_percent"] = percent.into()).expect_err("refused");
+            assert_eq!(
+                error, "overcommit_wait_percent: a whole number from 10 to 100 (stops nothing)",
+                "{percent}"
+            );
+        }
+        for percent in [
+            serde_json::json!(-1),
+            serde_json::json!(45.5),
+            serde_json::json!("45"),
+            serde_json::json!(true),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert!(
+                with(|v| v["overcommit_wait_percent"] = percent.clone()).is_err(),
+                "{percent}"
+            );
+        }
+        // The budget takes what the file says, and refuses what it would not.
+        let facts = cf_budget::HostFacts {
+            total_bytes: 64 << 30,
+            cores: 8,
+        };
+        let limited = |percent| {
+            cf_budget::Settings::for_headless(facts, 0).limited(&Limits {
+                overcommit_wait_percent: Some(percent),
+                ..Limits::default()
+            })
+        };
+        assert_eq!(limited(10).map(|s| s.overcommit_wait_percent), Ok(10));
+        assert_eq!(limited(100).map(|s| s.overcommit_wait_percent), Ok(100));
+        assert!(limited(9).is_err() && limited(101).is_err());
+    }
+
+    #[test]
+    fn the_cpu_overcommit_is_a_whole_percent_from_100_to_200() {
+        assert_eq!(
+            Config::parse(WHOLE)
+                .expect("config")
+                .limits()
+                .cpu_overcommit_percent,
+            None,
+            "off unless set"
+        );
+        for percent in [100, 101, 150, 200] {
+            assert_eq!(
+                with(|v| v["cpu_overcommit_percent"] = percent.into())
+                    .map(|c| c.limits().cpu_overcommit_percent),
+                Ok(Some(percent)),
+            );
+        }
+        for percent in [0, 1, 99, 201, 300] {
+            let error = with(|v| v["cpu_overcommit_percent"] = percent.into()).expect_err("refused");
+            assert_eq!(
+                error, "cpu_overcommit_percent: a whole number from 100 (none) to 200",
+                "{percent}"
+            );
+        }
+        for percent in [
+            serde_json::json!(-1),
+            serde_json::json!(150.5),
+            serde_json::json!("150"),
+            serde_json::json!(true),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert!(
+                with(|v| v["cpu_overcommit_percent"] = percent.clone()).is_err(),
+                "{percent}"
+            );
+        }
+        assert_eq!(
+            with(|v| v["cpu_overcommit_percent"] = serde_json::Value::Null)
+                .map(|c| c.limits().cpu_overcommit_percent),
+            Ok(None)
+        );
+        // A trusted host saying 100 says nothing.
+        assert!(trusted_with(|v| v["cpu_overcommit_percent"] = 100.into()).is_ok());
+    }
+
+    #[test]
+    fn the_hold_is_whole_seconds_from_0_to_300() {
+        assert_eq!(
+            Config::parse(WHOLE).expect("config").limits().hold_wait,
+            None,
+            "the budget's two minutes unless set"
+        );
+        for seconds in [0u32, 1, 120, 300] {
+            assert_eq!(
+                with(|v| v["hold_seconds"] = seconds.into()).map(|c| c.limits().hold_wait),
+                Ok(Some(Millis::secs(seconds.into()))),
+            );
+        }
+        for seconds in [301u64, 3600, u64::from(u32::MAX)] {
+            assert_eq!(
+                with(|v| v["hold_seconds"] = seconds.into()).map(|c| c.limits().hold_wait),
+                Err(format!(
+                    "hold_seconds: {seconds} is over 300, after which GitHub takes back a job no Actions runner took"
+                )),
+            );
+        }
+        for seconds in [
+            serde_json::json!(-1),
+            serde_json::json!(120.5),
+            serde_json::json!("120"),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert!(
+                with(|v| v["hold_seconds"] = seconds.clone()).is_err(),
+                "{seconds}"
+            );
+        }
+        // What the file says is what the budget runs with.
+        let settings = Settings::for_host(
+            cf_budget::HostFacts {
+                total_bytes: 16 * cf_budget::GIB,
+                cores: 8,
+            },
+            Mode::Dedicated,
+        );
+        let limits = with(|v| v["hold_seconds"] = 300.into()).expect("config").limits();
+        assert_eq!(
+            settings.limited(&limits).map(|s| s.hold_wait),
+            Ok(Millis::secs(300))
+        );
     }
 
     #[test]

@@ -33,6 +33,7 @@ impl FakeHost {
                 on_battery: false,
                 disk_free_bytes: 1024 * GIB,
                 disk_reclaimable_bytes: 0,
+                cpu_busy_percent: None,
             },
             failure: None,
             reads: 0,

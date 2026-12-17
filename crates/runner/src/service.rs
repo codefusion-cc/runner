@@ -137,12 +137,12 @@ fn console(config: &Config) -> Result<Option<(String, Secret<String>)>, String> 
 }
 
 /// The budget's numbers on this host under the configuration: the defaults with what the file sets on top, checked
-/// against the state folder's file system of `disk_bytes` (0 checks nothing against it), with what its disk settings
+/// against the file systems of `disks` ([`disks_of`]; 0 checks nothing against one), with what its disk settings
 /// leave short of.
 fn budget_of(
     facts: HostFacts,
     config: &Config,
-    disk_bytes: u64,
+    disks: (u64, Option<u64>),
 ) -> Result<(Settings, Option<DiskShort>), String> {
     cf_daemon::budget_settings::<This>(
         facts,
@@ -150,7 +150,16 @@ fn budget_of(
         config.class == Class::Trusted,
         config.sandbox,
         &config.limits(),
-        disk_bytes,
+        disks,
+    )
+}
+
+/// The sizes of the file systems jobs write to under the configuration: the state folder's, and the job disks' own
+/// folder's when the file names one (0 while its volume is not mounted).
+fn disks_of(config: &Config) -> (u64, Option<u64>) {
+    (
+        state_disk_bytes::<This>(&config.state_dir),
+        cf_daemon::job_disks_bytes::<This>(config.job_disks().as_ref()),
     )
 }
 
@@ -162,10 +171,10 @@ fn startable(path: &Path) -> Result<Config, String> {
     let config = Config::load(path)?;
     #[cfg(target_os = "macos")]
     crate::config::check_beside_old_manager(&config, &home()?, &hostname())?;
-    let facts = This::host(Path::new("/"))
+    let facts = This::host(Path::new("/"), &[])
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM))?;
-    budget_of(facts, &config, state_disk_bytes::<This>(&config.state_dir))?;
+    budget_of(facts, &config, disks_of(&config))?;
     installed_image(&config)?;
     app(&config)?;
     console(&config)?;
@@ -252,6 +261,23 @@ impl SettingsFile for ConfigFile {
     }
 }
 
+/// What this host serves, from its file.
+pub(crate) fn serve_policy(config: &Config) -> ServePolicy {
+    ServePolicy {
+        repos: config.repos.clone(),
+        public_repos: config.public_repos.clone(),
+        docker_repos: config.docker_repos.clone(),
+        docker_max_jobs: config.docker_max_jobs,
+        host_labels: config.labels.clone(),
+        only_labels: config.only_labels.clone(),
+        first_labels: config.first_labels.clone(),
+        deploy_sets: config.serves_deploys(),
+        trusted: config.trusted_policy(),
+        macos: config.macos.as_ref().map(crate::config::MacOsConfig::settings),
+        job_disks: config.job_disks(),
+    }
+}
+
 /// A name for one version of a file's bytes, within one Runner's life.
 fn version_of(bytes: &[u8]) -> String {
     use std::hash::{Hash as _, Hasher as _};
@@ -308,15 +334,7 @@ fn service(
         mode: config.mode(),
         sandbox: (config.sandbox, config.engine.clone()),
         limits: config.limits(),
-        policy: ServePolicy {
-            repos: config.repos.clone(),
-            public_repos: config.public_repos.clone(),
-            docker_repos: config.docker_repos.clone(),
-            docker_max_jobs: config.docker_max_jobs,
-            host_labels: config.labels.clone(),
-            only_labels: config.only_labels.clone(),
-            trusted: config.trusted_policy(),
-        },
+        policy: serve_policy(config),
         console: console(config)?,
         stand_in: None,
         updates,
@@ -417,6 +435,34 @@ pub fn daemon(config: &Path) -> Result<(), String> {
     ran
 }
 
+/// How long the Runner has to end after a signal before it ends at once: under launchd's `ExitTimeOut` (60 s) and
+/// systemd's `TimeoutStopSec` (90 s), and well over the closing of its sessions at GitHub.
+pub const END_WAIT: Duration = Duration::from_secs(55);
+
+/// Set once the service ended after a signal: [`end_on_signal`] waits for it.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Waits on a thread of its own for a signal (`stop`), then has the service end (`trigger`), and ends the program
+/// (`end`) when the service has not ended (`ended`) within `wait`: a loop held up by a call that never returns (an
+/// open on a volume macOS holds) would not see the signal, and the service manager would wait on it for good.
+/// Machines that stand go on and the Runner that starts next finds them, as after any end.
+fn end_on_signal(
+    stop: &AtomicBool,
+    ended: &AtomicBool,
+    wait: Duration,
+    trigger: impl FnOnce(),
+    end: impl FnOnce(),
+) {
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    trigger();
+    hold_until(std::time::Instant::now() + wait, ended);
+    if !ended.load(Ordering::Relaxed) {
+        end();
+    }
+}
+
 /// Waits until `until`, or until `stop` is set.
 fn hold_until(until: std::time::Instant, stop: &AtomicBool) {
     while std::time::Instant::now() < until && !stop.load(Ordering::Relaxed) {
@@ -473,12 +519,20 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         )?;
         let (trigger, stop) = cf_scaleset::shutdown();
         watch_signals();
-        tokio::spawn(async move {
-            while !STOP.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            trigger.trigger();
-        });
+        std::thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                end_on_signal(&STOP, &ENDED, END_WAIT, || trigger.trigger(), || {
+                    tracing::error!(
+                        wait_s = END_WAIT.as_secs(),
+                        "the Runner did not end after the signal: it ends now; machines that stand go on and are found again"
+                    );
+                    // Not an end in order: an update under way counts a program that had to be ended as a failed
+                    // start, and puts the one before back after three.
+                    std::process::exit(1);
+                });
+            })
+            .map_err(|error| format!("no thread for signals: {error}"))?;
         tracing::info!(version = VERSION, machine = %config.machine, "the Runner starts");
         if let Some(policy) = config.trusted_policy() {
             match trusted_rules(&policy) {
@@ -516,6 +570,7 @@ fn run_daemon(config: &Path) -> Result<(), String> {
             () = stays_up => {}
         }
         tracing::info!("the Runner ends; machines that stand go on and are found again");
+        ENDED.store(true, Ordering::Relaxed);
         Ok(())
     });
     // An update's build is ended with the Runner (the console sends its command again to the one that starts
@@ -524,6 +579,9 @@ fn run_daemon(config: &Path) -> Result<(), String> {
         updates.end();
     }
     runtime.shutdown_timeout(Duration::from_secs(5));
+    // Nothing is filtered any more: the record's copies of the secrets are zeroed. A value a task that did not end
+    // still holds stays where that task has it, until the process ends.
+    cf_secret::forget_held();
     if ran.is_ok()
         && let Some(state) = installed_state(&program)
         && let Err(error) = update::ended_in_order(state, VERSION)
@@ -690,7 +748,7 @@ pub fn enroll(config: &Path) -> Result<(), String> {
     if let Some(said) = This::keep_state(&config.state_dir) {
         eprintln!("note: {said}");
     }
-    let facts = This::host(&config.state_dir)
+    let facts = This::host(&config.state_dir, &[])
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM))?;
     let enrolled = runtime(1)?
@@ -730,8 +788,8 @@ pub fn enroll(config: &Path) -> Result<(), String> {
 /// What this host gives jobs under the configuration, as lines of `check`: the sizes it runs, with their CPUs, and
 /// how many of the commonest fit side by side ([`room_line`]); then the disk limits they run under ([`disk_line`]).
 fn room(config: &Config) -> Vec<Result<String, String>> {
-    let disk = state_disk_bytes::<This>(&config.state_dir);
-    let read = This::host(Path::new("/"))
+    let disk = disks_of(config);
+    let read = This::host(Path::new("/"), &[])
         .and_then(|host| host.facts())
         .map_err(|error| format!("{}: {error}", This::SYSTEM));
     let (facts, (settings, short)) = match read.and_then(|facts| Ok((facts, budget_of(facts, config, disk)?)))
@@ -752,12 +810,27 @@ fn room(config: &Config) -> Vec<Result<String, String>> {
     ]
 }
 
-/// [`room`]'s line of the disk limits on a state folder's file system of `disk_bytes` (0: not known), with what they
-/// leave short of.
-fn disk_line(settings: &Settings, disk_bytes: u64, short: Option<DiskShort>) -> String {
-    let disk = match disk_bytes {
-        0 => "the size of its file system cannot be read".to_string(),
-        bytes => format!("its file system has {}", gib(bytes)),
+/// [`room`]'s line of the disk limits on a state folder's file system of `disk_bytes` (0: not known), and the job
+/// disks' own one when they have one ([`disks_of`]), with what they leave short of.
+fn disk_line(
+    settings: &Settings,
+    (disk_bytes, job_disks_bytes): (u64, Option<u64>),
+    short: Option<DiskShort>,
+) -> String {
+    let size = |bytes| match bytes {
+        0 => "cannot be read".to_string(),
+        bytes => format!("has {}", gib(bytes)),
+    };
+    let disk = match job_disks_bytes {
+        None => match disk_bytes {
+            0 => "the size of its file system cannot be read".to_string(),
+            bytes => format!("its file system has {}", gib(bytes)),
+        },
+        Some(jobs) => format!(
+            "both file systems: the state folder's {}, the job disks' {}",
+            size(disk_bytes),
+            size(jobs)
+        ),
     };
     let line = format!(
         "no job starts under {} free disk, a job is stopped under {}, each job's disk is {}; {disk}",
@@ -781,8 +854,28 @@ fn room_line(facts: HostFacts, settings: &Settings, whose: &str, when: &str) -> 
     let ci = settings.ci_bytes.map_or(String::new(), |bytes| {
         format!(" (memory for CI {}, each machine with its overhead)", gib(bytes))
     });
+    let overcommit = if settings.cpu_overcommit_percent > 100 {
+        format!(
+            " carrying {} vCPUs ({}%, while the cores have room)",
+            settings.booked_cpus(settings.away.cpus),
+            settings.cpu_overcommit_percent
+        )
+    } else {
+        String::new()
+    };
+    let kept: Vec<String> = Size::DEPLOY
+        .into_iter()
+        .zip(settings.deploy_reserve)
+        .filter(|(_, count)| *count > 0)
+        .map(|(size, count)| format!("{count} {}", size.label()))
+        .collect();
+    let kept = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("; kept for deploys: {}", kept.join(", "))
+    };
     format!(
-        "{} and {} cores, {whose}: {} and {} CPUs for machines{ci}{when}; {}; {} cf-4g side by side",
+        "{} and {} cores, {whose}: {} and {} CPUs for machines{overcommit}{ci}{when}; {}; {} cf-4g side by side{kept}",
         gib(facts.total_bytes),
         facts.cores,
         gib(settings.away.cap_bytes),
@@ -845,12 +938,12 @@ fn memory_now(settings: &Settings, reading: &HostReading) -> String {
 
 /// What the host reads at this moment, as a line of `check`. A look, not something an install needs.
 fn now_line(config: &Config) -> String {
-    let read = This::host(Path::new("/")).and_then(|mut host| {
+    let read = This::host(Path::new("/"), &[]).and_then(|mut host| {
         let facts = host.facts()?;
         Ok((facts, host.read()?))
     });
     match read {
-        Ok((facts, reading)) => match budget_of(facts, config, 0) {
+        Ok((facts, reading)) => match budget_of(facts, config, (0, None)) {
             Ok((settings, _)) => memory_now(&settings, &reading),
             Err(error) => error,
         },
@@ -908,6 +1001,7 @@ fn common_needs(config: &Config, program: &Path) -> Vec<Result<String, String>> 
         This::fit(program).map(|()| format!("{} can start machines", program.display())),
     ];
     lines.extend(room(config));
+    lines.extend(config.job_disks().map(|disks| job_disks_line(&disks)));
     // Right after the image: the engine must hold it too.
     if let Some(socket) = &config.engine {
         lines.insert(1, cf_vmm_oci::probe(socket, &config.image));
@@ -926,6 +1020,33 @@ fn common_needs(config: &Config, program: &Path) -> Vec<Result<String, String>> 
     }
     lines.extend(config.trusted_policy().map(|policy| trusted_rules(&policy)));
     lines
+}
+
+/// Where Linux jobs' disks go when the file names their own folder, with the free space of its volume, or why no
+/// Linux job would run here now. Nothing is made: a folder not there yet the Runner makes.
+fn job_disks_line(disks: &cf_vmhost::JobDisks) -> Result<String, String> {
+    disks
+        .would_be_ready()
+        .map_err(|why| format!("Linux jobs' disks: {why}; no Linux job runs here until it is"))?;
+    let free = disks.measured(|folder| {
+        This::host(folder, &[])
+            .and_then(|mut host| host.read())
+            .ok()
+            .map(|reading| reading.disk_free_bytes)
+    });
+    let size = disks.measured(This::disk_bytes);
+    Ok(match (free, size) {
+        (Some(free), Some(size)) => format!(
+            "Linux jobs' disks in {}: its volume has {} free of {}",
+            disks.dir.display(),
+            gib(free),
+            gib(size)
+        ),
+        _ => format!(
+            "Linux jobs' disks in {}: the free space of its volume cannot be read",
+            disks.dir.display()
+        ),
+    })
 }
 
 /// What a trusted host runs, or why its rules refuse every job: an install waits for rules that hold, and a running
@@ -973,9 +1094,11 @@ pub fn check(config: &Path, github: bool) -> Result<(), String> {
         // that runs leaves in the real one (machines, records, job events), and a look must change none of that.
         let scratch = crate::vm::Scratch::new("check")?;
         let github = looking(app_and_key(&config)?);
+        // Nor may it sweep the job disks' folder, whose jobs the scratch state folder does not know.
         let probe = Config {
             state_dir: scratch.path().to_path_buf(),
             console: None,
+            job_disk_dir: None,
             ..config.clone()
         };
         let (served, problems) = runtime(1)?.block_on(async {
@@ -1164,6 +1287,124 @@ mod tests {
     use super::*;
     use cf_budget::Limits;
 
+    /// `check` says where Linux jobs' disks go and how free their volume is, or why no Linux job would run, and makes
+    /// nothing; the disk limits' line names both file systems. Without the setting, there is no such line and the
+    /// disk line reads as before.
+    #[test]
+    fn check_says_where_job_disks_go_with_their_volumes_free_space_or_why_not_and_makes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("a folder");
+        let root = std::fs::canonicalize(root.path()).expect("the folder itself");
+        let disks = cf_vmhost::JobDisks {
+            dir: root.join("jobs"),
+            volumes: root.join("Volumes"),
+        };
+        let line = job_disks_line(&disks).expect("a folder the Runner makes");
+        let start = format!("Linux jobs' disks in {}: its volume has ", disks.dir.display());
+        assert!(
+            line.starts_with(&start) && line.contains(" GiB free of ") && line.ends_with(" GiB"),
+            "{line}"
+        );
+        assert!(!disks.dir.exists(), "check made the folder");
+        std::fs::create_dir(&disks.dir).expect("a folder");
+        std::fs::set_permissions(&disks.dir, std::fs::Permissions::from_mode(0o777)).expect("open to all");
+        let why = job_disks_line(&disks).expect_err("others can write it");
+        assert!(
+            why.starts_with("Linux jobs' disks: ") && why.ends_with("; no Linux job runs here until it is"),
+            "{why}"
+        );
+        let gone = cf_vmhost::JobDisks {
+            dir: root.join("Volumes/External/jobs"),
+            volumes: root.join("Volumes"),
+        };
+        std::fs::create_dir_all(root.join("Volumes/External")).expect("a plain folder");
+        let why = job_disks_line(&gone).expect_err("no volume");
+        assert!(why.contains("of the job disks is not mounted"), "{why}");
+        assert!(!gone.dir.exists(), "check made a folder in the volume's place");
+
+        let settings = This::settings(
+            This::host(Path::new("/"), &[])
+                .and_then(|host| host.facts())
+                .expect("facts"),
+            cf_budget::Mode::Dedicated,
+            false,
+            cf_budget::Sandbox::Vm,
+        );
+        let off = disk_line(&settings, (10 * cf_budget::GIB, None), None);
+        assert!(off.ends_with("; its file system has 10.00 GiB"), "{off}");
+        let both = disk_line(&settings, (10 * cf_budget::GIB, Some(200 * cf_budget::GIB)), None);
+        assert!(
+            both.ends_with(
+                "; both file systems: the state folder's has 10.00 GiB, the job disks' has 200.00 GiB"
+            ),
+            "{both}"
+        );
+        let unread = disk_line(&settings, (10 * cf_budget::GIB, Some(0)), None);
+        assert!(unread.ends_with("the job disks' cannot be read"), "{unread}");
+    }
+
+    /// [`end_on_signal`] on a thread, with `stop` set: whether the service was asked to end, and whether the program
+    /// was ended, once the thread is done.
+    fn after_signal(ends_within: Option<Duration>, wait: Duration) -> (bool, bool, Duration) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+        let triggered = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (stop, ended, triggered, killed) =
+                (stop.clone(), ended.clone(), triggered.clone(), killed.clone());
+            std::thread::spawn(move || {
+                end_on_signal(
+                    &stop,
+                    &ended,
+                    wait,
+                    || triggered.store(true, Ordering::Relaxed),
+                    || killed.store(true, Ordering::Relaxed),
+                );
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !triggered.load(Ordering::Relaxed),
+            "asked to end before any signal"
+        );
+        let began = std::time::Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        if let Some(after) = ends_within {
+            std::thread::sleep(after);
+            ended.store(true, Ordering::Relaxed);
+        }
+        watcher.join().expect("the watcher");
+        (
+            triggered.load(Ordering::Relaxed),
+            killed.load(Ordering::Relaxed),
+            began.elapsed(),
+        )
+    }
+
+    /// A service held up after the signal (its loop in a call that never returns) does not keep the program from
+    /// ending: it ends once the wait is over, not before.
+    #[test]
+    fn a_runner_held_up_after_a_signal_ends_once_the_wait_is_over() {
+        let (triggered, killed, took) = after_signal(None, Duration::from_millis(600));
+        assert!(triggered, "the service was not asked to end");
+        assert!(killed, "a Runner held up after the signal was left running");
+        assert!(
+            took >= Duration::from_millis(600),
+            "ended before its wait: {took:?}"
+        );
+    }
+
+    /// A service that ends in time after the signal ends as it always did: the program is not ended for it.
+    #[test]
+    fn a_runner_that_ends_in_time_after_a_signal_is_not_ended_for_it() {
+        let (triggered, killed, took) =
+            after_signal(Some(Duration::from_millis(100)), Duration::from_secs(5));
+        assert!(triggered, "the service was not asked to end");
+        assert!(!killed, "a Runner that ended in time was ended");
+        assert!(took < Duration::from_secs(5), "waited the whole wait: {took:?}");
+    }
+
     /// A folder a Runner could start in: its state folder with image `2026.10.1` installed and a token for the
     /// console, and `config.json`, which `write` writes with the mode a settings file must have.
     struct Startable {
@@ -1324,13 +1565,13 @@ mod tests {
         let gib = cf_budget::GIB;
         here.write(&here.text("2026.10.1", ""));
         let file = here.file();
-        let facts = This::host(Path::new("/"))
+        let facts = This::host(Path::new("/"), &[])
             .and_then(|host| host.facts())
             .expect("facts");
         let budget = |more: &str| {
             here.write(&here.text("2026.10.1", more));
             let config = Config::load(&here.path).expect("a file");
-            budget_of(facts, &config, state_disk_bytes::<This>(&config.state_dir)).map(|(settings, _)| {
+            budget_of(facts, &config, disks_of(&config)).map(|(settings, _)| {
                 (
                     settings.disk_hold_bytes,
                     settings.disk_evict_bytes,

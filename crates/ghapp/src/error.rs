@@ -16,6 +16,20 @@ pub struct StatusError {
     pub retry_after: Option<Duration>,
     /// GitHub's clock when it answered, from the `Date` header, in seconds since the epoch.
     pub server_time: Option<i64>,
+    /// What the answer said of the rate limit the call counts against, when it said it. Boxed: every call's error
+    /// carries this type, and it stays small.
+    pub rate: Option<Box<RateBudget>>,
+}
+
+/// What GitHub said of a rate limit in one answer (`x-ratelimit-remaining`, `x-ratelimit-limit`, `x-ratelimit-reset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateBudget {
+    /// The calls left until the reset.
+    pub remaining: u64,
+    /// The calls the limit allows until the reset; none when the answer did not say.
+    pub limit: Option<u64>,
+    /// When the limit resets, in seconds since 1970 by GitHub's clock.
+    pub reset: i64,
 }
 
 impl StatusError {
@@ -24,6 +38,12 @@ impl StatusError {
     pub fn is_rate_limited(&self) -> bool {
         self.status == 429
             || (self.status == 403 && (self.retry_after.is_some() || self.body.contains("rate limit")))
+    }
+
+    /// Whether GitHub refused for a permission the App lacks or something it does not show: a 403 or a 404 that is
+    /// no rate limit.
+    pub fn is_refused_access(&self) -> bool {
+        matches!(self.status, 403 | 404) && !self.is_rate_limited()
     }
 }
 
@@ -97,6 +117,11 @@ impl Error {
             Error::Status(s) => s.retry_after,
             _ => None,
         }
+    }
+
+    /// Whether GitHub refused the call for its rate limits ([`StatusError::is_rate_limited`]).
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Error::Status(s) if s.is_rate_limited())
     }
 
     /// Whether trying the same call again later can work: network trouble, rate limits and server errors do; a

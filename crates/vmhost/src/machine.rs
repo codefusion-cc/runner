@@ -91,6 +91,9 @@ pub enum Event {
     Layer(u64),
     /// A container's writable layer holds more than the job's disk of this many bytes would.
     DiskFull(u64),
+    /// The job's disk is no longer where it was made, for this reason: its volume went away. What the machine writes
+    /// fails from now on, so it is not waited for.
+    DiskGone(String),
     /// Time went by.
     Tick,
 }
@@ -119,7 +122,7 @@ pub enum Action {
     Finish,
 }
 
-const CONSOLE_FULL: &str = "the machine wrote more to its console than a job's log may hold";
+pub(crate) const CONSOLE_FULL: &str = "the machine wrote more to its console than a job's log may hold";
 
 fn disk_full(most: u64) -> String {
     format!("the job wrote more than its disk of {} MiB holds", most >> 20)
@@ -417,6 +420,15 @@ impl Machine {
             }
             (Stage::Done, Event::DiskFull(_)) => self.kill(now),
             (Stage::Killing, Event::DiskFull(_)) => Vec::new(),
+            // Another boot would meet no disk either.
+            (Stage::Booting, Event::DiskGone(why)) => self.give_up(End::BootFailed, why, now),
+            // Under a stop the end is the stop's, as a full console's is.
+            (Stage::Running | Stage::Stopping, Event::DiskGone(why)) => {
+                let end = self.stop.map_or(End::Failed, |(reason, _)| End::of_stop(reason));
+                self.give_up(end, why, now)
+            }
+            (Stage::Done, Event::DiskGone(_)) => self.kill(now),
+            (Stage::Killing, Event::DiskGone(_)) => Vec::new(),
 
             (_, Event::Tick) => self.tick(now),
         }
@@ -500,6 +512,13 @@ impl Machine {
                     .is_some_and(|ready| now.saturating_sub(ready) >= self.limits.deadline) =>
             {
                 self.stop(StopReason::Timeout, self.limits.deadline_grace, now)
+            }
+            // What the host reads of a running machine at a publish, how long its vCPUs waited for the host's CPUs,
+            // is read on time even while the guest is too starved or stuck to send a heartbeat: the budget holds
+            // machines past the CPUs by it, and a reading that stopped would read as no word.
+            Stage::Running if now.saturating_sub(self.published) >= self.limits.publish => {
+                self.published = now;
+                vec![Action::Publish]
             }
             Stage::Done if waited >= self.limits.done => self.kill(now),
             // A machine that does not obey a forced stop goes with this process.

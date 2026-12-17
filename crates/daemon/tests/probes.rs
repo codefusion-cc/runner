@@ -21,6 +21,7 @@ fn answer(targets: Vec<ProbeTarget>, every: Option<u64>) -> Answer {
         report_every: 60,
         commands: vec![],
         make_room_for: None,
+        chase: None,
         probes: targets,
         probe_every_seconds: every,
     }

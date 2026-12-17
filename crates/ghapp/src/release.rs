@@ -10,8 +10,9 @@ use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::error::{Error, StatusError};
-use crate::http::{Http, RetryPolicy, file_client, is_safe_address, retry_after, server_time};
+use crate::calls::{Call, Credential, GithubCalls, Group};
+use crate::error::Error;
+use crate::http::{Http, RetryPolicy, file_client, is_safe_address, status_error};
 
 /// How long a download may go without a byte before it counts as dropped.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -142,6 +143,13 @@ impl Releases {
         })
     }
 
+    /// Counts its calls into `calls` instead of the process's ([`crate::Http::counting_into`]). A file's download is
+    /// no REST call and is not counted.
+    pub fn counting_into(mut self, calls: GithubCalls) -> Releases {
+        self.http = self.http.counting_into(calls);
+        self
+    }
+
     fn url(&self, path: &str) -> String {
         format!(
             "{}/repos/{}/{path}",
@@ -154,7 +162,7 @@ impl Releases {
         let url = self.url(path);
         let response = self
             .http
-            .send(|client| {
+            .send_rest(Call::new(Credential::None, Group::Releases), |client| {
                 client
                     .get(&url)
                     .header("Accept", "application/vnd.github+json")
@@ -289,14 +297,13 @@ impl Releases {
         let status = response.status();
         if status != StatusCode::OK {
             let headers = response.headers().clone();
-            return Err(Error::Status(StatusError {
-                method: "GET".into(),
+            return Err(Error::Status(status_error(
+                "GET".into(),
                 path,
-                status: status.as_u16(),
-                body: String::new(),
-                retry_after: retry_after(&headers),
-                server_time: server_time(&headers),
-            }));
+                status.as_u16(),
+                String::new(),
+                &headers,
+            )));
         }
         let too_long = || Error::Refused(format!("GET {path}: the file is over {max} bytes"));
         if response.content_length().is_some_and(|n| n > max) {

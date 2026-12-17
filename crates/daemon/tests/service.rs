@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cf_budget::{Battery, FakeHost, GIB, Millis, Mode, Settings, Size};
+use cf_budget::{Battery, FakeHost, GIB, Host as _, Millis, Mode, Settings, Size};
 use cf_console_client::{Client, Enroll, JobEvent, MAX_RESULTS, OUTBOX_CAPACITY, Outbox, enroll};
 use cf_daemon::names::job_name;
 use cf_daemon::testing::{
@@ -23,10 +23,11 @@ use cf_daemon::{
 use cf_fake_console::FakeConsole;
 use cf_fake_github::httpd::Reply;
 use cf_fake_github::{FakeGithub, JobState, Options};
-use cf_ghapp::{Clock as _, Http, RetryPolicy};
+use cf_ghapp::{Clock as _, GithubCalls, Http, RetryPolicy};
 use cf_guest_proto::{Pressure as Stalls, Psi, StopReason};
 use cf_harness::{
     REPO, TestClock, Ticks, admin_requests_from_machines, app_on, enrolled, fast, key_app, key_tokens, until,
+    until_empty,
 };
 use cf_scaleset::ScaleSetClient;
 use cf_secret::Secret;
@@ -67,7 +68,14 @@ struct Rig {
     pump: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<()>, Arc<AtomicUsize>)>,
     /// The pump's pause between rounds: a loaded Mac's rounds are slower ([`Rig::slow_rounds`]).
     round_pause: Duration,
+    /// What the Runner's configuration holds beyond [`parts_with`]'s, for every start ([`Rig::configure`]).
+    tweak: Tweak,
+    /// Whether the Runner starts with no console to report to ([`Rig::without_console`]).
+    no_console: bool,
 }
+
+/// A change to the Runner's configuration that each of its starts makes.
+type Tweak = Arc<dyn Fn(&mut ServiceConfig) + Send + Sync>;
 
 /// The rounds of the Runner within which [`Rig::settles`] wants what it waits for: on an idle Mac a round takes some
 /// 20 ms and the slowest wait some 30 rounds. A loaded Mac makes each round slower, not more of them needed.
@@ -101,7 +109,7 @@ impl Drop for Rig {
 }
 
 fn http() -> Http {
-    Http::new(Duration::from_secs(5), fast())
+    Http::new(Duration::from_secs(5), fast()).counting_into(GithubCalls::new())
 }
 
 impl Rig {
@@ -235,9 +243,60 @@ impl Rig {
             update_limit,
             pump: None,
             round_pause: ROUND_PAUSE,
+            tweak: Arc::new(|_| {}),
+            no_console: false,
         };
         rig.pump();
         rig
+    }
+
+    /// The Runner starts again at once with `tweak` on its configuration, as at every later start.
+    async fn configure(&mut self, tweak: impl Fn(&mut ServiceConfig) + Send + Sync + 'static) {
+        self.stop_pump().await;
+        self.tweak = Arc::new(tweak);
+        self.service = Arc::new(self.made_service());
+        self.pump();
+    }
+
+    /// The Runner starts again at once with no console, on the App's key as a host from before the console.
+    async fn without_console(&mut self) {
+        self.stop_pump().await;
+        self.no_console = true;
+        self.service = Arc::new(self.made_service());
+        self.pump();
+    }
+
+    /// The Runner's service as it starts now, with its configuration's [`Rig::tweak`].
+    fn made_service(&self) -> TestService {
+        let tweak = self.tweak.clone();
+        let mut parts = parts_with(
+            &self.github,
+            &self.console,
+            &self.parts,
+            &self.machines,
+            &self.token,
+            &self.battery,
+            (
+                &self.outbox,
+                Some(&self.updates),
+                &self.settings,
+                self.folder.path(),
+                self.update_limit,
+            ),
+            move |config| tweak(config),
+        );
+        if self.no_console {
+            // A host with no console still holds the App's key: GitHub's tokens are its own.
+            let tokens = key_tokens(&self.github, http(), self.parts.clock.clone());
+            parts.app = key_app(&self.github, &tokens, http());
+            parts.held_key = Some(HeldKey {
+                tokens,
+                file: self.folder.path().join("app-key.pem"),
+                take_out: Arc::new(|| Err("no console to go through".into())),
+            });
+            parts.console = None;
+        }
+        Service::new(parts)
     }
 
     fn pump(&mut self) {
@@ -279,18 +338,37 @@ impl Rig {
                 last = (now, std::time::Instant::now());
             }
             let passed = now - first;
-            assert!(
-                passed < ROUNDS && last.1.elapsed() < ROUND_STALL,
+            if passed < ROUNDS && last.1.elapsed() < ROUND_STALL {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let status = self
+                .console
+                .reports()
+                .last()
+                .map_or(Value::Null, |report| report["status"].clone());
+            let sets: Vec<String> = self
+                .github
+                .scale_sets()
+                .into_iter()
+                .map(|set| {
+                    format!(
+                        "{:?} session {} capacity {:?} assigned {}",
+                        set.labels, set.has_session, set.capacity, set.assigned
+                    )
+                })
+                .collect();
+            panic!(
                 "gave up waiting for {what}: {passed} rounds of the Runner in {:.1?} went by without it, the last \
-                 {:.1?} ago; the console last heard the reason {}",
+                 {:.1?} ago; the console last heard the reason {}, the jobs waiting {}, the sizes {}; GitHub's scale \
+                 sets {sets:?}, its jobs {:?}",
                 began.elapsed(),
                 last.1.elapsed(),
-                self.console
-                    .reports()
-                    .last()
-                    .map_or(Value::Null, |report| report["status"]["reason"].clone()),
+                status["reason"],
+                status["waiting"],
+                status["sizes"],
+                self.github.jobs(),
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -370,21 +448,7 @@ impl Rig {
             OutboxReports(self.outbox.clone()),
         )));
         self.machines = self.parts.restored(host);
-        self.service = Arc::new(service(
-            &self.github,
-            &self.console,
-            &self.parts,
-            &self.machines,
-            &self.token,
-            &self.battery,
-            (
-                &self.outbox,
-                Some(&self.updates),
-                &self.settings,
-                self.folder.path(),
-                self.update_limit,
-            ),
-        ));
+        self.service = Arc::new(self.made_service());
         pass(&self.machines, 61);
     }
 
@@ -413,9 +477,14 @@ impl Rig {
 
     /// Queues a job once the Mac's last two polls offered room, so GitHub hands it over at once.
     async fn queue(&self) -> i64 {
-        self.settles("the Mac to offer room", || self.github.offers_room(REPO))
-            .await;
-        self.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build")
+        // GitHub hands a job out when it is queued, and then only at its own looks: the set it may go to must offer
+        // room first, not only another set of the repository, such as its deploy sets.
+        let labels = ["self-hosted", "cf-2g"];
+        self.settles("the Mac to offer room", || {
+            self.github.offers_room_to(REPO, &labels)
+        })
+        .await;
+        self.github.queue_job(REPO, &labels, "build")
     }
 
     /// The Actions runners whose machine stands.
@@ -475,10 +544,43 @@ impl Rig {
 
     /// Nothing is left of any job on the Mac or at GitHub.
     async fn nothing_left(&self) {
-        until("no registration at GitHub", || self.github.runners().is_empty()).await;
-        until("no machine", || self.parts.vms.standing().is_empty()).await;
-        until("no slot", || self.machines.snapshot().budget.slots.is_empty()).await;
-        until("no record", || self.parts.store.load().is_empty()).await;
+        let records = || {
+            self.parts
+                .store
+                .load()
+                .into_iter()
+                .map(|record| record.runner)
+                .collect::<Vec<_>>()
+        };
+        let registered = until_empty(|| self.github.runners()).await;
+        assert!(
+            registered.is_empty(),
+            "gave up waiting for no registration at GitHub: {registered:?} still registered, machines started {:?}, \
+             standing {:?}, records {:?}",
+            self.parts
+                .vms
+                .started()
+                .iter()
+                .map(|start| &start.job)
+                .collect::<Vec<_>>(),
+            self.standing(),
+            records(),
+        );
+        let standing = until_empty(|| self.standing()).await;
+        assert!(
+            standing.is_empty(),
+            "gave up waiting for no machine: {standing:?} still standing"
+        );
+        let slots = until_empty(|| self.machines.snapshot().budget.slots).await;
+        assert!(
+            slots.is_empty(),
+            "gave up waiting for no slot: {slots:?} still held"
+        );
+        let left = until_empty(records).await;
+        assert!(
+            left.is_empty(),
+            "gave up waiting for no record: {left:?} still recorded"
+        );
         until("no report waits", || self.outbox.is_empty()).await;
         assert_eq!(self.parts.vms.files(), Vec::<String>::new());
     }
@@ -609,6 +711,7 @@ fn parts_with(
         status: Some(cf_daemon::holds::status_file(folder)),
         settings: Some(settings.clone()),
         held_key: None,
+        log: Some(cf_daemon::log_tail::log_file(folder)),
     }
 }
 
@@ -863,6 +966,454 @@ async fn variables_github_will_not_show_are_named_and_the_labels_written_out_are
     .await;
 }
 
+/// GitHub's answer once the installation's rate limit is used up: 403, `x-ratelimit-remaining: 0`, and the reset
+/// `reset` says (seconds from now, a text that is no number, or none).
+fn rate_limited(reset: Option<&str>) -> Reply {
+    let reply = Reply::status_json(
+        403,
+        &json!({"message": "API rate limit exceeded for installation ID 1."}),
+    )
+    .with_header("x-ratelimit-remaining", "0");
+    match reset {
+        Some(reset) => reply.with_header("x-ratelimit-reset", reset),
+        None => reply,
+    }
+}
+
+/// The reset `seconds` from now, as `x-ratelimit-reset` names it.
+fn reset_in(seconds: i64) -> String {
+    (epoch(std::time::SystemTime::now()) + seconds).to_string()
+}
+
+fn epoch(at: std::time::SystemTime) -> i64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs() as i64
+}
+
+/// How many seconds from the Runner's now its next look comes, when a rate limit moved it.
+fn retry_in(rig: &Rig) -> Option<i64> {
+    rig.service
+        .next_retry()
+        .map(|at| epoch(at) - epoch(rig.clock.now()))
+}
+
+/// The repositories GitHub has scale sets of.
+fn repos_with_sets(rig: &Rig) -> BTreeSet<String> {
+    rig.github.scale_sets().into_iter().map(|s| s.repo).collect()
+}
+
+/// The production case of 2026-12-05: a host made again while the installation's rate limit is used up. What it could
+/// read is served at once; the repositories after the refusal wait for the reset, with no call to GitHub before it,
+/// and are served once it passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_host_serves_what_it_read_at_once_and_the_rest_after_the_reset_and_not_before() {
+    let rig = Rig::new(3).await;
+    for repo in ["org/later", "org/more"] {
+        rig.github.add_repo(repo, true);
+        rig.github.set_workflow(repo, "ci.yml", WORKFLOW);
+    }
+    let refused = "GET /repos/org/later/contents";
+    rig.github
+        .fail_until_recovered(refused, rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    until("org/app's scale set", || {
+        repos_with_sets(&rig) == BTreeSet::from([REPO.to_string()])
+    })
+    .await;
+    assert_eq!(rig.service.sets().len(), 1);
+    assert_eq!(rig.github.count("/repos/org/later/"), 1, "asked once");
+    assert_eq!(rig.github.count("/repos/org/more/"), 0, "held back");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/later: its workflows could not be read") && error.contains("rate limit"),
+        "{error}"
+    );
+    assert!(error.contains("org/more: not read until"), "{error}");
+    let retry = retry_in(&rig).expect("a look at the reset");
+    assert!((60..=91).contains(&retry), "{retry}");
+
+    // Before the reset no call goes to GitHub for them, whatever looks come.
+    rig.github.recover(refused);
+    rig.later(Duration::from_secs(30));
+    rig.service.discover().await;
+    rig.service.look_at_queue().await;
+    let now = epoch(rig.clock.now());
+    let at = epoch(rig.service.next_retry().expect("still held"));
+    rig.later(Duration::from_secs(u64::try_from(at - now - 2).expect("ahead")));
+    rig.service.discover().await;
+    assert_eq!(
+        rig.github.count("/repos/org/later/"),
+        1,
+        "nothing before the reset"
+    );
+    assert_eq!(
+        rig.github.count("/repos/org/more/"),
+        0,
+        "nothing before the reset"
+    );
+    assert_eq!(repos_with_sets(&rig), BTreeSet::from([REPO.to_string()]));
+
+    // Once it passed, both are read and served.
+    rig.later(Duration::from_secs(3));
+    rig.service.discover().await;
+    until("every scale set", || repos_with_sets(&rig).len() == 3).await;
+    assert_eq!(rig.service.sets().len(), 3);
+    assert_eq!(rig.service.next_retry(), None);
+    assert_eq!(rig.service.discovery_error(), None);
+}
+
+/// A case of [`each_rate_limit_answer_holds_reads_back_until_its_reset_and_a_refusal_does_not`]: its name, GitHub's
+/// answer, and the wait it names in seconds, or none for a refusal that is no rate limit.
+type Case = (&'static str, fn() -> Reply, Option<i64>);
+
+/// Each way GitHub says its limit is used up holds the installation back until the reset it names, held between the
+/// floor and the hour, plus the spread; a refusal that is no rate limit holds nothing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_rate_limit_answer_holds_reads_back_until_its_reset_and_a_refusal_does_not() {
+    let floor = cf_daemon::RETRY_FLOOR.as_secs() as i64;
+    let spread = cf_daemon::RETRY_SPREAD.as_secs() as i64;
+    let every = ServiceConfig::new(MACHINE, "", "", RUNNING)
+        .discover_every
+        .as_secs() as i64;
+    // Each answer is made when its case starts: a reset is a moment, and the cases before take time.
+    let cases: [Case; 11] = [
+        // Waited out in the HTTP client (at most two seconds here), then held to the floor.
+        ("reset in 1 s", || rate_limited(Some(&reset_in(1))), Some(floor)),
+        ("reset in 59 s", || rate_limited(Some(&reset_in(59))), Some(59)),
+        ("reset in 61 s", || rate_limited(Some(&reset_in(61))), Some(61)),
+        (
+            "reset in 30 min",
+            || rate_limited(Some(&reset_in(30 * 60))),
+            Some(30 * 60),
+        ),
+        (
+            "reset in 3 h",
+            || rate_limited(Some(&reset_in(3 * 3600))),
+            Some(3600),
+        ),
+        ("reset past", || rate_limited(Some(&reset_in(-30))), Some(floor)),
+        ("no reset", || rate_limited(None), Some(every)),
+        ("malformed reset", || rate_limited(Some("soon")), Some(every)),
+        (
+            "429",
+            || Reply::text(429, "slow down").with_header("retry-after", "120"),
+            Some(120),
+        ),
+        (
+            "secondary",
+            || {
+                Reply::status_json(
+                    403,
+                    &json!({"message": "You have exceeded a secondary rate limit."}),
+                )
+                .with_header("retry-after", "90")
+                .with_header("x-ratelimit-remaining", "12")
+            },
+            Some(90),
+        ),
+        (
+            "missing permission",
+            || Reply::status_json(403, &json!({"message": "Resource not accessible by integration"})),
+            None,
+        ),
+    ];
+    for (case, reply, wait) in cases {
+        let rig = Rig::new(2).await;
+        rig.github
+            .fail_until_recovered("GET /repos/org/app/contents", reply());
+        rig.service.discover().await;
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains("org/app: its workflows could not be read"),
+            "{case}: {error}"
+        );
+        assert!(rig.github.scale_sets().is_empty(), "{case}");
+        match (wait, retry_in(&rig)) {
+            (None, None) => {}
+            // A second either way: the reset is read in whole seconds, on a clock that went on.
+            (Some(wait), Some(retry)) => assert!(
+                (wait - 1..=wait + spread + 1).contains(&retry),
+                "{case}: in {retry} s, not {wait} s and up to {spread} s more"
+            ),
+            (wait, retry) => panic!("{case}: wanted a look in {wait:?} s, it comes in {retry:?} s"),
+        }
+        // A rate limit spends no more calls of the installation until the look it moved.
+        let calls = rig.github.count("/repos/org/app/");
+        rig.service.discover().await;
+        let again = rig.github.count("/repos/org/app/") - calls;
+        assert_eq!(again, usize::from(wait.is_none()), "{case}");
+    }
+}
+
+/// Two hosts that met the same reset ask again at different moments, each within the spread after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hosts_with_one_reset_look_again_at_different_moments() {
+    let rig = Rig::new(2).await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
+    let host = |jitter: fn() -> f64| {
+        service_with(
+            &rig.github,
+            &rig.console,
+            &rig.parts,
+            &rig.machines,
+            &rig.token,
+            &rig.battery,
+            (
+                &rig.outbox,
+                Some(&rig.updates),
+                &rig.settings,
+                rig.folder.path(),
+                rig.update_limit,
+            ),
+            move |config| config.jitter = jitter,
+        )
+    };
+    let (early, late) = (host(|| 0.1), host(|| 0.9));
+    early.discover().await;
+    late.discover().await;
+    let (early, late) = (
+        epoch(early.next_retry().expect("early")),
+        epoch(late.next_retry().expect("late")),
+    );
+    let reset = epoch(rig.clock.now()) + 61;
+    assert!(
+        (reset - 1..=reset + 4).contains(&early),
+        "{early} against {reset}"
+    );
+    assert!(
+        (reset + 26..=reset + 31).contains(&late),
+        "{late} against {reset}"
+    );
+}
+
+/// The running service looks again once the limit resets, not at its next discovery five minutes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_running_service_looks_again_at_the_reset() {
+    let mut rig = Rig::new(2).await;
+    rig.stop_pump().await;
+    let listing = "GET /repos/org/app/contents";
+    // Asks for longer than the HTTP client waits out: the floor holds it, ten seconds, with no spread.
+    rig.github.fail_until_recovered(
+        listing,
+        Reply::text(429, "slow down").with_header("retry-after", "3"),
+    );
+    let service = Arc::new(service_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            Some(&rig.updates),
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        |config| config.jitter = || 0.0,
+    ));
+    let began = std::time::Instant::now();
+    let (stop, stopped) = cf_scaleset::shutdown();
+    let running = tokio::spawn({
+        let service = service.clone();
+        async move { service.run(stopped).await }
+    });
+    until("the first look", || service.next_retry().is_some()).await;
+    rig.github.recover(listing);
+    let asked = rig.github.count(listing);
+    tokio::time::sleep(cf_daemon::RETRY_FLOOR.saturating_sub(began.elapsed() + Duration::from_secs(2))).await;
+    assert_eq!(rig.github.count(listing), asked, "not before the reset");
+    assert!(rig.github.scale_sets().is_empty());
+    let deadline = began + cf_daemon::RETRY_FLOOR + Duration::from_secs(5);
+    while rig.github.scale_sets().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no look at the reset");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(service.next_retry(), None);
+    stop.trigger();
+    running.await.expect("the loop ends");
+}
+
+/// A Runner that starts again while the limit is used up (every merge to main restarts the fleet) serves the scale
+/// sets GitHub still has of it, rather than nothing, until the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_while_the_limit_is_used_up_serves_the_scale_sets_github_has_of_it() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before: Vec<(i64, String)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect();
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    let served: Vec<String> = rig.service.sets().into_iter().map(|s| s.name).collect();
+    assert_eq!(served, vec![before[0].1.clone()]);
+    until("its session again", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let after: Vec<(i64, String)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect();
+    assert_eq!(after, before, "the same scale set, none made or deleted");
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|e| e.contains("org/app: its workflows could not be read")),
+        "still said"
+    );
+}
+
+/// A Runner started again while GitHub fails otherwise stands on nothing: only a rate limit says what it served
+/// may still be asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_while_github_fails_otherwise_serves_nothing_it_did_not_read() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set", || rig.github.scale_sets().len() == 1).await;
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", Reply::text(500, "boom"));
+    rig.service.discover().await;
+    assert!(rig.service.sets().is_empty(), "{:?}", rig.service.sets());
+    assert_eq!(rig.service.next_retry(), None);
+}
+
+/// The list of repositories refused for the limit on a host that serves them: it keeps them, and asks again only
+/// after the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_limited_list_of_repositories_keeps_what_the_host_serves() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set", || rig.github.scale_sets().len() == 1).await;
+    let listing = "GET /installation/repositories";
+    rig.github
+        .fail_until_recovered(listing, rate_limited(Some(&reset_in(61))));
+    let calls = rig.github.count(listing);
+    rig.service.discover().await;
+    assert_eq!(rig.service.sets().len(), 1, "kept");
+    assert_eq!(rig.github.scale_sets().len(), 1, "nothing deleted");
+    assert!(retry_in(&rig).is_some());
+    rig.service.discover().await;
+    rig.service.look_at_queue().await;
+    assert_eq!(rig.github.count(listing), calls + 1, "asked once until the reset");
+    assert_eq!(rig.service.sets().len(), 1, "kept");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(error.contains("installation 1: not read until"), "{error}");
+}
+
+/// Variables GitHub refused for its rate limit are no missing permission: the repository keeps the scale sets its
+/// variables made, and a fresh host serves none made from empty variables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limited_variables_keep_the_sets_they_made_and_never_serve_empty_ones() {
+    let sized = "on: push\njobs:\n  sized:\n    runs-on: ${{ vars.CI_RUNNER }}\n    steps: []\n";
+    for path in ["actions/variables", "actions/organization-variables"] {
+        // A fresh host.
+        let rig = Rig::new(3).await;
+        rig.github.set_workflow(REPO, "sized.yml", sized);
+        rig.github.set_variable(REPO, "CI_RUNNER", "cf-4g");
+        rig.github
+            .fail_until_recovered(path, rate_limited(Some(&reset_in(61))));
+        rig.service.discover().await;
+        let labels: Vec<Vec<String>> = rig.github.scale_sets().into_iter().map(|s| s.labels).collect();
+        assert!(labels.is_empty(), "{path}: {labels:?}");
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains("org/app: its variables could not be read") && !error.contains("counts as"),
+            "{path}: {error}"
+        );
+        assert!(retry_in(&rig).is_some(), "{path}");
+
+        // A host that served them.
+        let rig = Rig::new(3).await;
+        rig.github.set_workflow(REPO, "sized.yml", sized);
+        rig.github.set_variable(REPO, "CI_RUNNER", "cf-4g");
+        rig.service.discover().await;
+        until("two scale sets", || rig.github.scale_sets().len() == 2).await;
+        let before: BTreeSet<Vec<String>> = rig.github.scale_sets().into_iter().map(|s| s.labels).collect();
+        rig.github
+            .fail_until_recovered(path, rate_limited(Some(&reset_in(61))));
+        rig.service.discover().await;
+        let after: BTreeSet<Vec<String>> = rig.github.scale_sets().into_iter().map(|s| s.labels).collect();
+        assert_eq!(after, before, "{path}");
+        assert_eq!(rig.service.sets().len(), 2, "{path}");
+    }
+}
+
+/// With GitHub answering as usual, a look makes the calls it made before the ETags, asks with the ETag of each
+/// listing it read, and keeps the same scale sets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_while_github_answers_makes_the_same_calls_with_etags_and_keeps_the_same_sets() {
+    let rig = Rig::with_session().await;
+    let rest = |from: usize| -> Vec<(String, bool)> {
+        rig.github.requests()[from..]
+            .iter()
+            .filter(|r| {
+                !r.from_console
+                    && (r.line.starts_with("GET /repos/") || r.line.starts_with("GET /installation/"))
+            })
+            .map(|r| (r.line.clone(), r.if_none_match.is_some()))
+            .collect()
+    };
+    let sets = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect::<Vec<_>>();
+    let from = rig.github.requests().len();
+    let unchanged = rig.github.not_modified();
+    rig.service.discover().await;
+    let calls = rest(from);
+    let mut lines: Vec<&str> = calls.iter().map(|(line, _)| line.as_str()).collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "GET /installation/repositories",
+            "GET /repos/org/app/actions/organization-variables",
+            "GET /repos/org/app/actions/runs",
+            "GET /repos/org/app/actions/runs",
+            "GET /repos/org/app/actions/variables",
+            "GET /repos/org/app/contents/.github/workflows",
+        ],
+        "no blob read again"
+    );
+    for (line, tagged) in &calls {
+        assert_eq!(*tagged, line != "GET /installation/repositories", "{line}");
+    }
+    assert_eq!(
+        rig.github.not_modified() - unchanged,
+        5,
+        "every listing unchanged"
+    );
+    assert_eq!(
+        rig.github
+            .scale_sets()
+            .into_iter()
+            .map(|s| (s.id, s.name))
+            .collect::<Vec<_>>(),
+        sets
+    );
+    assert_eq!(rig.service.sets().len(), 1);
+    assert_eq!(rig.service.next_retry(), None);
+    assert_eq!(rig.service.discovery_error(), None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_that_cannot_be_read_keeps_its_scale_sets_and_one_nothing_asks_for_is_deleted() {
     let rig = Rig::new(2).await;
@@ -902,6 +1453,52 @@ async fn a_scale_set_no_workflow_asks_for_any_more_is_closed_and_deleted() {
     rig.service.discover().await;
     assert_eq!(rig.service.sets(), []);
     assert_eq!(rig.github.scale_sets().len(), 0, "deleted at GitHub");
+}
+
+// A listener that fails while the console refuses every session call for its limit cannot close its session: GitHub
+// keeps it, and refuses another for the scale set while it does. The session is closed before the next one opens, so
+// the scale set is served again once the console takes calls, not once GitHub drops the old session by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_whose_close_the_console_refused_is_closed_before_the_next_opens() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let set = rig.github.scale_sets()[0].id;
+    let opens = format!("POST /svc/_apis/runtime/runnerscalesets/{set}/sessions");
+    let closes = format!("DELETE /svc/_apis/runtime/runnerscalesets/{set}/sessions/");
+    assert_eq!(rig.github.count(&opens), 1);
+    rig.console.scaleset_answer(Some(
+        Reply::status_json(
+            429,
+            &json!({"error": "Too many calls in five minutes", "code": "rate_limited"}),
+        )
+        .with_header("retry-after", "3"),
+    ));
+    // The token runs out: the refresh is refused, the listener fails, and so does its close.
+    rig.github.expire_session_token(set);
+    until("the listener to fail", || {
+        rig.service.sets().iter().any(|s| s.error.is_some())
+    })
+    .await;
+    assert!(
+        rig.github.scale_sets()[0].has_session,
+        "the session is still open at GitHub"
+    );
+    // The tries after the console's wait meet the same refusal; nothing reaches GitHub meanwhile.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(rig.github.count(&closes), 0);
+    assert_eq!(rig.github.count(&opens), 1);
+    rig.console.scaleset_answer(None);
+    rig.job_running().await;
+    assert_eq!(rig.github.count(&closes), 1, "the old session was closed");
+    assert_eq!(
+        rig.github.count(&opens),
+        2,
+        "and the next opened at the first try"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1204,8 +1801,7 @@ async fn a_paused_host_that_starts_again_takes_no_job_before_the_console_answers
 
     rig.console.pause(false);
     rig.console.reports_down(false);
-    rig.settles("room offered again", || rig.github.offers_room(REPO))
-        .await;
+    room_again(&rig, &[&["self-hosted", "cf-2g"]]).await;
     // The job was queued while the Mac offered no room: it is held until the Runner looks at the queue again.
     rig.later(Duration::from_secs(130));
     rig.service.look_at_queue().await;
@@ -1859,6 +2455,561 @@ async fn a_host_kept_for_a_label_serves_only_the_jobs_that_ask_for_it() {
     );
 }
 
+/// The mini of 2026-11-30: two slots full of other jobs, and GitHub's rate limit on the App's installation keeps
+/// every look at the repositories failing. With `first_labels: ["cf-ops"]` a `[cf-2g, cf-ops]` job gets a third
+/// machine at once and both others go on; with no label put first its scale set offers no room and the job waits at
+/// GitHub, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_put_first_gets_a_machine_beside_a_full_host_while_the_repositories_cannot_be_read() {
+    for first in [true, false] {
+        let mut rig = Rig::new(2).await;
+        // Other jobs fill both slots before the hosts workflow comes: the fake's `offers_room` reads any scale set
+        // of the repository, whatever labels it serves.
+        let others = full_with_ops(&mut rig, first).await;
+        rig.service.discover().await;
+        until("a session for both scale sets", || {
+            let sets = rig.github.scale_sets();
+            sets.len() == 2 && sets.iter().all(|s| s.has_session)
+        })
+        .await;
+
+        let limited = json!({"message": "API rate limit exceeded for installation ID 1."});
+        for matcher in [
+            "GET /installation/repositories",
+            "contents/.github/workflows",
+            "git/trees",
+        ] {
+            rig.github
+                .fail(matcher, Reply::status_json(403, &limited), usize::MAX);
+        }
+        rig.service.discover().await;
+        assert!(rig.service.discovery_error().is_some(), "first={first}");
+        assert_eq!(
+            rig.service.sets().len(),
+            2,
+            "first={first}: both sets are still served"
+        );
+
+        if !first {
+            // Setting off: the scale set offers what any does on a full host, nothing, and its job waits at GitHub.
+            let from = rig.rounds();
+            rig.settles("30 rounds", || rig.rounds() >= from + 30).await;
+            assert!(!rig.github.offers_room(REPO), "no room beyond the counts");
+            let ops = rig.github.queue_job(REPO, &["cf-2g", "cf-ops"], "plan");
+            let from = rig.rounds();
+            rig.settles("30 rounds", || rig.rounds() >= from + 30).await;
+            assert_eq!(
+                rig.github.job_state(ops),
+                Some(JobState::Available),
+                "it waits at GitHub"
+            );
+            let mut standing = rig.standing();
+            standing.sort();
+            let mut others = others.to_vec();
+            others.sort();
+            assert_eq!(standing, others, "no third machine, nothing stopped");
+            continue;
+        }
+        // The other scale set is full: only the one put first offers room.
+        rig.settles("room for the job put first", || rig.github.offers_room(REPO))
+            .await;
+        let ops = rig.github.queue_job(REPO, &["cf-2g", "cf-ops"], "plan");
+        rig.settles("a machine for the job put first", || rig.standing().len() == 3)
+            .await;
+        let standing = rig.standing();
+        assert!(
+            others.iter().all(|runner| standing.contains(runner)),
+            "nothing stopped: {standing:?}"
+        );
+        let third = standing
+            .iter()
+            .find(|runner| !others.contains(runner))
+            .expect("the third")
+            .clone();
+        rig.github.start_job(&third);
+        assert_eq!(rig.github.job_state(ops), Some(JobState::Running(third.clone())));
+        assert_eq!(
+            rig.machines.snapshot().budget.slots.len(),
+            3,
+            "no slot lost or doubled"
+        );
+    }
+}
+
+/// A host with two slots and `cf-ops` put first, or no label when `first` is false, both slots taken by jobs that
+/// run, and a hosts workflow that asks for `[cf-2g, cf-ops]`. Says the two that run.
+async fn full_with_ops(rig: &mut Rig, first: bool) -> [String; 2] {
+    rig.configure(move |config| {
+        config.policy.host_labels = vec!["cf-macos".into(), "cf-ops".into()];
+        config.policy.first_labels = if first { vec!["cf-ops".into()] } else { vec![] };
+    })
+    .await;
+    rig.service.discover().await;
+    let others = [rig.job_running().await, rig.job_running().await];
+    rig.github.set_workflow(
+        REPO,
+        "hosts.yml",
+        "on: push\njobs:\n  plan:\n    runs-on: [cf-2g, cf-ops]\n    steps: []\n",
+    );
+    others
+}
+
+/// The name this host gives the scale set of [`REPO`] for `labels`.
+fn set_name(labels: &[&str]) -> String {
+    cf_daemon::names::scale_set_name(MACHINE, REPO, &cf_workflows::LabelSet::new(labels))
+}
+
+/// The scale sets GitHub has, as `(name, labels)`, by name.
+fn sets_at_github(rig: &Rig) -> Vec<(String, Vec<String>)> {
+    let mut sets: Vec<(String, Vec<String>)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|set| (set.name, set.labels))
+        .collect();
+    sets.sort();
+    sets
+}
+
+/// The scale sets the Runner serves, by name.
+fn served(rig: &Rig) -> Vec<String> {
+    let mut names: Vec<String> = rig.service.sets().into_iter().map(|set| set.name).collect();
+    names.sort();
+    names
+}
+
+/// The sets of [`REPO`] on a host that serves deploys, whose one workflow names no deploy label: `(name, labels)`.
+fn with_deploys() -> Vec<(String, Vec<String>)> {
+    let mut sets: Vec<(String, Vec<String>)> = [
+        vec!["cf-2g", "self-hosted"],
+        vec!["cf-deploy"],
+        vec!["cf-deploy-4g"],
+    ]
+    .into_iter()
+    .map(|labels| (set_name(&labels), labels.into_iter().map(String::from).collect()))
+    .collect();
+    sets.sort();
+    sets
+}
+
+async fn sessions_for(rig: &Rig, count: usize) {
+    rig.settles("a session for every scale set", || {
+        let sets = rig.github.scale_sets();
+        sets.len() == count && sets.iter().all(|set| set.has_session)
+    })
+    .await;
+}
+
+/// `deploy_sets` on: every served repository gets `[cf-deploy]` and `[cf-deploy-4g]` though no workflow names them,
+/// so that they stand before a workflow moves its deploys onto them. Off, the default, none is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_serves_deploys_gives_a_repository_both_deploy_sets_unasked_and_one_that_does_not_none() {
+    for deploy_sets in [true, false] {
+        let mut rig = Rig::new(2).await;
+        rig.configure(move |config| config.policy.deploy_sets = deploy_sets)
+            .await;
+        rig.service.discover().await;
+        let want = if deploy_sets {
+            with_deploys()
+        } else {
+            vec![(
+                set_name(&["cf-2g", "self-hosted"]),
+                vec!["cf-2g".into(), "self-hosted".into()],
+            )]
+        };
+        sessions_for(&rig, want.len()).await;
+        assert_eq!(sets_at_github(&rig), want, "deploy_sets={deploy_sets}");
+        assert_eq!(
+            served(&rig),
+            want.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+            "deploy_sets={deploy_sets}"
+        );
+        let sizes: Vec<Value> = rig.report()["status"]["sizes"]
+            .as_array()
+            .expect("sizes")
+            .iter()
+            .map(|size| size["size"].clone())
+            .collect();
+        let mut labels = vec!["cf-2g", "cf-4g", "cf-6g", "cf-8g"];
+        if deploy_sets {
+            labels.extend(["cf-deploy", "cf-deploy-4g"]);
+        }
+        assert_eq!(sizes, labels.into_iter().map(Value::from).collect::<Vec<_>>());
+    }
+}
+
+/// A container host (`deploy_sets` off, kept for `cf-container`) neither makes nor serves a deploy set, not even
+/// `[cf-deploy, cf-container]` that a workflow names and that its labels would otherwise take: a deploy job holds
+/// deploy tokens and runs in a machine of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_container_host_makes_and_serves_no_deploy_set_even_one_a_workflow_names_for_it() {
+    let mut rig = Rig::new(2).await;
+    rig.github.set_workflow(
+        REPO,
+        "deploy.yml",
+        "on: push\njobs:\n  deploy:\n    runs-on: [cf-deploy, cf-container]\n    steps: []\n  big:\n    runs-on: [cf-deploy-4g, cf-container]\n    steps: []\n  test:\n    runs-on: [cf-2g, cf-container]\n    steps: []\n",
+    );
+    rig.configure(|config| {
+        config.policy.deploy_sets = false;
+        config.policy.host_labels = vec!["cf-container".into()];
+        config.policy.only_labels = vec!["cf-container".into()];
+    })
+    .await;
+    let (survey, problems) = rig.service.survey().await;
+    assert_eq!(survey, ["org/app: [cf-2g, cf-container] as cf-2g"]);
+    assert_eq!(problems, Vec::<String>::new());
+    rig.service.discover().await;
+    sessions_for(&rig, 1).await;
+    let test = set_name(&["cf-2g", "cf-container"]);
+    assert_eq!(
+        sets_at_github(&rig),
+        [(test.clone(), vec!["cf-2g".into(), "cf-container".into()])]
+    );
+    assert_eq!(served(&rig), [test]);
+    // A deploy job queued all the same is left to the hosts that serve deploys.
+    let deploy = rig
+        .github
+        .queue_job(REPO, &["cf-deploy", "cf-container"], "deploy");
+    rig.service.discover().await;
+    let from = rig.rounds();
+    rig.settles("10 rounds", || rig.rounds() >= from + 10).await;
+    assert_eq!(rig.github.job_state(deploy), Some(JobState::Available));
+    assert_eq!(rig.github.scale_sets().len(), 1, "no set made for it");
+    assert_eq!(rig.standing(), Vec::<String>::new());
+}
+
+/// A Runner started again while the rate limit is used up serves the deploy sets GitHub has of it beside the others,
+/// though no workflow could be read; started so with `deploy_sets` off, it serves none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_while_the_limit_is_used_up_serves_its_deploy_sets_only_while_it_serves_deploys()
+ {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    let before: Vec<(i64, String)> = {
+        let mut sets: Vec<(i64, String)> = rig
+            .github
+            .scale_sets()
+            .into_iter()
+            .map(|set| (set.id, set.name))
+            .collect();
+        sets.sort();
+        sets
+    };
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    let names: Vec<String> = with_deploys().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(served(&rig), names);
+    sessions_for(&rig, 3).await;
+    let mut after: Vec<(i64, String)> = rig
+        .github
+        .scale_sets()
+        .into_iter()
+        .map(|set| (set.id, set.name))
+        .collect();
+    after.sort();
+    assert_eq!(after, before, "the same scale sets, none made or deleted");
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|e| e.contains("org/app: its workflows could not be read")),
+        "still said"
+    );
+
+    // Started again so with deploy_sets off: the deploy sets GitHub has of it are not served.
+    rig.tweak = Arc::new(|config| config.policy.deploy_sets = false);
+    rig.restart().await;
+    rig.service.discover().await;
+    assert_eq!(served(&rig), [set_name(&["cf-2g", "self-hosted"])]);
+}
+
+/// The labels of each set the Runner serves of `repo`, sorted.
+fn labels_served(rig: &Rig, repo: &str) -> Vec<Vec<String>> {
+    let mut sets: Vec<Vec<String>> = rig
+        .service
+        .sets()
+        .into_iter()
+        .filter(|set| set.repo == repo)
+        .map(|set| set.labels)
+        .collect();
+    sets.sort();
+    sets
+}
+
+/// [`labels_served`] of a repository served without its deploy sets: the one set of [`WORKFLOW`].
+fn build_only() -> Vec<Vec<String>> {
+    vec![vec!["cf-2g".to_string(), "self-hosted".into()]]
+}
+
+const DEPLOY_WORKFLOW: &str = "on: push\njobs:\n  deploy:\n    runs-on: cf-deploy\n    steps: []\n";
+
+/// What the report says of a public repository that names a deploy label.
+const PUBLIC_DEPLOYS: &str = "org/open: deploy jobs run for private repositories only";
+
+/// A public repository gets no deploy set: a fork's pull request could name one and go before every other job.
+/// One whose workflows name a deploy label is told so in the report, and so is one with a deploy job queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_repository_gets_no_deploy_set_and_one_that_names_a_deploy_label_is_told() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, false);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.github.set_workflow(OPEN, "deploy.yml", DEPLOY_WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 4).await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    assert_eq!(labels_served(&rig, REPO).len(), 3, "the private one has both");
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_DEPLOYS).count(), 1, "{error}");
+
+    // No workflow names one now, but a deploy job is queued there by a branch of its own.
+    rig.github.set_workflow(OPEN, "deploy.yml", WORKFLOW);
+    under_way_elsewhere(&rig, OPEN, &["cf-deploy-4g"]);
+    rig.service.discover().await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_DEPLOYS).count(), 1, "{error}");
+}
+
+/// A fork's queued deploy job puts no deploy set first, not even on a private repository: only the repository's own
+/// deploys do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forks_queued_deploy_job_makes_no_demand() {
+    let mut rig = Rig::new(2).await;
+    // Queued before the sets stand, so GitHub hands them to none: they wait in the queue.
+    let fork = rig
+        .github
+        .queue_job_at(REPO, &["cf-deploy"], "deploy", "refs/pull/7/merge");
+    rig.github.from_fork(fork);
+    rig.github
+        .queue_job_at(REPO, &["cf-deploy-4g"], "deploy", "refs/pull/8/merge");
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    rig.service.look_at_queue().await;
+    let key = |label: &str| {
+        let set = rig
+            .github
+            .scale_sets()
+            .into_iter()
+            .find(|set| set.labels == [label])
+            .expect("the deploy set");
+        (REPO.to_string(), set.id)
+    };
+    assert_eq!(rig.machines.queued(&key("cf-deploy")), Some(false), "the fork's");
+    assert_eq!(
+        rig.machines.queued(&key("cf-deploy-4g")),
+        Some(true),
+        "the branch's"
+    );
+}
+
+/// A repository that turns public loses its deploy sets at the next look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_that_turns_public_loses_its_deploy_sets_at_the_next_look() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 6).await;
+    assert_eq!(labels_served(&rig, OPEN).len(), 3);
+    rig.github.set_private(OPEN, false);
+    rig.service.discover().await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+}
+
+/// Started again while a repository that turned public cannot be read, the Runner serves the deploy sets GitHub
+/// still has of it no more than a fresh look would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_serves_no_deploy_set_of_a_repository_that_turned_public() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    sessions_for(&rig, 6).await;
+    rig.github.set_private(OPEN, false);
+    rig.tweak = Arc::new(|config| config.policy.deploy_sets = true);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered("GET /repos/org/open/contents", rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|e| e.contains("org/open: its workflows could not be read")),
+        "the standing path"
+    );
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+}
+
+/// One machine kept for deploys leaves a cf-2g no room on a host of two beside one that runs: the report says
+/// `kept-for-deploys` for it and how many kept machines a deploy holds, to the console and to the commands on the
+/// machine alike; a deploy then takes the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machines_kept_for_deploys_keep_a_cf_2g_out_and_the_reports_say_so() {
+    use cf_daemon::holds::{StatusKept, StatusSize, read_status, status_file};
+    let mut settings = settings_for(2);
+    settings.deploy_reserve = [1, 0];
+    // A cf-4g would never fit beside the kept cf-deploy, a reserve refused at start: this host runs none.
+    settings.vcpus[1] = settings.away.cpus + 1;
+    let mut rig = Rig::with_settings(settings).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    // No [cf-deploy-4g]: the host runs no cf-4g machine.
+    sessions_for(&rig, 2).await;
+    assert_eq!(
+        served(&rig),
+        [set_name(&["cf-2g", "self-hosted"]), set_name(&["cf-deploy"])]
+    );
+    let build = rig.job_running().await;
+    let report = rig.report();
+    assert_eq!(
+        report["status"]["sizes"],
+        json!([
+            {"size": "cf-2g", "free": 0, "why": "kept-for-deploys"},
+            {"size": "cf-4g", "free": -1, "why": "never"},
+            {"size": "cf-6g", "free": -1, "why": "never"},
+            {"size": "cf-8g", "free": -1, "why": "never"},
+            {"size": "cf-deploy", "free": 1},
+            {"size": "cf-deploy-4g", "free": -1, "why": "never"},
+        ])
+    );
+    assert_eq!(
+        report["status"]["deployReserve"],
+        json!([{"size": "cf-deploy", "kept": 1, "free": 1}])
+    );
+    let local = || read_status(&status_file(rig.folder.path())).expect("the local status");
+    rig.settles("the local status with the cf-2g that runs", || {
+        local().machines.len() == 1
+    })
+    .await;
+    let status = local();
+    assert_eq!(
+        status.sizes[0],
+        StatusSize {
+            size: "cf-2g".into(),
+            free: Some(0),
+            why: Some("kept-for-deploys".into()),
+        }
+    );
+    assert_eq!(
+        status.sizes[4],
+        StatusSize {
+            size: "cf-deploy".into(),
+            free: Some(1),
+            why: None,
+        }
+    );
+    assert_eq!(
+        status.kept_for_deploys,
+        [StatusKept {
+            size: "cf-deploy".into(),
+            kept: 1,
+            free: 1,
+        }]
+    );
+
+    // The kept machine is room the deploy set alone offers: GitHub would hand a cf-2g job queued now to nobody.
+    rig.settles("room for deploys alone", || {
+        rig.github.offers_room(REPO) && !rig.github.offers_room_to(REPO, &["self-hosted", "cf-2g"])
+    })
+    .await;
+    // Full but for the kept machine: only a deploy could start, and GitHub hands one to the deploy set's polls, so the
+    // queue is not read.
+    assert_eq!(rig.machines.room_now(), Some(false));
+    let before = queue_reads(&rig);
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert_eq!(queue_reads(&rig), before);
+
+    // A deploy comes: it takes the kept machine, and nothing is left for anyone.
+    let deploy = rig.github.queue_job(REPO, &["cf-deploy"], "deploy");
+    // Its set offers the kept machine, so GitHub hands it over as it is queued.
+    assert!(matches!(
+        rig.github.job_state(deploy),
+        Some(JobState::Acquired(_))
+    ));
+    rig.settles("a machine for the deploy", || rig.standing().len() == 2)
+        .await;
+    let runner = rig
+        .standing()
+        .into_iter()
+        .find(|runner| *runner != build)
+        .expect("the deploy's runner");
+    rig.github.start_job(&runner);
+    assert_eq!(rig.github.job_state(deploy), Some(JobState::Running(runner)));
+    let report = rig.report();
+    assert_eq!(
+        report["status"]["deployReserve"],
+        json!([{"size": "cf-deploy", "kept": 1, "free": 0}])
+    );
+    assert_eq!(
+        report["status"]["sizes"][0],
+        json!({"size": "cf-2g", "free": 0, "why": "full"})
+    );
+    assert_eq!(
+        report["status"]["sizes"][4],
+        json!({"size": "cf-deploy", "free": 0, "why": "full"})
+    );
+}
+
+/// A `[cf-2g, cf-ops]` job GitHub holds back while its scale set offers the room beyond the counts of a full host
+/// gets an Actions runner of its own in that room, as a held job of a host with a free slot does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_put_first_that_github_holds_from_a_full_host_gets_an_actions_runner_of_its_own() {
+    let mut rig = Rig::new(2).await;
+    let others = full_with_ops(&mut rig, true).await;
+    let ops = held_jobs(&rig, &[&["cf-2g", "cf-ops"]]).await[0];
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own: Vec<String> = rig
+        .github
+        .plain_runners()
+        .into_iter()
+        .map(|(name, _, labels)| {
+            assert_eq!(labels, ["cf-2g", "cf-ops"], "{name}");
+            name
+        })
+        .collect();
+    assert_eq!(own.len(), 1, "one Actions runner of its own: {own:?}");
+    rig.settles("its machine beside the two", || rig.standing().len() == 3)
+        .await;
+    // Its slot rang the listeners' bells, and their next polls tell GitHub the room beyond the counts is taken. A
+    // guest boots for many seconds, so its Actions runner comes online after them: before they land, GitHub's look
+    // would hand the job to the scale set, as in probe N, and the test would see whichever came first.
+    rig.settles("the scale set's polls offer no more room", || {
+        !rig.github.offers_room(REPO)
+    })
+    .await;
+    rig.github.runner_online(&own[0]);
+    rig.github.start_job(&own[0]);
+    assert_eq!(rig.github.job_state(ops), Some(JobState::Running(own[0].clone())));
+    let standing = rig.standing();
+    assert!(
+        others.iter().all(|runner| standing.contains(runner)),
+        "nothing stopped: {standing:?}"
+    );
+}
+
+/// The same, with a `[cf-2g]` job of the repository queued too: an Actions runner with all the set's labels could take
+/// that one, which this host serves, and the room beyond the counts is for jobs put first alone. None starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_job_put_first_gets_none_of_its_own_while_a_job_with_fewer_labels_waits() {
+    let mut rig = Rig::new(2).await;
+    full_with_ops(&mut rig, true).await;
+    held_jobs(&rig, &[&["cf-2g", "cf-ops"], &["cf-2g"]]).await;
+    for _ in 0..2 {
+        rig.later(Duration::from_secs(130));
+        rig.service.look_at_queue().await;
+    }
+    assert_eq!(rig.github.plain_runners(), vec![], "none of its own");
+    assert_eq!(rig.standing().len(), 2, "no machine beyond the counts");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_survey_says_what_would_be_served_and_what_cannot_be_read_and_changes_nothing_at_github() {
     let rig = Rig::new(3).await;
@@ -2220,6 +3371,55 @@ async fn jobs_that_wait_while_nothing_runs_tell_the_console_what_keeps_the_first
     };
     assert_eq!(why, "memory");
     assert_eq!(idle(&rig).1, json!("nothing runs and no job starts: memory"));
+}
+
+// added: the console hears each job that waits in line here: its size, since when, what it lacks in the words of
+// `sizes`, and whether it holds the host, which it does for two minutes at most.
+#[tokio::test]
+async fn the_report_names_each_job_in_line_with_its_size_since_what_it_lacks_and_whether_it_holds_the_host() {
+    let rig = Rig::with_session().await;
+    let line = |rig: &Rig| rig.report()["status"]["waitingJobs"].clone();
+    assert_eq!(line(&rig), Value::Null, "left out while none waits");
+    // A cf-2g runs: a cf-4g has no room beside it under the 4 GB of machines, which ours hold.
+    let Claim::Start(running) = rig.machines.claim(Size::G2, None) else {
+        panic!("the cf-2g job waits");
+    };
+    let since = cf_daemon::iso(
+        i64::try_from(
+            rig.clock
+                .now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_secs(),
+        )
+        .expect("seconds"),
+    );
+    let Claim::Waits { ticket, why } = rig.machines.claim(Size::G4, None) else {
+        panic!("the cf-4g job got a machine");
+    };
+    assert_eq!(why, "full");
+    let job = |holds: bool| json!([{"size": "cf-4g", "since": since, "lacks": "full", "holds": holds}]);
+    assert_eq!(line(&rig), job(true));
+    // Paused, the host is closed for that, and the job holds nothing.
+    rig.machines.pause(true);
+    let paused = line(&rig);
+    assert_eq!(
+        (&paused[0]["lacks"], &paused[0]["holds"]),
+        (&json!("paused"), &json!(false)),
+        "{paused}"
+    );
+    rig.machines.pause(false);
+    // `report` lets a second pass each time: 1 min 59 s in all.
+    pass(&rig.machines, 116);
+    assert_eq!(line(&rig), job(true), "1 min 59 s");
+    assert_eq!(
+        line(&rig),
+        job(false),
+        "2 min: it keeps its place and holds the host no more"
+    );
+    rig.machines.withdraw(ticket);
+    assert_eq!(line(&rig), Value::Null);
+    rig.machines.release(running);
 }
 
 /// One thing that happens to a Mac serving two repositories whose jobs take the same size. A number picks among
@@ -3247,21 +4447,177 @@ async fn a_machine_that_went_with_its_start_unheard_gets_no_second_machine_from_
     until("a machine for the job", || rig.standing().len() == 1).await;
     let runner = rig.standing()[0].clone();
     let set = rig.github.scale_sets()[0].id;
-    rig.github.fail(
-        &format!("POST /svc/_apis/runtime/runnerscalesets/{set}/sessions"),
-        Reply::status_json(503, &json!({"message": "busy"})),
-        6,
-    );
+    // No session opens again until the machine is gone. Each refused one waits the console's Retry-After (a second
+    // at least) in real time, so a count of refusals would only guess how long that takes.
+    let sessions = format!("POST /svc/_apis/runtime/runnerscalesets/{set}/sessions");
+    rig.github
+        .fail_until_recovered(&sessions, Reply::status_json(503, &json!({"message": "busy"})));
     rig.github.start_job(&runner);
     rig.github.lose_session(set);
     rig.parts.vms.end(job_name(&runner), End::Ok);
     until("the machine to be gone", || rig.standing().is_empty()).await;
+    rig.github.recover(&sessions);
     until("a session again", || {
         rig.github.scale_sets().iter().any(|s| s.has_session)
     })
     .await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(rig.parts.vms.started().len(), 1, "the job had its machine");
+}
+
+/// A job starts and ends here, its messages go with a session GitHub forgets, and the Runner's poll of that session
+/// has not come back when the wait for GitHub's word is over, as after a sleep of the Mac. The sweep finds the
+/// registration gone, so the job is over; the scale set's counts, from before, still name it. No machine is started
+/// for it (the script of a property run that failed on CI for PR #103).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_whose_end_only_the_sweep_heard_gets_no_second_machine_from_counts_from_before() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() == 1)
+        .await;
+    let runner = rig.standing()[0].clone();
+    let set = rig.github.scale_sets()[0].id;
+    let poll = format!("GET /svc/_apis/runtime/runnerscalesets/{set}/messages");
+    let polls = rig.github.count(&poll);
+    rig.github.delay(&poll, Duration::from_secs(3), 1);
+    rig.settles("a poll that hangs", || rig.github.count(&poll) > polls)
+        .await;
+    rig.github.start_job(&runner);
+    rig.github.complete_job(&runner, "succeeded");
+    rig.github.lose_session(set);
+    rig.parts.vms.end(job_name(&runner), End::Ok);
+    rig.settles("the machine to be gone", || rig.standing().is_empty())
+        .await;
+    rig.later(RESULT_WAIT + Duration::from_secs(1));
+    pass(&rig.machines, RESULT_WAIT.as_secs() + 1);
+    rig.settles("the sweep to find the registration gone", || {
+        !rig.parts
+            .store
+            .load()
+            .iter()
+            .any(|record| record.runner == runner)
+    })
+    .await;
+    rig.settles("a session again", || {
+        rig.github
+            .scale_sets()
+            .iter()
+            .any(|s| s.id == set && s.has_session)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(heard(&rig, &runner), (true, true), "the job reached the console");
+    assert_eq!(
+        rig.parts.vms.started().len(),
+        1,
+        "a machine was started for a job that was over"
+    );
+}
+
+/// As above, but the Mac's own clock alone passes the wait for GitHub's word, so the sweep's answer, the machine's
+/// end and the counts that come next can all fall in one second of the wall clock; then a new job comes. Counts that
+/// came after the answer no longer name the job that was over, so the new job gets its machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_comes_after_an_end_only_the_sweep_heard_gets_its_machine() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() == 1)
+        .await;
+    let runner = rig.standing()[0].clone();
+    let set = rig.github.scale_sets()[0].id;
+    let poll = format!("GET /svc/_apis/runtime/runnerscalesets/{set}/messages");
+    let polls = rig.github.count(&poll);
+    rig.github.delay(&poll, Duration::from_secs(3), 1);
+    rig.settles("a poll that hangs", || rig.github.count(&poll) > polls)
+        .await;
+    rig.github.start_job(&runner);
+    rig.github.complete_job(&runner, "succeeded");
+    rig.github.lose_session(set);
+    rig.parts.vms.end(job_name(&runner), End::Ok);
+    rig.settles("the machine to be gone", || rig.standing().is_empty())
+        .await;
+    pass(&rig.machines, RESULT_WAIT.as_secs() + 1);
+    rig.settles("the sweep to find the registration gone", || {
+        !rig.parts
+            .store
+            .load()
+            .iter()
+            .any(|record| record.runner == runner)
+    })
+    .await;
+    rig.settles("a session again", || {
+        rig.github
+            .scale_sets()
+            .iter()
+            .any(|s| s.id == set && s.has_session)
+    })
+    .await;
+    assert_eq!(heard(&rig, &runner), (true, true), "the job reached the console");
+    rig.queue().await;
+    rig.settles("a machine for the new job", || rig.parts.vms.started().len() == 2)
+        .await;
+}
+
+/// A job ends here and GitHub hands the next one, which waited for the full Mac, to the scale set; both messages go
+/// with a session GitHub forgets. The session opens again before the wait for GitHub's word is over, and its counts
+/// name only the next job. Then the sweep finds the first one's registration gone: those counts came after its end,
+/// so the next job still gets its machine (the script of a property run that failed on CI for PR #101).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_counted_after_an_end_only_the_sweep_heard_gets_its_machine() {
+    let rig = Rig::new(1).await;
+    rig.service.discover().await;
+    rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() == 1)
+        .await;
+    let runner = rig.standing()[0].clone();
+    let set = rig.github.scale_sets()[0].id;
+    let next = rig.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
+    let poll = format!("GET /svc/_apis/runtime/runnerscalesets/{set}/messages");
+    let polls = rig.github.count(&poll);
+    rig.github.delay(&poll, Duration::from_secs(3), 1);
+    rig.settles("a poll that hangs", || rig.github.count(&poll) > polls)
+        .await;
+    rig.github.start_job(&runner);
+    rig.github.complete_job(&runner, "succeeded");
+    assert_eq!(
+        rig.github.job_state(next),
+        Some(JobState::Acquired(set)),
+        "GitHub handed the next job to the scale set when the first ended"
+    );
+    rig.github.lose_session(set);
+    rig.parts.vms.end(job_name(&runner), End::Ok);
+    rig.settles("the machine to be gone", || rig.standing().is_empty())
+        .await;
+    rig.settles("a session again", || {
+        rig.github
+            .scale_sets()
+            .iter()
+            .any(|s| s.id == set && s.has_session)
+    })
+    .await;
+    // The new session's counts are in, and its polls go on.
+    let polls = rig.github.count(&poll);
+    rig.settles("a poll of the new session", || rig.github.count(&poll) > polls)
+        .await;
+    assert_eq!(rig.parts.vms.started().len(), 1, "no machine before the sweep");
+    rig.later(RESULT_WAIT + Duration::from_secs(1));
+    pass(&rig.machines, RESULT_WAIT.as_secs() + 1);
+    rig.settles("the sweep to find the registration gone", || {
+        !rig.parts
+            .store
+            .load()
+            .iter()
+            .any(|record| record.runner == runner)
+    })
+    .await;
+    rig.settles("the job at the console", || heard(&rig, &runner) == (true, true))
+        .await;
+    rig.settles("a machine for the next job", || {
+        rig.parts.vms.started().len() == 2
+    })
+    .await;
 }
 
 /// GitHub holds a job back and never looks again: nothing the Runner does makes it, so nothing is tried over and
@@ -3750,6 +5106,9 @@ async fn a_machine_past_its_idle_limit_whose_start_was_lost_keeps_its_job() {
     );
     rig.github.complete_job(&runner, "succeeded");
     rig.parts.vms.end(job_name(&runner), End::Ok);
+    // With no session, the end is the sweep's to hear, once `RESULT_WAIT` passed: passed here, not round by round.
+    rig.later(RESULT_WAIT + Duration::from_secs(1));
+    pass(&rig.machines, RESULT_WAIT.as_secs() + 1);
     until("the job's end at the console", || {
         heard(&rig, &runner) == (true, true)
     })
@@ -4257,8 +5616,8 @@ async fn a_runner_from_a_release_updates_only_to_a_commit_and_waits_for_its_mach
     let rig = Rig::new(2).await;
     rig.updates.commits_only();
     rig.service.discover().await;
-    let calls = rig.console.calls();
-    until("a report", || rig.console.calls() > calls).await;
+    // A report itself, not any call: the console's first call may be another one, before any report.
+    until("a report", || !rig.console.reports().is_empty()).await;
     let commands = last_status(&rig.console)["commands"].clone();
     assert_eq!(
         commands,
@@ -4269,6 +5628,7 @@ async fn a_runner_from_a_release_updates_only_to_a_commit_and_waits_for_its_mach
             "stop-runner",
             "update-to",
             "settings",
+            "log-tail",
             "test-run"
         ])
     );
@@ -4388,6 +5748,7 @@ async fn a_runner_with_nowhere_to_update_from_offers_no_update() {
             "restart",
             "stop-runner",
             "settings",
+            "log-tail",
             "test-run"
         ])
     );
@@ -4433,6 +5794,506 @@ async fn an_update_whose_machine_outlasts_its_limit_installs_nothing_and_takes_j
     assert!(!rig.service.restart_requested());
     rig.job_running().await;
     assert_eq!(rig.standing().len(), 2, "jobs start again beside {runner}");
+}
+
+// --- A host that waits to restart retires the Actions runners that wait for a job ---
+
+/// A job is queued, its machine comes up, and GitHub never hands it over: an Actions runner that waits for its job,
+/// as on pdx1 on 2026-12-06, which waited 7 minutes. The job stays GitHub's for the scale set, so the scaler sees no
+/// surplus and only a restart's hold can retire it. Past [`cf_daemon::IDLE_GRACE`] on the Runner's clock. Says which.
+async fn idle_runner(rig: &Rig) -> String {
+    let runner = waiting_runner(rig).await;
+    rig.later(cf_daemon::IDLE_GRACE + Duration::from_secs(1));
+    runner
+}
+
+/// [`idle_runner`], within its grace.
+async fn waiting_runner(rig: &Rig) -> String {
+    let before = rig.standing();
+    rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() > before.len())
+        .await;
+    let runner = rig
+        .standing()
+        .into_iter()
+        .find(|r| !before.contains(r))
+        .expect("runner");
+    rig.settles("its Actions runner waits for its job", || waits(rig, &runner))
+        .await;
+    runner
+}
+
+/// Whether the Actions runner's machine is up with no job.
+fn waits(rig: &Rig, runner: &str) -> bool {
+    rig.machines
+        .snapshot()
+        .machines
+        .iter()
+        .any(|machine| machine.runner == runner && machine.state == "idle")
+}
+
+/// The host's clock, which moves a second a round of the Runner.
+fn host_now(rig: &Rig) -> Millis {
+    rig.machines.with_host(|host| host.now().elapsed)
+}
+
+/// How many times the console heard this Actions runner's job start, and end.
+fn told(rig: &Rig, runner: &str) -> (usize, usize) {
+    let events = rig.events();
+    let count = |id: String| events.iter().filter(|(heard, _)| *heard == id).count();
+    (
+        count(format!("{runner}/started")),
+        count(format!("{runner}/completed")),
+    )
+}
+
+/// Whether a stop or a kill was sent for this Actions runner's machine.
+fn stopped(rig: &Rig, runner: &str) -> bool {
+    let job = job_name(runner);
+    rig.parts.vms.stopped().iter().any(|(stopped, ..)| stopped == job)
+        || rig.parts.vms.killed().iter().any(|killed| killed == job)
+}
+
+/// The lifecycle's phases of the records on disk.
+fn phases(rig: &Rig) -> Vec<cf_lifecycle::Phase> {
+    rig.parts
+        .store
+        .load()
+        .into_iter()
+        .filter_map(|record| record.slot.map(|slot| slot.saved().phase))
+        .collect()
+}
+
+/// The idle limit the machines are started with: what an idle Actions runner waited out before.
+fn idle_limit() -> Millis {
+    cf_daemon::MachineConfig::new(MACHINE, "", "", Duration::from_secs(6 * 3600))
+        .limits
+        .idle
+}
+
+/// The edge of the Actions runner's grace on the Runner's clock, which the test holds ([`TestClock::hold`]): one
+/// second before it, for some rounds, nothing is asked of GitHub; at it, the removal is asked for and GitHub takes it.
+async fn removed_at_the_grace(rig: &Rig, runner: &str) {
+    let started = rig.parts.roster.get(runner).expect("in the roster").started;
+    let left = (started + cf_daemon::IDLE_GRACE)
+        .duration_since(rig.clock.now())
+        .expect("within its grace");
+    rig.later(left - Duration::from_secs(1));
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(rig.github.count(REMOVAL), 0, "a second before the grace");
+    assert!(waits(rig, runner));
+    rig.later(Duration::from_secs(1));
+    rig.settles("the removal at the grace", || {
+        rig.github.removed_at_request() == [runner.to_string()]
+    })
+    .await;
+}
+
+/// The pdx1 case: an update while the one machine is an Actions runner that waits for its job. Its removal is asked
+/// for at once, GitHub takes it, and the update installs well within the idle limit and without waiting
+/// `RESULT_WAIT` for a job that never was. The console hears no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_retires_the_runner_that_waits_for_a_job_at_once() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let began = host_now(&rig);
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    let waited = host_now(&rig).since(began);
+    assert!(
+        waited < Millis(duration_ms(RESULT_WAIT)),
+        "installed {waited:?} after the update came: the idle limit is {:?}",
+        idle_limit()
+    );
+    assert_eq!(rig.github.removed_at_request(), vec![runner.clone()]);
+    assert!(rig.standing().is_empty());
+    assert!(!rig.github.runners().contains(&runner));
+    assert_eq!(told(&rig, &runner), (0, 0), "no job ran there");
+}
+
+/// An update while the one machine is an Actions runner that has waited for a job for less than its grace: it is
+/// left alone until the grace ends, then removed, and the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_retires_a_runner_within_its_grace_when_the_grace_ends() {
+    let rig = Rig::new(2).await;
+    rig.clock.hold();
+    rig.service.discover().await;
+    let runner = waiting_runner(&rig).await;
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the update waits for the machine", || {
+        last_status(&rig.console)["reason"]
+            == json!(format!("updating to {NEWER}: waiting for 1 machine to end"))
+    })
+    .await;
+    removed_at_the_grace(&rig, &runner).await;
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (0, 0));
+}
+
+fn duration_ms(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).expect("millis")
+}
+
+/// The race, one way: the Actions runner takes its job just before its removal is asked for, and the start goes
+/// with a session, so the Runner believes it idle. GitHub refuses the removal for the job: nothing is stopped, the
+/// update waits for the job, which ends and is told once, and then installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_idle_runner_took_a_job_unheard_waits_for_that_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let set = rig.github.scale_sets()[0].id;
+    // Only the answer to the removal can tell of the job: its messages go with the session, and the REST view says
+    // idle.
+    let id = rig.github.runner_id(&runner).expect("registered");
+    rig.github.fail_until_recovered(
+        "GET /repos/org/app/actions/runners/",
+        Reply::status_json(
+            200,
+            &json!({"id": id, "name": runner, "busy": false, "status": "online"}),
+        ),
+    );
+    no_session_for_a_while(&rig, set);
+    rig.github.lose_session(set);
+    rig.github.start_job(&runner);
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("GitHub's refusal heard as the job's start", || {
+        told(&rig, &runner).0 == 1
+    })
+    .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.github.complete_job(&runner, "succeeded");
+    rig.parts.vms.end(job_name(&runner), End::Ok);
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+}
+
+/// The race, the other way: the removal is on its way when GitHub hands the Actions runner its job, and refuses it.
+/// The job runs, the update waits for it, and installs once it is over and told once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_idle_runner_takes_a_job_as_it_is_removed_waits_for_that_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let taker = runner.clone();
+    rig.github.before(REMOVAL, move |github| {
+        github.start_job(&taker);
+    });
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the job's start", || told(&rig, &runner).0 == 1)
+        .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.finish(&runner, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+    assert!(
+        rig.github.count(REMOVAL) >= 1,
+        "the removal was asked for and refused"
+    );
+}
+
+/// The update waits for the job on this Actions runner: for some rounds its machine stands, unstopped, and
+/// nothing is installed.
+async fn the_update_waits_for_the_job(rig: &Rig, runner: &str) {
+    rig.settles("the update waits for the job", || {
+        last_status(&rig.console)["reason"]
+            == json!(format!("updating to {NEWER}: waiting for 1 machine to end"))
+    })
+    .await;
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(rig.standing(), [runner], "the machine of a job stands");
+    assert!(!stopped(rig, runner), "stops {:?}", rig.parts.vms.stopped());
+    assert_eq!(rig.updates.installed(), []);
+}
+
+/// One machine runs a job and one waits for a job: the idle one is removed at once, the update waits for the job,
+/// and installs once it is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_retires_the_idle_runner_and_waits_for_the_running_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let busy = rig.job_running().await;
+    rig.settles("the job's start", || told(&rig, &busy).0 == 1).await;
+    let idle = idle_runner(&rig).await;
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the idle one removed", || {
+        rig.github.removed_at_request() == [idle.clone()]
+    })
+    .await;
+    rig.settles("its machine gone", || rig.standing() == [busy.clone()])
+        .await;
+    the_update_waits_for_the_job(&rig, &busy).await;
+    // The machine ends before GitHub says how the job went: its end waits for that word, hold or not.
+    rig.parts.vms.end(job_name(&busy), End::Ok);
+    rig.settles("the machine gone", || rig.standing().is_empty())
+        .await;
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(told(&rig, &busy), (1, 0), "{:?}", rig.events());
+    assert_eq!(rig.updates.installed(), []);
+    rig.github.complete_job(&busy, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(rig.github.removed_at_request(), vec![idle.clone()]);
+    assert_eq!(told(&rig, &busy), (1, 1), "{:?}", rig.events());
+    let ended = rig
+        .events()
+        .into_iter()
+        .find(|(id, _)| *id == format!("{busy}/completed"))
+        .map(|(_, end)| end);
+    assert_eq!(ended, Some(json!("success")));
+    assert_eq!(told(&rig, &idle), (0, 0), "{:?}", rig.events());
+}
+
+/// A removal GitHub does not answer (a dropped connection, a 5xx, a 429) proves nothing: nothing is stopped, the
+/// removal is asked again, and once GitHub takes it the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_removal_fails_asks_again_and_stops_nothing_meanwhile() {
+    let replies = [
+        ("a dropped connection", Reply::Drop),
+        ("a 503", Reply::status_json(503, &json!({"message": "try again"}))),
+        (
+            "a 429",
+            Reply::status_json(429, &json!({"message": "slow down"})).with_header("retry-after", "1"),
+        ),
+    ];
+    for (what, reply) in replies {
+        let rig = Rig::new(2).await;
+        rig.service.discover().await;
+        let runner = idle_runner(&rig).await;
+        rig.github.fail_until_recovered(REMOVAL, reply);
+        rig.updates.build_gives(Ok(NEWER));
+        rig.console.queue_command("update", None);
+        rig.settles(&format!("removals that fail with {what}, asked again"), || {
+            rig.github.count(REMOVAL) > PAST_RETRIES
+        })
+        .await;
+        assert_eq!(rig.standing(), [runner.as_str()], "{what}");
+        assert!(!stopped(&rig, &runner), "{what}");
+        assert_eq!(rig.updates.installed(), [], "{what}");
+        rig.github.recover(REMOVAL);
+        rig.settles("installed", || rig.updates.installed().len() == 1)
+            .await;
+        assert_eq!(rig.github.removed_at_request(), vec![runner.clone()], "{what}");
+        assert_eq!(told(&rig, &runner), (0, 0), "{what}");
+    }
+}
+
+/// The removal fails, and meanwhile the Actions runner takes a job: once GitHub answers again it refuses, and the
+/// job runs to its end before the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_whose_removal_fails_until_the_runner_took_a_job_waits_for_that_job() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    rig.github.fail_until_recovered(
+        REMOVAL,
+        Reply::status_json(502, &json!({"message": "bad gateway"})),
+    );
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("removals that fail", || rig.github.count(REMOVAL) > PAST_RETRIES)
+        .await;
+    rig.github.start_job(&runner);
+    rig.github.recover(REMOVAL);
+    rig.settles("the job's start", || told(&rig, &runner).0 == 1)
+        .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.finish(&runner, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+}
+
+/// A machine that comes up under the hold was started for a job GitHub handed its scale set: it is not removed
+/// within its grace, GitHub hands it the job, the job runs and is told once, and the update installs after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_that_comes_up_under_the_hold_takes_its_job_and_the_update_waits_for_it() {
+    let rig = Rig::new(2).await;
+    rig.clock.hold();
+    let runner = booted_under_the_hold(&rig).await;
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 20).await;
+    assert_eq!(
+        rig.github.count(REMOVAL),
+        0,
+        "nothing is removed within the grace"
+    );
+    rig.github.start_job(&runner);
+    rig.settles("the job's start", || told(&rig, &runner).0 == 1)
+        .await;
+    the_update_waits_for_the_job(&rig, &runner).await;
+    rig.finish(&runner, "succeeded");
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (1, 1), "{:?}", rig.events());
+    assert_eq!(rig.github.removed_at_request(), Vec::<String>::new());
+}
+
+/// As above, and no job comes to it: removed once its grace has passed, not before, and the update installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_that_comes_up_under_the_hold_with_no_job_is_removed_at_its_grace() {
+    let rig = Rig::new(2).await;
+    rig.clock.hold();
+    let runner = booted_under_the_hold(&rig).await;
+    removed_at_the_grace(&rig, &runner).await;
+    rig.settles("installed", || rig.updates.installed().len() == 1)
+        .await;
+    assert_eq!(told(&rig, &runner), (0, 0));
+}
+
+/// A machine boots for a queued job, the update comes, and the machine comes up under its hold. Says its Actions
+/// runner, which waits for its job.
+async fn booted_under_the_hold(rig: &Rig) -> String {
+    rig.service.discover().await;
+    rig.parts.vms.slow_boot(true);
+    rig.queue().await;
+    rig.settles("a machine that boots", || rig.booting().len() == 1)
+        .await;
+    let runner = rig.booting()[0].clone();
+    rig.updates.build_gives(Ok(NEWER));
+    rig.console.queue_command("update", None);
+    rig.settles("the update waits for the machine", || {
+        last_status(&rig.console)["reason"]
+            == json!(format!("updating to {NEWER}: waiting for 1 machine to end"))
+    })
+    .await;
+    assert_eq!(rig.github.count(REMOVAL), 0, "nothing is removed while it boots");
+    rig.parts.vms.ready(job_name(&runner));
+    rig.settles("its Actions runner waits for its job", || waits(rig, &runner))
+        .await;
+    runner
+}
+
+/// An update that gives up while a job outlasts its limit takes jobs again as before: no machine is left asking for
+/// its removal, and an Actions runner that waits for a job from then on waits out its idle limit again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_gives_up_leaves_nothing_retiring_and_retires_no_runner_early_after() {
+    let rig = Rig::limited(2, Duration::from_secs(4)).await;
+    rig.service.discover().await;
+    let busy = rig.job_running().await;
+    rig.settles("the job's start", || told(&rig, &busy).0 == 1).await;
+    let idle = idle_runner(&rig).await;
+    rig.updates.build_gives(Ok(NEWER));
+    let update = rig.console.queue_command("update", None);
+    rig.settles("the idle one removed", || {
+        rig.github.removed_at_request() == [idle.clone()]
+    })
+    .await;
+    rig.settles("the update gives up", || {
+        !results_of(&rig.console, &update).is_empty()
+    })
+    .await;
+    assert_eq!(results_of(&rig.console, &update)[0]["ok"], json!(false));
+    assert_eq!(rig.updates.installed(), []);
+    assert!(
+        !phases(&rig).contains(&cf_lifecycle::Phase::Asking),
+        "{:?}",
+        phases(&rig)
+    );
+    // The job GitHub still holds for the scale set gets a machine again, as before the update.
+    rig.settles("a machine for the job GitHub holds", || rig.standing().len() == 2)
+        .await;
+    let again = rig
+        .standing()
+        .into_iter()
+        .find(|runner| *runner != busy)
+        .expect("runner");
+    assert_ne!(again, idle);
+    rig.settles("its Actions runner waits for its job", || waits(&rig, &again))
+        .await;
+    // Past its grace, which a hold would end it at.
+    rig.later(cf_daemon::IDLE_GRACE + Duration::from_secs(1));
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 60).await;
+    assert!(waits(&rig, &again), "it still waits for its job");
+    assert_eq!(rig.github.removed_at_request(), vec![idle.clone()]);
+    assert_eq!(rig.standing().len(), 2);
+}
+
+/// The control: a host that is not waiting to restart, taking jobs or paused, leaves an Actions runner that waits for
+/// its job alone until its idle limit, past its grace too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_not_waiting_to_restart_retires_no_idle_runner_early() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let began = host_now(&rig);
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 100).await;
+    rig.console.pause(true);
+    rig.settles("the pause", || last_status(&rig.console)["open"] == json!(false))
+        .await;
+    let from = rig.rounds();
+    rig.settles("more rounds", || rig.rounds() >= from + 100).await;
+    assert!(host_now(&rig).since(began) < idle_limit());
+    assert_eq!(rig.github.count(REMOVAL), 0);
+    assert!(waits(&rig, &runner));
+    assert!(!stopped(&rig, &runner));
+}
+
+/// Off the hold, a surplus Actions runner GitHub removed with a 204 settles as before: its record waits
+/// `RESULT_WAIT` on the host's clock for a late word of a job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surplus_removed_off_the_hold_still_waits_for_a_late_word() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let job = rig.queue().await;
+    rig.settles("a machine for the job", || rig.standing().len() == 1)
+        .await;
+    let runner = rig.standing()[0].clone();
+    rig.settles("its Actions runner waits for its job", || waits(&rig, &runner))
+        .await;
+    rig.github.cancel_job(job);
+    rig.later(cf_daemon::IDLE_GRACE + Duration::from_secs(1));
+    rig.settles("the surplus removed", || {
+        rig.github.removed_at_request() == [runner.clone()]
+    })
+    .await;
+    rig.settles("its machine gone", || rig.standing().is_empty())
+        .await;
+    let gone = host_now(&rig);
+    let from = rig.rounds();
+    rig.settles("some rounds", || rig.rounds() >= from + 30).await;
+    assert!(host_now(&rig).since(gone) < Millis(duration_ms(RESULT_WAIT)));
+    assert_eq!(rig.parts.store.load().len(), 1, "the record waits");
+    rig.settles("the record settled", || rig.parts.store.load().is_empty())
+        .await;
+    assert!(host_now(&rig).since(gone) >= Millis(duration_ms(RESULT_WAIT) - 10_000));
+    assert_eq!(told(&rig, &runner), (0, 0));
+}
+
+/// New settings wait for the machines as an update does: the Actions runner that waits for a job is removed at
+/// once, and the Runner ends to start again on them well within the idle limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_settings_retire_the_runner_that_waits_for_a_job_at_once() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = idle_runner(&rig).await;
+    let began = host_now(&rig);
+    rig.settings.says(changed("v2"));
+    rig.settles("the Runner is to end", || rig.service.restart_requested())
+        .await;
+    let waited = host_now(&rig).since(began);
+    assert!(waited < Millis(duration_ms(RESULT_WAIT)), "{waited:?}");
+    assert_eq!(rig.github.removed_at_request(), vec![runner.clone()]);
+    assert!(rig.standing().is_empty());
+    assert_eq!(told(&rig, &runner), (0, 0));
 }
 
 /// An install that fails is said, and the Mac takes jobs again with the program it has.
@@ -5375,6 +7236,7 @@ async fn the_report_says_the_commands_the_runner_does_and_its_limits() {
             "update",
             "update-to",
             "settings",
+            "log-tail",
             "test-run"
         ])
     );
@@ -5813,6 +7675,49 @@ async fn a_rate_limited_queue_is_not_said_to_need_actions_read() {
     serving(&rig, PR_LABEL).await;
 }
 
+// added: a look at the queue GitHub refused for its rate limit asks again only after the reset, and the next
+// discovery comes then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queue_refused_for_the_rate_limit_is_not_asked_again_before_the_reset() {
+    let rig = Rig::new(2).await;
+    under_way_elsewhere(&rig, REPO, &["self-hosted", "cf-2g", PR_LABEL]);
+    rig.service.discover().await;
+    serving(&rig, PR_LABEL).await;
+    rig.github
+        .fail_until_recovered("/actions/runs", rate_limited(Some(&reset_in(61))));
+    let before = rig.github.count("/actions/runs");
+    rig.service.look_at_queue().await;
+    let asked = rig.github.count("/actions/runs") - before;
+    assert!(asked >= 1, "asked");
+    let retry = retry_in(&rig).expect("a look at the reset");
+    assert!((60..=91).contains(&retry), "{retry}");
+    rig.later(Duration::from_secs(u64::try_from(retry - 2).expect("ahead")));
+    rig.service.look_at_queue().await;
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains(&format!("{REPO}: its queued jobs: not read until "))
+            && error.contains("after GitHub's rate limit resets"),
+        "{error}"
+    );
+    rig.service.discover().await;
+    assert_eq!(
+        rig.github.count("/actions/runs") - before,
+        asked,
+        "nothing before the reset"
+    );
+    serving(&rig, PR_LABEL).await;
+    rig.github.recover("/actions/runs");
+    // The installation was held back as a whole: the look the reset brings reads it again, its queue too.
+    rig.later(Duration::from_secs(3));
+    rig.service.discover().await;
+    assert!(
+        rig.github.count("/actions/runs") - before > asked,
+        "asked after it"
+    );
+    assert_eq!(rig.service.next_retry(), None);
+    serving(&rig, PR_LABEL).await;
+}
+
 // added: an App without "Actions: read" from the start still serves main's sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_actions_read_from_the_start_mains_sets_are_served() {
@@ -5928,8 +7833,7 @@ async fn hold(rig: &Rig, labels: &[&[&str]]) -> Vec<i64> {
         .collect();
     rig.machines
         .with_host(|host| host.set(|reading| reading.available_bytes = 64 << 30));
-    rig.settles("room offered again", || rig.github.offers_room(REPO))
-        .await;
+    room_again(rig, labels).await;
     for &job in &jobs {
         assert_eq!(
             rig.github.job_state(job),
@@ -5938,6 +7842,27 @@ async fn hold(rig: &Rig, labels: &[&[&str]]) -> Vec<i64> {
         );
     }
     jobs
+}
+
+/// Waits until the Mac offers GitHub room again, and the scale sets of these labels count it from now: another scale
+/// set's polls can offer it first, and a clock moved on before their listener stamps the room starts their two
+/// minutes after the move. A job may wait with labels no scale set is served for; when none of these labels has a
+/// scale set, the wait gives up.
+async fn room_again(rig: &Rig, labels: &[&[&str]]) {
+    rig.settles("room offered again, on the jobs' own scale sets too", || {
+        let sets = rig.service.sets();
+        let mut own = sets
+            .iter()
+            .filter(|set| set.repo == REPO && labels.iter().any(|labels| same_labels(&set.labels, labels)))
+            .peekable();
+        rig.github.offers_room(REPO) && own.peek().is_some() && own.all(|set| set.room_since.is_some())
+    })
+    .await;
+}
+
+/// Whether a scale set's labels are these, in any order.
+fn same_labels(set: &[String], labels: &[&str]) -> bool {
+    set.len() == labels.len() && labels.iter().all(|label| set.iter().any(|l| l == label))
 }
 
 /// The labels of the test's scale set, as GitHub registers them.
@@ -6184,8 +8109,12 @@ async fn a_held_job_gets_one_of_its_own_while_a_job_with_fewer_labels_of_its_siz
     }
     assert_eq!(own.len(), 1, "one of its own: {own:?}");
     assert_eq!(log.lines("only some of its labels"), Vec::<String>::new());
-    // It comes online, GitHub looks, and the held job is handed out.
-    rig.github.runner_online(&own.into_iter().next().expect("one"));
+    // It comes online, GitHub looks, and the held job is handed out: to the scale set if its last two polls still
+    // offer the Mac's one free slot, else to the Actions runner of its own, which takes it as it asks for a job.
+    // Which of the two sets the slot is offered to by then is the polls' to say.
+    let own = own.into_iter().next().expect("one");
+    rig.github.runner_online(&own);
+    rig.github.start_job(&own);
     let state = rig.github.job_state(jobs[0]);
     assert!(
         matches!(state, Some(JobState::Acquired(_) | JobState::Running(_))),
@@ -6276,8 +8205,7 @@ async fn a_paused_mac_starts_nothing_for_a_job_that_waits() {
     assert!(rig.standing().is_empty());
 
     rig.console.pause(false);
-    rig.settles("room offered again", || rig.github.offers_room(REPO))
-        .await;
+    room_again(&rig, &[&["self-hosted", "cf-2g"]]).await;
     rig.service.look_at_queue().await;
     assert_eq!(
         own_runners(&rig),
@@ -7030,7 +8958,8 @@ fn probe_results(console: &FakeConsole) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_game_servers_the_console_names_are_looked_at_once_a_round_and_said_once() {
-    let rig = Rig::new(1).await;
+    let mut rig = Rig::new(1).await;
+    rig.stop_pump().await;
     let (port, asked) = game_server("Heimforge NA").await;
     // Off, as every console is until a world's switch is on: nothing is asked and no report says anything of it.
     rig.service.report().await;
@@ -7056,7 +8985,7 @@ async fn the_game_servers_the_console_names_are_looked_at_once_a_round_and_said_
     until("the server was asked", || asked.load(Ordering::SeqCst) == 1).await;
     let mut said = Vec::new();
     for _ in 0..50 {
-        rig.service.report().await;
+        tokio::join!(rig.service.report(), rig.service.report());
         said = probe_results(&rig.console);
         if !said.is_empty() {
             break;
@@ -7081,7 +9010,8 @@ async fn the_game_servers_the_console_names_are_looked_at_once_a_round_and_said_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_look_that_finds_nothing_waits_for_a_console_that_answers_and_off_asks_nothing() {
-    let rig = Rig::new(1).await;
+    let mut rig = Rig::new(1).await;
+    rig.stop_pump().await;
     // A port nothing answers on: the look ends by its timeout or the host's refusal, never sooner by a retry.
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
     let port = silent.local_addr().expect("address").port();
@@ -7117,4 +9047,2484 @@ async fn a_look_that_finds_nothing_waits_for_a_console_that_answers_and_off_asks
             .is_err(),
         "asked again once turned off"
     );
+}
+
+/// A Runner with macOS settings whose store is `store`, the volumes mounted under `volumes`, on a Mac of macOS 26.1,
+/// beside the rig's own, whose pump is stopped: the test drives it. A look that has not ended in 2 seconds is a store
+/// that does not answer.
+async fn macos_runner(rig: &mut Rig, store: &std::path::Path, volumes: &std::path::Path) -> TestService {
+    rig.stop_pump().await;
+    rig.github.set_workflow(
+        REPO,
+        "macos.yml",
+        "on: push\njobs:\n  app:\n    runs-on: [self-hosted, cf-2g, cf-macos-gpu]\n    steps: []\n",
+    );
+    let (store, volumes) = (store.to_path_buf(), volumes.to_path_buf());
+    service_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            None,
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        move |config| {
+            config.policy.host_labels = vec!["cf-macos".into(), "cf-macos-gpu".into()];
+            config.policy.macos = Some(cf_vmhost::macos::MacOsSettings {
+                store,
+                image: "v1".into(),
+                image_sha256: sha256_hex(macos_manifest().as_bytes()),
+                max_jobs: 1,
+            });
+            config.macos_host = (volumes, Some("26.1".into()));
+            config.look_answer = Duration::from_secs(2);
+        },
+    )
+}
+
+/// A Runner whose Linux jobs' disks go in `disks`, beside the rig's own, whose pump is stopped: the test drives it.
+async fn job_disks_runner(rig: &mut Rig, disks: Option<cf_vmhost::JobDisks>) -> TestService {
+    rig.stop_pump().await;
+    service_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            None,
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        move |config| {
+            config.policy.job_disks = disks;
+            config.look_answer = Duration::from_secs(2);
+        },
+    )
+}
+
+/// Looks whether the job disks' folder is ready, and waits for the look's answer; whether one was due.
+fn looked_at_job_disks(service: &TestService) -> bool {
+    service
+        .look_at_job_disks()
+        .map(|look| look.join().expect("the look"))
+        .is_some()
+}
+
+/// The job disks' folder is not ready (its volume is not mounted, or others can write it): no Linux label set is
+/// offered and the report says why, not the log alone. Once the folder is fixed, the next look offers them again,
+/// without a restart, and the report no longer says it. Nothing is looked at more often than every 30 seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linux_jobs_are_offered_only_while_the_job_disks_folder_is_ready_and_the_report_says_why_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let root = tempfile::tempdir().expect("a folder");
+    let volumes = root.path().join("Volumes");
+    std::fs::create_dir_all(volumes.join("External")).expect("a plain folder in place of the volume");
+    let on_volume = cf_vmhost::JobDisks {
+        dir: volumes.join("External/codefusion-runner/jobs"),
+        volumes: volumes.clone(),
+    };
+    let runner = job_disks_runner(&mut rig, Some(on_volume.clone())).await;
+    assert!(looked_at_job_disks(&runner), "a look at start");
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "{:?}", runner.sets());
+    let said = runner.discovery_error().expect("said");
+    assert!(
+        said.contains(&format!(
+            "Linux jobs do not run here now: the volume {} of the job disks is not mounted",
+            volumes.join("External").display()
+        )),
+        "{said}"
+    );
+    assert!(
+        !on_volume.dir.exists(),
+        "nothing is made on the Mac's own disk in the volume's place"
+    );
+
+    // A folder others can write, off the volumes: still not ready.
+    let canonical = std::fs::canonicalize(root.path()).expect("the folder itself");
+    let open = cf_vmhost::JobDisks {
+        dir: canonical.join("internal/jobs"),
+        volumes,
+    };
+    std::fs::create_dir_all(&open.dir).expect("a folder");
+    std::fs::set_permissions(&open.dir, std::fs::Permissions::from_mode(0o777)).expect("open to all");
+    let runner = job_disks_runner(&mut rig, Some(open.clone())).await;
+    assert!(looked_at_job_disks(&runner));
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "a folder others can write was offered");
+    let said = runner.discovery_error().expect("said");
+    assert!(said.contains("Linux jobs do not run here now: "), "{said}");
+
+    // Fixed: offered at the next look, not before it is due.
+    std::fs::set_permissions(&open.dir, std::fs::Permissions::from_mode(0o700)).expect("this user's alone");
+    rig.later(Duration::from_secs(10));
+    assert!(!looked_at_job_disks(&runner), "looked at again within 30 seconds");
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "offered before the look");
+    rig.later(Duration::from_secs(21));
+    assert!(looked_at_job_disks(&runner));
+    runner.discover().await;
+    assert!(
+        runner
+            .sets()
+            .iter()
+            .any(|set| set.labels.contains(&"cf-2g".to_string())),
+        "a ready folder's Linux set was not offered: {:?}",
+        runner.sets()
+    );
+    assert_eq!(runner.discovery_error(), None);
+    assert!(open.run().is_dir() && open.scratch().is_dir(), "made by the look");
+    // Skipped by Time Machine, as the state folder is: every job rewrites its disk.
+    #[cfg(target_os = "macos")]
+    {
+        let mark = std::process::Command::new("/usr/bin/xattr")
+            .args(["-px", cf_host_macos::ATTRIBUTE])
+            .arg(&open.dir)
+            .output()
+            .expect("xattr runs");
+        assert!(
+            mark.status.success(),
+            "the job disks' folder carries no Time Machine mark"
+        );
+    }
+
+    // It goes away again: withdrawn at the next look.
+    std::fs::set_permissions(&open.dir, std::fs::Permissions::from_mode(0o770)).expect("open to the group");
+    rig.later(Duration::from_secs(31));
+    assert!(looked_at_job_disks(&runner));
+    runner.discover().await;
+    assert!(runner.sets().is_empty(), "a folder no longer ready kept its sets");
+    assert!(runner.discovery_error().is_some());
+}
+
+/// A look that cannot read GitHub still says why no Linux job runs: the owner who fixes GitHub would see no reason
+/// otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_cannot_read_github_still_says_the_job_disks_folder_is_not_ready() {
+    let mut rig = Rig::new(3).await;
+    let root = tempfile::tempdir().expect("a folder");
+    let volumes = root.path().join("Volumes");
+    let disks = cf_vmhost::JobDisks {
+        dir: volumes.join("External/jobs"),
+        volumes: volumes.clone(),
+    };
+    let runner = job_disks_runner(&mut rig, Some(disks)).await;
+    assert!(looked_at_job_disks(&runner));
+    rig.console.fail_next(1000, 503);
+    runner.discover().await;
+    let said = runner.discovery_error().expect("said");
+    assert!(said.starts_with("GitHub: "), "{said}");
+    assert!(
+        said.contains("Linux jobs do not run here now: the volume")
+            && said.contains("of the job disks is not mounted"),
+        "{said}"
+    );
+}
+
+/// Without a job disks' folder nothing is looked at, and the Linux label sets are offered as always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_job_disks_folder_nothing_is_looked_at_and_linux_jobs_are_offered_as_before() {
+    let mut rig = Rig::new(3).await;
+    let runner = job_disks_runner(&mut rig, None).await;
+    assert!(!looked_at_job_disks(&runner), "a look without a folder");
+    runner.discover().await;
+    assert!(
+        runner
+            .sets()
+            .iter()
+            .any(|set| set.labels.contains(&"cf-2g".to_string())),
+        "{:?}",
+        runner.sets()
+    );
+    assert_eq!(runner.discovery_error(), None);
+}
+
+/// Looks whether the Runner runs macOS jobs, and waits for the look's answer.
+fn looked(service: &TestService) {
+    if let Some(look) = service.look_at_macos() {
+        look.join().expect("the look");
+    }
+}
+
+/// Whether the Runner serves a `cf-macos-gpu` label set.
+fn serves_macos(service: &TestService) -> bool {
+    service
+        .sets()
+        .iter()
+        .any(|set| set.labels.iter().any(|label| label == "cf-macos-gpu"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The manifest of the macOS image `v1` [`install_macos_image`] installs.
+fn macos_manifest() -> String {
+    let mut files = serde_json::Map::new();
+    for name in cf_vmhost::macos::IMAGE_FILES {
+        let bytes = format!("the bytes of {name}").into_bytes();
+        files.insert(
+            name.into(),
+            json!({ "sha256": sha256_hex(&bytes), "size": bytes.len() }),
+        );
+    }
+    json!({ "version": "v1", "macos_version": "26.0", "macos_build": "25A354",
+        "runner_version": "2.330.0", "files": files })
+    .to_string()
+}
+
+/// An installed macOS image `v1` in a store at `store`.
+fn install_macos_image(store: &std::path::Path) {
+    let bundle = store.with_file_name("bundle");
+    std::fs::create_dir_all(&bundle).expect("a bundle");
+    for name in cf_vmhost::macos::IMAGE_FILES {
+        std::fs::write(bundle.join(name), format!("the bytes of {name}")).expect("a file");
+    }
+    std::fs::write(bundle.join("manifest.json"), macos_manifest()).expect("a manifest");
+    cf_vmhost::macos::MacStore::new(store)
+        .install(
+            &bundle,
+            "v1",
+            &sha256_hex(macos_manifest().as_bytes()),
+            Some("26.1"),
+        )
+        .expect("installed");
+}
+
+/// The store's volume is not mounted: `cf-macos-gpu` is not offered, and the report says why, not the log alone.
+/// Once it is there with its image, the label is offered and the report names the image. Nothing is looked at more
+/// often than every 30 seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cf_macos_gpu_is_offered_only_while_the_store_is_mounted_with_its_image_and_the_report_says_why_not()
+{
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = volumes.join("External/codefusion-runner/macos");
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    looked(&runner);
+    runner.discover().await;
+    assert!(
+        !serves_macos(&runner),
+        "a store whose volume is not mounted was offered"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    let macos = &status["status"]["macosGpu"];
+    assert_eq!(macos["ok"], json!(false), "{macos}");
+    let why = macos["why"].as_str().unwrap_or_default();
+    assert!(
+        why.contains(&format!(
+            "the volume {} of the macOS store is not mounted",
+            volumes.join("External").display()
+        )),
+        "{macos}"
+    );
+    assert!(macos.get("image").is_none(), "{macos}");
+
+    // A plain folder where the volume would be is still no volume, even with an image in it.
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a plain folder");
+    install_macos_image(&store);
+    rig.later(Duration::from_secs(31));
+    looked(&runner);
+    runner.discover().await;
+    assert!(
+        !serves_macos(&runner),
+        "a plain folder in place of the volume was offered"
+    );
+
+    // A store off the volumes, installed: offered, but not before the next look is due.
+    let elsewhere = disks.path().join("internal/macos");
+    std::fs::create_dir_all(elsewhere.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&elsewhere);
+    let runner = macos_runner(&mut rig, &elsewhere, &volumes).await;
+    looked(&runner);
+    runner.discover().await;
+    assert!(
+        serves_macos(&runner),
+        "a store that is there with its image was not offered"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert_eq!(
+        status["status"]["macosGpu"],
+        json!({ "ok": true, "image": "v1 (macOS 26.0)" })
+    );
+    std::fs::remove_file(elsewhere.join("images/v1/verified")).expect("the mark");
+    rig.later(Duration::from_secs(10));
+    looked(&runner);
+    runner.discover().await;
+    assert!(serves_macos(&runner), "looked at again within 30 seconds");
+    rig.later(Duration::from_secs(21));
+    looked(&runner);
+    runner.discover().await;
+    assert!(
+        !serves_macos(&runner),
+        "an image no longer installed is still offered"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert!(
+        status["status"]["macosGpu"]["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("not installed")),
+        "{status}"
+    );
+}
+
+/// A macOS store the system holds every open of (a privacy prompt nobody answers at the Mac's screen, a disk that
+/// hangs; here a FIFO in place of the image's manifest, whose open waits for a writer) holds up neither the look nor
+/// the Runner: the look returns at once, and once it has gone without an answer for its time, `cf-macos-gpu` is not
+/// offered, the report says the store does not answer, and the Runner's other label sets are served. No second
+/// look starts while it waits. Once the store answers, the next look offers the image again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_macos_store_that_never_answers_holds_up_neither_the_look_nor_the_report() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    let manifest = store.join("images/v1/manifest.json");
+    std::fs::remove_file(&manifest).expect("the manifest");
+    let fifo = std::ffi::CString::new(manifest.as_os_str().as_encoded_bytes()).expect("a path");
+    // SAFETY: a path that ends in a NUL, and a mode.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "a FIFO");
+    // The FIFO lets go of the open it holds once a writer opens it, so no thread of the test waits on it for good.
+    let release = || {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&manifest);
+    };
+    let runner = Arc::new(macos_runner(&mut rig, &store, &volumes).await);
+
+    let returned = {
+        let runner = Arc::clone(&runner);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = runner.look_at_macos();
+            let _ = done.send(());
+        });
+        tokio::task::spawn_blocking(move || ended.recv_timeout(Duration::from_secs(15)).is_ok())
+            .await
+            .expect("a wait")
+    };
+    if !returned {
+        release();
+        panic!("a look at a macOS store that does not answer held up its caller");
+    }
+    let why = format!("the macOS store {} does not answer", store.display());
+    let said = || {
+        serde_json::to_value(runner.status()).expect("a report")["status"]["macosGpu"]["why"]
+            .as_str()
+            .map(str::to_string)
+    };
+    let mut silent = false;
+    for _ in 0..150 {
+        assert!(
+            runner.look_at_macos().is_none(),
+            "a second look started while the first waits"
+        );
+        if said().is_some_and(|said| said.contains(&why)) {
+            silent = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !silent {
+        release();
+        panic!("a store that does not answer is not said to: {:?}", said());
+    }
+    runner.discover().await;
+    assert!(!serves_macos(&runner), "a store that does not answer was offered");
+    assert!(
+        runner
+            .sets()
+            .iter()
+            .any(|set| !set.labels.iter().any(|label| label == "cf-macos-gpu")),
+        "the Runner's other label sets went with the macOS store"
+    );
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert_eq!(status["status"]["macosGpu"]["ok"], json!(false), "{status}");
+
+    // The store answers: the held look ends with what it found, and the next one offers the image again.
+    release();
+    std::fs::remove_file(&manifest).expect("the FIFO");
+    std::fs::write(&manifest, macos_manifest()).expect("the manifest");
+    let mut offered = false;
+    for _ in 0..100 {
+        rig.later(Duration::from_secs(31));
+        if let Some(look) = runner.look_at_macos() {
+            look.join().expect("the look");
+        }
+        runner.discover().await;
+        if serves_macos(&runner) {
+            offered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(offered, "a store that answers again was not offered");
+    let status = serde_json::to_value(runner.status()).expect("a report");
+    assert_eq!(
+        status["status"]["macosGpu"],
+        json!({ "ok": true, "image": "v1 (macOS 26.0)" })
+    );
+}
+
+/// A store that answered, then holds the sweep of a later look (here a FIFO as a left job's owner file): the host
+/// does not go on offering `cf-macos-gpu` on the answer from before, and looks again once the store lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_macos_store_that_holds_a_later_looks_sweep_is_no_longer_offered() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    looked(&runner);
+    runner.discover().await;
+    assert!(serves_macos(&runner), "a store with its image was not offered");
+
+    let left = cf_vmhost::macos::MacStore::new(&store).job("job-1");
+    std::fs::create_dir_all(&left).expect("a left job");
+    let owner = left.join(cf_vmhost::macos::OWNER_FILE);
+    let fifo = std::ffi::CString::new(owner.as_os_str().as_encoded_bytes()).expect("a path");
+    // SAFETY: a path that ends in a NUL, and a mode.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "a FIFO");
+    let release = || {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&owner);
+    };
+    rig.later(Duration::from_secs(31));
+    let held = runner.look_at_macos().expect("a look");
+    let mut withdrawn = false;
+    for _ in 0..150 {
+        let _ = runner.look_at_macos();
+        runner.discover().await;
+        if !serves_macos(&runner) {
+            withdrawn = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // One open is not enough: it finds no reader while the look has not reached the FIFO yet, and a reader macOS
+    // has not woken before the open is closed again waits on.
+    for _ in 0..600 {
+        if held.is_finished() {
+            break;
+        }
+        release();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(withdrawn, "a store that holds the sweep is still offered");
+    assert!(held.is_finished(), "the look did not end once the store let go");
+    held.join().expect("the look");
+    std::fs::remove_dir_all(&left).expect("the left job");
+    rig.later(Duration::from_secs(31));
+    looked(&runner);
+    runner.discover().await;
+    assert!(
+        serves_macos(&runner),
+        "a store that lets go again was not offered"
+    );
+}
+
+/// A host without macOS settings says nothing of macOS in its report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_without_macos_settings_reports_nothing_of_macos() {
+    let rig = Rig::new(3).await;
+    let status = serde_json::to_value(rig.service.status()).expect("a report");
+    assert!(status["status"].get("macosGpu").is_none(), "{}", status["status"]);
+}
+
+/// A vm-host that was killed leaves its macOS job's folder, the registration in it: the next look removes it, not
+/// the Runner's next start. A job whose vm-host runs keeps its folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_macos_jobs_folder_its_killed_vm_host_left_is_removed_at_the_next_look() {
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    looked(&runner);
+    let jobs = cf_vmhost::macos::MacStore::new(&store);
+    let killed = {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("a vm-host");
+        let owner = cf_vmm::Owner::of(child.id()).expect("its start");
+        child.kill().expect("killed");
+        child.wait().expect("gone");
+        owner
+    };
+    for (job, owner) in [
+        ("job-1", killed),
+        ("job-2", cf_vmm::Owner::this().expect("this test")),
+    ] {
+        let folder = jobs.job(job);
+        std::fs::create_dir_all(folder.join(cf_vmhost::macos::SHARE)).expect("a share");
+        std::fs::write(
+            folder
+                .join(cf_vmhost::macos::SHARE)
+                .join(cf_vmhost::macos::JITCONFIG),
+            "jit",
+        )
+        .expect("jit");
+        std::fs::write(folder.join(cf_vmhost::macos::OWNER_FILE), owner.label()).expect("its owner");
+    }
+    rig.later(Duration::from_secs(31));
+    looked(&runner);
+    assert!(!jobs.job("job-1").exists(), "the killed vm-host's folder is left");
+    assert!(jobs.job("job-2").exists(), "a running job's folder went");
+}
+
+/// The sweep runs whenever the store is there and this user's alone, not only while its image passes: a job's
+/// machine and registration outlive an image that went bad. A store others may write is not swept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_vm_hosts_macos_folder_is_removed_while_the_image_fails_but_not_from_a_store_others_may_write()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut rig = Rig::new(3).await;
+    let disks = tempfile::tempdir().expect("a folder");
+    let volumes = disks.path().join("Volumes");
+    std::fs::create_dir_all(&volumes).expect("volumes");
+    let store = disks.path().join("internal/macos");
+    std::fs::create_dir_all(store.parent().expect("a parent")).expect("a folder");
+    install_macos_image(&store);
+    std::fs::remove_file(store.join("images/v1/verified")).expect("the mark");
+    let runner = macos_runner(&mut rig, &store, &volumes).await;
+    let jobs = cf_vmhost::macos::MacStore::new(&store);
+    let killed = {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("a vm-host");
+        let owner = cf_vmm::Owner::of(child.id()).expect("its start");
+        child.kill().expect("killed");
+        child.wait().expect("gone");
+        owner
+    };
+    let leave = |job: &str| {
+        let folder = jobs.job(job);
+        std::fs::create_dir_all(&folder).expect("a folder");
+        std::fs::write(folder.join(cf_vmhost::macos::OWNER_FILE), killed.label()).expect("its owner");
+    };
+    leave("job-1");
+    looked(&runner);
+    runner.discover().await;
+    assert!(!serves_macos(&runner), "an image no longer verified is offered");
+    assert!(!jobs.job("job-1").exists(), "left while the image fails");
+
+    leave("job-2");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o770)).expect("opened");
+    rig.later(Duration::from_secs(31));
+    looked(&runner);
+    assert!(jobs.job("job-2").exists(), "swept a store others may write");
+}
+
+// ---- the queue is read only while the host could act on it ----
+
+/// How many times the queue of [`REPO`] was read: each read lists its queued runs once.
+fn queue_reads(rig: &Rig) -> usize {
+    rig.github
+        .requests()
+        .iter()
+        .filter(|r| {
+            r.line == format!("GET /repos/{REPO}/actions/runs")
+                && r.query.iter().any(|(k, v)| k == "status" && v == "queued")
+        })
+        .count()
+}
+
+/// `seconds` pass on the Runner's clock, one at a time, and at each the service's loop asks whether a read of the
+/// queue is due, as it does every second. Says the seconds (from 1) at which the queue was read.
+async fn look_each_second(rig: &Rig, seconds: u64) -> Vec<u64> {
+    let mut reads = Vec::new();
+    for second in 1..=seconds {
+        rig.later(Duration::from_secs(1));
+        let before = queue_reads(rig);
+        rig.service.look_at_queue_if_due().await;
+        if queue_reads(rig) > before {
+            reads.push(second);
+        }
+    }
+    reads
+}
+
+/// A host serving [`REPO`] whose scale set has its session and offers room, read once by its discovery. Its clock
+/// stands still but for what the test moves it by ([`TestClock::hold`]): the reads are counted in the Runner's
+/// seconds, and the discovery's read is second 0 however long the host took to open.
+async fn open_host(machines: u32) -> Rig {
+    let rig = Rig::new(machines).await;
+    rig.clock.hold();
+    rig.service.discover().await;
+    rig.settles("the scale set offers room", || rig.github.offers_room(REPO))
+        .await;
+    assert_eq!(queue_reads(&rig), 1, "the discovery read the queue");
+    rig
+}
+
+async fn closes(rig: &Rig, what: &str) {
+    rig.settles(what, || rig.machines.room_now().is_none()).await;
+}
+
+async fn opens(rig: &Rig, what: &str) {
+    rig.settles(what, || rig.machines.room_now() == Some(true)).await;
+}
+
+/// The host is open or not, and no size fits on it, and no poll offers room.
+async fn no_room(rig: &Rig, what: &str) {
+    rig.settles(what, || {
+        rig.machines.room_now() != Some(true) && rig.service.sets().iter().all(|set| set.room_since.is_none())
+    })
+    .await;
+}
+
+fn short_of_memory(rig: &Rig, short: bool) {
+    let available = if short {
+        rig.parts.settings.away.floor_bytes + (1 << 30)
+    } else {
+        64 << 30
+    };
+    rig.machines
+        .with_host(|host| host.set(|reading| reading.available_bytes = available));
+}
+
+// added: an open host with room reads the queue every minute, exactly as before: ten reads in ten minutes, a minute
+// apart, after the discovery's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_host_with_room_reads_the_queue_every_minute_as_before() {
+    let rig = open_host(2).await;
+    let reads = look_each_second(&rig, 600).await;
+    assert_eq!(reads, (1..=10).map(|k| k * 60).collect::<Vec<_>>());
+    assert_eq!(queue_reads(&rig), 11);
+}
+
+/// [`look_each_second`] on a host whose only room is the kept machine: the seconds the service's clock moved between
+/// each read and the one before, as it stamped them. The clock is the wall's plus the time the test moved it, so a
+/// slow machine's looks take part of a second each, and a read may come at the 599th look; it never comes less than
+/// ten minutes after the last read by that clock.
+async fn kept_reads(rig: &Rig, seconds: u64) -> Vec<Duration> {
+    let mut last = rig.service.queue_read_at().expect("read before");
+    let mut gaps = Vec::new();
+    for _ in 0..seconds {
+        if look_each_second(rig, 1).await.is_empty() {
+            continue;
+        }
+        let at = rig.service.queue_read_at().expect("a read");
+        let gap = at.duration_since(last).expect("later");
+        assert!(gap >= Duration::from_secs(600), "{gap:?} after the last read");
+        gaps.push(gap);
+        last = at;
+    }
+    gaps
+}
+
+/// A host serving [`REPO`] with its deploy sets that keeps one cf-deploy and runs no cf-4g, with a cf-2g job
+/// running: full but for the kept machine, which the deploy set alone offers.
+async fn full_but_for_the_kept_machine() -> Rig {
+    let mut settings = settings_for(2);
+    settings.deploy_reserve = [1, 0];
+    settings.vcpus[1] = settings.away.cpus + 1;
+    let mut rig = Rig::with_settings(settings).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.clock.hold();
+    rig.service.discover().await;
+    sessions_for(&rig, 2).await;
+    rig.job_running().await;
+    rig.settles("room for deploys alone", || {
+        rig.github.offers_room(REPO) && !rig.github.offers_room_to(REPO, &["self-hosted", "cf-2g"])
+    })
+    .await;
+    assert_eq!(rig.machines.room_now(), Some(false));
+    rig
+}
+
+// added: a full host whose only room is the kept machine reads the queue every ten minutes, not every minute: a
+// deploy of labels no workflow on main names gets its set from that read, and runs in the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_machine_alone_reads_the_queue_every_ten_minutes_and_a_branchs_deploy_gets_its_set() {
+    let rig = full_but_for_the_kept_machine().await;
+    let before = queue_reads(&rig);
+    let reads = kept_reads(&rig, 1200).await;
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert_eq!(queue_reads(&rig), before + 2);
+
+    rig.github.queue_job_at(
+        REPO,
+        &["self-hosted", "cf-deploy", PR_LABEL],
+        "deploy",
+        "refs/heads/release",
+    );
+    assert_eq!(
+        kept_reads(&rig, 600).await.len(),
+        1,
+        "the next read, ten minutes after the last"
+    );
+    serving(&rig, PR_LABEL).await;
+    rig.settles("a machine for the branch's deploy", || {
+        rig.github.github_looks();
+        rig.standing().len() == 2
+    })
+    .await;
+}
+
+// added: a deploy GitHub holds back from a full host whose only room is the kept machine gets an Actions runner of its
+// own from the next read, ten minutes after the last, and it starts in the kept machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_github_holds_back_from_the_kept_machine_gets_one_of_its_own_at_the_ten_minute_read() {
+    let rig = full_but_for_the_kept_machine().await;
+    let job = hold(&rig, &[&["cf-deploy"]]).await[0];
+    let deploy_runners = || {
+        rig.github
+            .plain_runners()
+            .into_iter()
+            .filter(|(_, _, labels)| labels.iter().any(|label| label == "cf-deploy"))
+            .count()
+    };
+    assert_eq!(kept_reads(&rig, 600).await.len(), 1, "one read in ten minutes");
+    rig.settles("an Actions runner of its own for the deploy", || {
+        deploy_runners() == 1
+    })
+    .await;
+    rig.settles("its machine beside the cf-2g job's", || rig.standing().len() == 2)
+        .await;
+    assert_eq!(
+        rig.github.job_state(job),
+        Some(JobState::Available),
+        "still GitHub's to hand out"
+    );
+}
+
+// added: a paused host reads nothing of the queue, by its looks or by a discovery, and says no job is held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_host_reads_no_queue() {
+    let rig = open_host(2).await;
+    rig.console.pause(true);
+    closes(&rig, "paused").await;
+    assert_eq!(look_each_second(&rig, 600).await, Vec::<u64>::new());
+    let workflows = rig.github.count("/contents/.github/workflows");
+    rig.service.discover().await;
+    assert!(
+        rig.github.count("/contents/.github/workflows") > workflows,
+        "the discovery reads the workflows"
+    );
+    assert_eq!(queue_reads(&rig), 1, "and not the queue");
+    assert_eq!(rig.service.sets().len(), 1, "main's set is served still");
+}
+
+// added: a host on its battery, or closed by any other hold, reads nothing of the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_on_its_battery_reads_no_queue() {
+    let rig = open_host(2).await;
+    rig.machines
+        .with_host(|host| host.set(|reading| reading.on_battery = true));
+    closes(&rig, "on its battery").await;
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert_eq!(queue_reads(&rig), 1);
+}
+
+// added: a host whose machines fill it reads nothing of the queue while they do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_host_reads_no_queue() {
+    let rig = open_host(1).await;
+    let runner = rig.job_running().await;
+    rig.settles("full", || rig.machines.room_now() == Some(false))
+        .await;
+    rig.settles("no poll offers room", || {
+        rig.service.sets().iter().all(|set| set.room_since.is_none())
+    })
+    .await;
+    let before = queue_reads(&rig);
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert_eq!(queue_reads(&rig), before);
+
+    // Its job ends: the next look reads at once, more than a minute after the last read.
+    rig.finish(&runner, "succeeded");
+    opens(&rig, "a free slot").await;
+    assert_eq!(look_each_second(&rig, 1).await, vec![1]);
+}
+
+// added: a host that comes back to room reads at once, and one that goes from room to none and back reads no more
+// often than once a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_comes_back_reads_at_once_and_a_flapping_one_once_a_minute_at_most() {
+    let rig = open_host(2).await;
+    short_of_memory(&rig, true);
+    no_room(&rig, "short of memory").await;
+    assert_eq!(look_each_second(&rig, 180).await, Vec::<u64>::new());
+    short_of_memory(&rig, false);
+    opens(&rig, "room again").await;
+    assert_eq!(look_each_second(&rig, 1).await, vec![1], "at once");
+
+    // Ten seconds without room, ten with, for five minutes.
+    let mut reads = vec![0];
+    let mut at = 0;
+    for _ in 0..15 {
+        short_of_memory(&rig, true);
+        no_room(&rig, "short").await;
+        assert_eq!(look_each_second(&rig, 10).await, Vec::<u64>::new());
+        at += 10;
+        short_of_memory(&rig, false);
+        opens(&rig, "room").await;
+        reads.extend(look_each_second(&rig, 10).await.into_iter().map(|s| at + s));
+        at += 10;
+    }
+    for pair in reads.windows(2) {
+        assert!(pair[1] - pair[0] >= 60, "{reads:?}");
+    }
+    // Room stands from the 51st to the 60th second of each minute: read at the minute, never sooner.
+    assert_eq!(reads, vec![0, 60, 120, 180, 240, 300], "{reads:?}");
+}
+
+// added: the rate limit GitHub named still holds the queue back on an open host with room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_limited_installations_queue_is_not_read_on_an_open_host() {
+    let rig = open_host(2).await;
+    rig.github.fail_until_recovered(
+        &format!("GET /repos/{REPO}/actions/runs"),
+        rate_limited(Some(&reset_in(10 * 60))),
+    );
+    let reads = look_each_second(&rig, 60).await;
+    assert_eq!(reads, vec![60], "refused once: {reads:?}");
+    assert_eq!(look_each_second(&rig, 300).await, Vec::<u64>::new());
+    assert!(rig.machines.room_now() == Some(true), "open with room");
+}
+
+// added: a held job is still taken after a pause: the paused host reads nothing and starts nothing, and once it is
+// resumed its queue is read at once and the job gets an Actions runner of its own when its room has stood two
+// minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_job_is_taken_after_the_host_is_paused_and_resumed() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    rig.console.pause(true);
+    closes(&rig, "paused").await;
+    rig.settles("no poll offers room", || {
+        rig.service.sets().iter().all(|set| set.room_since.is_none())
+    })
+    .await;
+    let before = queue_reads(&rig);
+    look_each_second(&rig, 300).await;
+    assert_eq!(queue_reads(&rig), before, "nothing read while paused");
+    assert_eq!(own_runners(&rig), Vec::<String>::new());
+    let status = rig.report()["status"].clone();
+    assert_eq!(status["open"], json!(false));
+    assert_eq!(
+        status.get("heldJobs"),
+        None,
+        "no stale count, and no claim of none"
+    );
+
+    rig.console.pause(false);
+    opens(&rig, "resumed").await;
+    rig.settles("the poll offers room again", || {
+        rig.service.sets().iter().any(|set| set.room_since.is_some())
+    })
+    .await;
+    assert_eq!(look_each_second(&rig, 1).await, vec![1], "read at once");
+    look_each_second(&rig, 125).await;
+    assert_eq!(own_runners(&rig).len(), 1, "an Actions runner of its own");
+    assert_eq!(rig.report()["status"]["heldJobs"][0]["jobs"], json!(1));
+}
+
+// added: the jobs GitHub held back are not named once the host has no room, though no look at the queue came since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_jobs_are_not_named_once_the_host_has_no_room() {
+    let rig = Rig::new(3).await;
+    held_jobs(&rig, &[&["self-hosted", "cf-2g"], &["self-hosted", "cf-2g"]]).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    assert_eq!(rig.report()["status"]["heldJobs"][0]["jobs"], json!(2));
+    // The Actions runner of its own runs one and goes: none waits for a job.
+    let own = the_own_runner(&rig).await;
+    rig.github.runner_online(&own);
+    rig.github.start_job(&own);
+    rig.finish(&own, "succeeded");
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    short_of_memory(&rig, true);
+    no_room(&rig, "short of memory").await;
+    assert_eq!(
+        rig.report()["status"]["heldJobs"][0]["jobs"],
+        json!(2),
+        "as the last read found them"
+    );
+    // The service's next second: a look at once, which reads nothing and names none.
+    let before = queue_reads(&rig);
+    look_each_second(&rig, 1).await;
+    assert_eq!(queue_reads(&rig), before);
+    assert_eq!(rig.report()["status"].get("heldJobs"), None);
+}
+
+// added: the report names each installation's rate limit as GitHub's latest answer said it, none before any answer,
+// and the console takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_names_the_installations_rate_limit_as_github_last_said_it() {
+    let rig = Rig::new(2).await;
+    assert_eq!(
+        rig.report()["status"].get("githubRateLimits"),
+        None,
+        "no answer yet"
+    );
+    let reset = rig.github.now_epoch() + 1800;
+    rig.github
+        .set_rate_headers(Some(["4321", "5000", &reset.to_string()]));
+    rig.service.discover().await;
+    let limits = rig.report()["status"]["githubRateLimits"].clone();
+    let installation = limits[0]["installation"].as_i64().expect("an ID");
+    let reset_at = time::OffsetDateTime::from_unix_timestamp(reset)
+        .expect("a date")
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formatted");
+    assert_eq!(
+        limits,
+        json!([{
+            "installation": installation,
+            "remaining": 4321,
+            "limit": 5000,
+            "resetAt": reset_at,
+        }])
+    );
+    rig.github
+        .set_rate_headers(Some(["17", "5000", &(reset + 60).to_string()]));
+    rig.service.discover().await;
+    assert_eq!(
+        rig.report()["status"]["githubRateLimits"][0]["remaining"],
+        json!(17)
+    );
+    rig.settles("the console took it", || {
+        rig.console
+            .reports()
+            .last()
+            .is_some_and(|r| r["status"]["githubRateLimits"][0]["remaining"] == json!(17))
+    })
+    .await;
+    // Once its reset passed, the calls it counted are back: it is not repeated.
+    rig.later(Duration::from_secs(1861));
+    assert_eq!(rig.report()["status"].get("githubRateLimits"), None);
+}
+
+/// A headless host of [`cf_daemon::testing::TEST_MAC`]'s size whose file says `cpu_overcommit_percent: 150`.
+fn overcommitting() -> Settings {
+    Settings::for_headless(cf_daemon::testing::TEST_MAC, 16)
+        .limited(&cf_budget::Limits {
+            cpu_overcommit_percent: Some(150),
+            ..cf_budget::Limits::default()
+        })
+        .expect("a headless host may overcommit")
+}
+
+// added: the report says the CPU overcommit the host runs with: what its file says where it may overcommit, 100 where
+// the file says nothing, on a Mac, and on a trusted host, which runs one machine on its CPUs. With it, the wait limit
+// in force: the file's or 40 where the host overcommits, else 100, which stops nothing. Neither is a limit of the
+// `settings` command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_says_the_cpu_overcommit_in_force() {
+    let waiting_60 = Settings::for_headless(cf_daemon::testing::TEST_MAC, 16)
+        .limited(&cf_budget::Limits {
+            cpu_overcommit_percent: Some(150),
+            overcommit_wait_percent: Some(60),
+            ..cf_budget::Limits::default()
+        })
+        .expect("a headless host may overcommit");
+    // 105% of 16 CPUs rounds down to 16 vCPUs: the file says an overcommit, but the host books 1:1.
+    let rounds_to_none = Settings::for_headless(cf_daemon::testing::TEST_MAC, 16)
+        .limited(&cf_budget::Limits {
+            cpu_overcommit_percent: Some(105),
+            ..cf_budget::Limits::default()
+        })
+        .expect("a headless host may overcommit");
+    assert!(!rounds_to_none.overcommits());
+    for (what, settings, percent, wait) in [
+        ("a headless host at 150", overcommitting(), 150, 40),
+        ("a headless host at 105, booking 1:1", rounds_to_none, 105, 100),
+        ("a headless host at 150 waiting up to 60%", waiting_60, 150, 60),
+        (
+            "a headless host whose file says nothing",
+            Settings::for_headless(cf_daemon::testing::TEST_MAC, 16),
+            100,
+            100,
+        ),
+        ("a Mac", settings_for(2), 100, 100),
+        ("a trusted host", overcommitting().one_at_a_time(16), 100, 100),
+    ] {
+        let rig = Rig::with_settings(settings).await;
+        let report = rig.report();
+        assert_eq!(report["status"]["cpuOvercommitPercent"], json!(percent), "{what}");
+        assert_eq!(report["status"]["overcommitWaitPercent"], json!(wait), "{what}");
+        let limits = report["limits"].as_object().expect("the report's limits");
+        assert!(
+            !limits.contains_key("cpuOvercommitPercent") && !limits.contains_key("overcommitWaitPercent"),
+            "{what}: not a limit"
+        );
+        rig.settles("the console took it", || {
+            rig.console
+                .reports()
+                .last()
+                .is_some_and(|r| r["status"]["cpuOvercommitPercent"] == json!(percent))
+        })
+        .await;
+    }
+}
+
+// added: the report says how long a job that cannot start yet holds the host, in whole seconds, as the host runs
+// with it: 120 where the file says nothing, 0 and 300 where it says so. It is not a limit of the `settings` command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_says_the_hold_in_force() {
+    for (what, seconds, said) in [
+        ("a host whose file says nothing", None, 120),
+        ("a host that holds nothing", Some(0), 0),
+        ("a host at the most", Some(300), 300),
+    ] {
+        let settings = match seconds {
+            None => settings_for(2),
+            Some(seconds) => settings_for(2)
+                .limited(&cf_budget::Limits {
+                    hold_wait: Some(Millis::secs(seconds)),
+                    ..cf_budget::Limits::default()
+                })
+                .expect("a hold of 0 to 300 s"),
+        };
+        let rig = Rig::with_settings(settings).await;
+        let report = rig.report();
+        let status = report["status"].as_object().expect("the report's status");
+        assert_eq!(status.get("holdSeconds"), Some(&json!(said)), "{what}");
+        assert_eq!(
+            serde_json::to_string(&status["holdSeconds"]).expect("json"),
+            said.to_string(),
+            "{what}: a whole number"
+        );
+        let limits = report["limits"].as_object().expect("the report's limits");
+        assert!(!limits.contains_key("holdSeconds"), "{what}: not a limit");
+        rig.settles("the console took it", || {
+            rig.console
+                .reports()
+                .last()
+                .is_some_and(|r| r["status"]["holdSeconds"] == json!(said))
+        })
+        .await;
+    }
+}
+
+// added: a host keeping a machine for deploys says the CPU overcommit, the hold and its reserve side by side in its
+// status, none of them a limit of the `settings` command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_says_the_overcommit_the_hold_and_the_reserve_side_by_side() {
+    let mut settings = settings_for(2);
+    settings.deploy_reserve = [1, 0];
+    settings.vcpus[1] = settings.away.cpus + 1;
+    let rig = Rig::with_settings(settings).await;
+    let report = rig.report();
+    let status = report["status"].as_object().expect("the report's status");
+    assert_eq!(status.get("cpuOvercommitPercent"), Some(&json!(100)));
+    assert_eq!(status.get("holdSeconds"), Some(&json!(120)));
+    assert_eq!(
+        status.get("deployReserve"),
+        Some(&json!([{"size": "cf-deploy", "kept": 1, "free": 1}]))
+    );
+    let limits = report["limits"].as_object().expect("the report's limits");
+    for key in ["cpuOvercommitPercent", "holdSeconds", "deployReserve"] {
+        assert!(!limits.contains_key(key), "{key} is not a limit");
+    }
+    rig.settles("the console took all three", || {
+        rig.console.reports().last().is_some_and(|r| {
+            r["status"]["cpuOvercommitPercent"] == json!(100)
+                && r["status"]["holdSeconds"] == json!(120)
+                && r["status"]["deployReserve"][0]["kept"] == json!(1)
+        })
+    })
+    .await;
+}
+
+// added: the report counts the Runner's REST calls of GitHub per credential and group since it started: totals that
+// only grow from report to report while `since` stays, and the console takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_counts_the_rest_calls_per_credential_and_group_and_they_only_grow() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let first = rig.report()["status"]["githubCalls"].clone();
+    let since = first["since"].as_str().expect("since").to_string();
+    assert!(
+        time::OffsetDateTime::parse(&since, &time::format_description::well_known::Rfc3339).is_ok(),
+        "{since}"
+    );
+    let line = |calls: &Value, group: &str| {
+        calls["counts"]
+            .as_array()
+            .expect("counts")
+            .iter()
+            .find(|c| c["credential"] == "installation" && c["group"] == group)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {group} line in {calls}"))
+    };
+    let repositories = line(&first, "repositories");
+    assert!(repositories["id"].is_i64(), "{repositories}");
+    assert!(repositories["counted"].as_u64() >= Some(1), "{repositories}");
+    rig.service.discover().await;
+    let second = rig.report()["status"]["githubCalls"].clone();
+    assert_eq!(second["since"], json!(since), "since stays while the Runner runs");
+    for c in first["counts"].as_array().expect("counts") {
+        let after = line(&second, c["group"].as_str().expect("a group"));
+        for total in ["counted", "notModified", "refused"] {
+            assert!(after[total].as_u64() >= c[total].as_u64(), "{c} then {after}");
+        }
+    }
+    assert!(
+        line(&second, "repositories")["counted"].as_u64() > repositories["counted"].as_u64(),
+        "the second discovery read the repositories again"
+    );
+    rig.settles("the console took it", || {
+        rig.console
+            .reports()
+            .last()
+            .is_some_and(|r| r["status"]["githubCalls"]["since"] == json!(since))
+    })
+    .await;
+}
+
+// added: a host that reads no queue still drops the label sets of queued jobs of a repository it no longer serves: a
+// discovery leaves out only the queue, not what the read of the repositories says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_host_drops_the_queued_sets_of_a_repository_it_no_longer_serves() {
+    let rig = Rig::new(2).await;
+    under_way_elsewhere(&rig, REPO, &["self-hosted", "cf-2g", PR_LABEL]);
+    rig.service.discover().await;
+    serving(&rig, PR_LABEL).await;
+    rig.console.pause(true);
+    closes(&rig, "paused").await;
+    let reads = queue_reads(&rig);
+    // The repository turns public, which this host does not serve.
+    rig.github.add_repo(REPO, false);
+    rig.service.discover().await;
+    assert_eq!(queue_reads(&rig), reads, "no queue read");
+    rig.settles("neither main's set nor the queued job's", || {
+        rig.service.sets().is_empty()
+    })
+    .await;
+}
+
+/// How the Actions runners of their own ended, as the report says it: each one's name, outcome and machine's end.
+fn own_ends(rig: &Rig) -> Vec<(String, String, String)> {
+    let status = rig.report()["status"].clone();
+    status
+        .get("ownRunnerEnds")
+        .and_then(Value::as_array)
+        .map(|ends| {
+            ends.iter()
+                .map(|end| {
+                    assert_eq!(end["repo"], json!(REPO), "{end}");
+                    assert_eq!(end["labels"], json!(set_labels()), "{end}");
+                    assert!(
+                        end["started"]
+                            .as_str()
+                            .is_some_and(|t| t < end["ended"].as_str().unwrap()),
+                        "{end}"
+                    );
+                    let text = |key: &str| end[key].as_str().expect(key).to_string();
+                    (text("name"), text("outcome"), text("end"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// added: the report names the oldest held job by the ID GitHub's REST API and webhooks know it by, and an Actions
+// runner of its own retired because its scale set got the job ends as `queue-empty`, having run nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_jobs_name_the_oldest_and_an_own_runner_left_with_nothing_to_take_says_so() {
+    let rig = Rig::new(2).await;
+    let job = held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own = the_own_runner(&rig).await;
+    let status = rig.report()["status"].clone();
+    assert_eq!(
+        status["heldJobs"][0]["oldestJob"],
+        json!({"repo": REPO, "jobId": job})
+    );
+    assert_eq!(status.get("ownRunnerEnds"), None, "none ended yet");
+
+    rig.github.runner_online(&own);
+    rig.github.start_job(&own);
+    rig.settles("a machine for the job", || rig.standing().len() == 2)
+        .await;
+    let runner = rig
+        .standing()
+        .into_iter()
+        .find(|r| *r != own)
+        .expect("the scale set's");
+    rig.github.start_job(&runner);
+    rig.later(Duration::from_secs(60));
+    rig.service.look_at_queue().await;
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    assert_eq!(
+        own_ends(&rig),
+        [(own, "queue-empty".to_string(), "no-job".to_string())]
+    );
+    assert_eq!(rig.report()["status"]["ownRunnerEnds"][0].get("job"), None);
+}
+
+// added: an Actions runner of its own that took the held job ends as `job`, with the job's repository, although its
+// removal was asked for first: GitHub refused it for the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_runner_that_took_the_job_ends_as_job() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own = the_own_runner(&rig).await;
+    rig.github.start_job(&own);
+    rig.github.runner_online(&own);
+    rig.github.github_looks();
+    rig.later(Duration::from_secs(60));
+    rig.service.look_at_queue().await;
+    rig.settles("its job heard from the refused removal", || {
+        heard(&rig, &own) == (true, false)
+    })
+    .await;
+    assert_eq!(own_ends(&rig), [], "it runs its job");
+    rig.finish(&own, "succeeded");
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    let ends = own_ends(&rig);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!((ends[0].0.as_str(), ends[0].1.as_str()), (own.as_str(), "job"));
+    assert_eq!(
+        rig.report()["status"]["ownRunnerEnds"][0]["job"]["repo"],
+        json!(REPO)
+    );
+}
+
+// added: an Actions runner of its own that no job came to while the held job still waited asks for its removal after
+// five minutes and ends as `waited-out`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_runner_no_job_came_to_ends_as_waited_out() {
+    let rig = Rig::new(2).await;
+    let job = held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    let own = the_own_runner(&rig).await;
+    rig.later(cf_daemon::held::OWN_WAIT - Duration::from_secs(1));
+    rig.service.look_at_queue().await;
+    assert!(rig.standing().contains(&own), "a second short of its wait");
+    rig.later(Duration::from_secs(1));
+    rig.service.look_at_queue().await;
+    rig.settles("its machine gone", || !rig.standing().contains(&own))
+        .await;
+    assert_eq!(
+        rig.github.job_state(job),
+        Some(JobState::Available),
+        "GitHub still holds it"
+    );
+    assert_eq!(
+        own_ends(&rig),
+        [(own, "waited-out".to_string(), "no-job".to_string())]
+    );
+}
+
+/// The Runner's own log as it stands before a test asks for it.
+fn write_log(folder: &std::path::Path, text: &str) -> std::path::PathBuf {
+    let log = cf_daemon::log_tail::log_file(folder);
+    std::fs::create_dir_all(log.parent().expect("logs")).expect("logs");
+    std::fs::write(&log, text).expect("log");
+    log
+}
+
+/// The console asks for the newest lines of the Runner's log as it asks for any command: they come back with their
+/// count, without the secrets the Runner holds, and the Runner logs nothing of what was asked or answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_tail_answers_the_newest_lines_without_the_runners_secrets_and_logs_none_of_them() {
+    use base64::Engine as _;
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let runner = rig.job_running().await;
+    rig.stop_pump().await;
+    // The console's token and the JIT configuration GitHub gave for the running job, each broken in two by a space
+    // as the logger writes a line break: no half has the shape of a secret, so only what the Runner holds finds them.
+    let token = rig.token.expose().clone();
+    let jit = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("jit-config-for-{runner}"));
+    let (t1, t2) = token.split_at(token.len() / 2);
+    let (j1, j2) = jit.split_at(jit.len() / 2);
+    let written = format!(
+        "2026-12-06T10:00:00Z INFO  cf_daemon::service an older line\n\
+         2026-12-06T10:00:01Z INFO  cf_daemon::service the first line asked for\n\
+         2026-12-06T10:00:02Z WARN  cf_daemon::service the console said {t1} {t2} by mistake\n\
+         2026-12-06T10:00:03Z WARN  cf_daemon::machines a JIT configuration {j1} {j2} by mistake\n"
+    );
+    let log = write_log(rig.folder.path(), &written);
+    // The Runner's own lines go on being written as it works: the ones written here are those asked for.
+    let tail = rig.console.queue_command(
+        "log-tail",
+        Some(json!({"lines": 3, "contains": "2026-12-06T10:00:0"})),
+    );
+    let probe = rig
+        .console
+        .queue_command("log-tail", Some(json!({"lines": 3, "contains": "PROBE-7f3a"})));
+    // What the Runner keeps for the console between reports, read after each: it goes once the console has it.
+    let mut results = String::new();
+    {
+        // The Runner logs to that log while it does the commands, as the service does.
+        let _logged = tracing::subscriber::set_default(cf_daemon::Lines::new(&log, cf_daemon::ROLL_AT));
+        for _ in 0..4 {
+            rig.service.report().await;
+            results += &std::fs::read_to_string(rig.folder.path().join("results.json")).unwrap_or_default();
+        }
+    }
+    let heard = &results_of(&rig.console, &tail)[0];
+    assert_eq!(
+        (&heard["ok"], &heard["message"]),
+        (&json!(true), &json!("3 lines"))
+    );
+    assert_eq!(
+        heard["log"],
+        json!(
+            "2026-12-06T10:00:01Z INFO  cf_daemon::service the first line asked for\n\
+             2026-12-06T10:00:02Z WARN  cf_daemon::service the console said [removed] by mistake\n\
+             2026-12-06T10:00:03Z WARN  cf_daemon::machines a JIT configuration [removed] by mistake"
+        )
+    );
+    let probed = &results_of(&rig.console, &probe)[0];
+    assert_eq!(
+        (&probed["ok"], &probed["message"], &probed["log"]),
+        (&json!(true), &json!("0 lines"), &json!(""))
+    );
+    // The log grew by what the Runner says of the commands, and by nothing of what they asked or answered.
+    let after = std::fs::read_to_string(&log).expect("log");
+    let grown = after.strip_prefix(&written).expect("the log was only added to");
+    // What it says of them is there: a log that got none of the Runner's lines would show nothing it should not.
+    for id in [&tail, &probe] {
+        assert!(
+            grown.contains(&format!("a command of the console id={id} kind=log-tail\n")),
+            "{grown}"
+        );
+    }
+    assert!(
+        grown.contains(&format!("a result for the console id={tail} ok=true 3 lines\n")),
+        "{grown}"
+    );
+    assert!(
+        grown.contains(&format!("a result for the console id={probe} ok=true 0 lines\n")),
+        "{grown}"
+    );
+    for never in [
+        "PROBE-7f3a",
+        "10:00:0",
+        "by mistake",
+        cf_daemon::log_tail::REMOVED,
+    ] {
+        assert!(!grown.contains(never), "{never:?} in {grown}");
+    }
+    // Neither held value, nor a half of one, reaches anything the Runner says or keeps: the reports, the results it
+    // keeps for the console, the status it writes for the owner, its log, a panic's message.
+    let status =
+        std::fs::read_to_string(cf_daemon::holds::status_file(rig.folder.path())).expect("status.json");
+    let reports = serde_json::to_string(&rig.console.reports()).expect("reports");
+    assert!(
+        reports.contains("[removed] by mistake"),
+        "the answer went in a report"
+    );
+    assert!(results.contains("[removed] by mistake"), "the answer was kept");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::hint::black_box(Err::<(), _>(rig.token.clone())).expect("the token");
+    }))
+    .expect_err("a panic");
+    let panicked = panicked.downcast_ref::<String>().expect("a message").clone();
+    assert_eq!(panicked, "the token: Secret(..)");
+    for (said, text) in [
+        ("a report", &reports),
+        ("results.json", &results),
+        ("status.json", &status),
+        ("the log", &after),
+        ("a panic", &panicked),
+    ] {
+        for value in [token.as_str(), jit.as_str(), t1, t2, j1, j2] {
+            let seen = text.matches(value).count();
+            // The halves are in the lines written before, as the test wrote them, and only there.
+            let before = if said == "the log" {
+                written.matches(value).count()
+            } else {
+                0
+            };
+            assert_eq!(seen, before, "{said} has {value}");
+        }
+    }
+}
+
+/// A `log-tail` that fails says why, and carries no lines; an empty log is no failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_tail_that_fails_says_why_and_carries_no_lines() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    let missing = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    let none = rig.console.queue_command("log-tail", None);
+    let zero = rig.console.queue_command("log-tail", Some(json!({"lines": 0})));
+    let path = rig
+        .console
+        .queue_command("log-tail", Some(json!({"lines": 501, "path": "/etc/passwd"})));
+    let wordy = rig
+        .console
+        .queue_command("log-tail", Some(json!({"lines": 5, "contains": "x".repeat(101)})));
+    rig.service.report().await;
+    rig.service.report().await;
+    for (id, why) in [
+        (&missing, "runner.log is not there"),
+        (&none, "the command has no arguments"),
+        (&zero, "`lines` is not a whole number from 1 to 500"),
+        (&path, "`lines` is not a whole number from 1 to 500"),
+        (&wordy, "`contains` is not a text of at most 100 characters"),
+    ] {
+        let heard = &results_of(&rig.console, id)[0];
+        assert_eq!((&heard["ok"], &heard["message"]), (&json!(false), &json!(why)));
+        assert!(heard.get("log").is_none(), "no lines with a failure: {heard}");
+    }
+    write_log(rig.folder.path(), "");
+    let empty = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    rig.service.report().await;
+    rig.service.report().await;
+    let heard = &results_of(&rig.console, &empty)[0];
+    assert_eq!(
+        (&heard["ok"], &heard["message"], &heard["log"]),
+        (&json!(true), &json!("0 lines"), &json!(""))
+    );
+}
+
+/// No report carries the lines of two `log-tail`s: each goes with a report of its own, in its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_report_carries_the_lines_of_one_log_tail_at_most() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    write_log(rig.folder.path(), &"a plain line of the log\n".repeat(600));
+    let asked: Vec<String> = (0..3)
+        .map(|_| rig.console.queue_command("log-tail", Some(json!({"lines": 500}))))
+        .collect();
+    for _ in 0..6 {
+        rig.service.report().await;
+    }
+    for report in rig.console.reports() {
+        let with_lines = report["results"].as_array().map_or(0, |results| {
+            results.iter().filter(|r| r.get("log").is_some()).count()
+        });
+        assert!(with_lines <= 1, "{with_lines} in one report");
+    }
+    for id in &asked {
+        let heard = results_of(&rig.console, id);
+        assert_eq!(heard.len(), 1, "each heard once: {heard:?}");
+        assert_eq!(heard[0]["message"], json!("500 lines"));
+    }
+}
+
+/// A Runner whose service has no log to read answers `log-tail` as one that does not know the kind (an old Runner)
+/// answers it, and does not say it does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_without_its_log_answers_log_tail_as_any_kind_it_does_not_do() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    write_log(rig.folder.path(), "a line\n");
+    let mut parts = parts_with(
+        &rig.github,
+        &rig.console,
+        &rig.parts,
+        &rig.machines,
+        &rig.token,
+        &rig.battery,
+        (
+            &rig.outbox,
+            Some(&rig.updates),
+            &rig.settings,
+            rig.folder.path(),
+            rig.update_limit,
+        ),
+        |_| {},
+    );
+    parts.log = None;
+    let old = Service::new(parts);
+    old.discover().await;
+    let unknown = rig.console.queue_command("log-tails", Some(json!({"lines": 5})));
+    let id = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    old.report().await;
+    old.report().await;
+    let heard = &results_of(&rig.console, &id)[0];
+    assert_eq!(
+        (&heard["ok"], &heard["message"]),
+        (&json!(false), &json!("this Runner does not do `log-tail` yet"))
+    );
+    assert!(heard.get("log").is_none(), "{heard}");
+    // The very answer of a kind it never knew.
+    let never = &results_of(&rig.console, &unknown)[0];
+    assert_eq!(
+        (&never["ok"], &never["message"]),
+        (&json!(false), &json!("this Runner does not do `log-tails` yet"))
+    );
+    let commands = serde_json::to_value(old.status()).expect("a report")["status"]["commands"].clone();
+    assert!(
+        !commands
+            .as_array()
+            .expect("commands")
+            .contains(&json!("log-tail")),
+        "{commands}"
+    );
+}
+
+/// The lines of a `log-tail` wait for the console as any result does: through a report that fails and a Runner that
+/// starts again, they arrive once, as they were read, and the command is not done again on a log that changed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_tails_lines_arrive_once_after_a_failed_report_and_a_restart() {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    rig.stop_pump().await;
+    write_log(rig.folder.path(), "the line read\n");
+    let id = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+    rig.service.report().await;
+    rig.console.down(true);
+    rig.service.report().await;
+    assert!(results_of(&rig.console, &id).is_empty(), "the console was down");
+    // What the next Runner would read, were the command done again.
+    write_log(rig.folder.path(), "a line written since\n");
+    rig.console.down(false);
+    rig.restart().await;
+    until("the result at the console", || {
+        !results_of(&rig.console, &id).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let heard = results_of(&rig.console, &id);
+    assert_eq!(heard.len(), 1, "once: {heard:?}");
+    assert_eq!(
+        (&heard[0]["ok"], &heard[0]["message"], &heard[0]["log"]),
+        (&json!(true), &json!("1 line"), &json!("the line read"))
+    );
+}
+
+/// Time passes, and the Mac reads an answer the console gave after it, as its reports every few seconds do.
+async fn later_heard(rig: &Rig, time: Duration) {
+    rig.later(time);
+    answered_since(rig, MACHINE).await;
+}
+
+/// The console's answers to the rig's Mac say `chase` (none leaves the key out), and the Mac has read one of them.
+async fn chase(rig: &Rig, chase: Option<Value>) {
+    rig.console.chase(MACHINE, chase);
+    answered_since(rig, MACHINE).await;
+}
+
+/// Waits until two more reports of the host named `machine` reached the console: the answer to the second was made
+/// after this moment, and its rounds read each answer before the next report.
+async fn answered_since(rig: &Rig, machine: &str) {
+    let of = || {
+        rig.console
+            .reports()
+            .iter()
+            .filter(|report| report["status"]["machine"] == json!(machine))
+            .count()
+    };
+    let before = of();
+    rig.settles("two more reports answered", || of() >= before + 2)
+        .await;
+}
+
+/// A group of held jobs as the console names it.
+fn group(repo: &str, labels: &[&str]) -> Value {
+    json!({ "repo": repo, "labels": labels })
+}
+
+/// The report's `heldJobs` as (repository, labels, jobs).
+fn held_named(status: &Value) -> Vec<(String, Vec<String>, u64)> {
+    status["heldJobs"]
+        .as_array()
+        .map(|held| {
+            held.iter()
+                .map(|set| {
+                    (
+                        set["repo"].as_str().unwrap_or_default().to_string(),
+                        serde_json::from_value(set["labels"].clone()).unwrap_or_default(),
+                        set["jobs"].as_u64().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The test's one held group, as the report names it.
+fn the_held_group() -> Vec<(String, Vec<String>, u64)> {
+    vec![(REPO.to_string(), set_labels(), 1)]
+}
+
+/// The two lanes' label sets of [`lanes_held`].
+const LANES: [&[&str]; 2] = [
+    &["self-hosted", "cf-2g", "lane-a"],
+    &["self-hosted", "cf-2g", "lane-b"],
+];
+
+/// A job of each of two lanes, which a workflow names, held back from the Mac while it has room for both. Says their
+/// IDs.
+async fn lanes_held(rig: &Rig) -> Vec<i64> {
+    rig.github.set_workflow(
+        REPO,
+        "lanes.yml",
+        "on: push\njobs:\n  a:\n    runs-on: [self-hosted, cf-2g, lane-a]\n    steps: []\n  b:\n    runs-on: [self-hosted, cf-2g, lane-b]\n    steps: []\n",
+    );
+    rig.service.discover().await;
+    rig.settles("three sessions", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 3
+    })
+    .await;
+    hold(rig, &LANES).await
+}
+
+/// The lane each Actions runner of its own was registered for, by name.
+fn own_lanes(rig: &Rig) -> BTreeSet<(String, String)> {
+    rig.github
+        .plain_runners()
+        .into_iter()
+        .map(|(name, repo, labels)| {
+            assert_eq!(repo, REPO, "{name}");
+            let lane = labels
+                .into_iter()
+                .find(|label| label.starts_with("lane-"))
+                .unwrap_or_default();
+            (name, lane)
+        })
+        .collect()
+}
+
+fn lanes_of(own: &BTreeSet<(String, String)>) -> Vec<&str> {
+    own.iter().map(|(_, lane)| lane.as_str()).collect()
+}
+
+// added: with no `chase` in the console's answers, a held job gets its Actions runner of its own exactly as before:
+// one, after its two minutes, and the log says nothing of the console's word.
+#[tokio::test]
+async fn without_the_consoles_word_a_held_group_gets_its_actions_runner_of_its_own_as_before() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    answered_since(&rig, MACHINE).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+    assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    assert_eq!(log.lines("this host chases"), Vec::<String>::new());
+}
+
+// added: a host with no console to report to hears no word and starts its Actions runner of its own as before, even
+// while the console would say `null` to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_with_no_console_gets_its_actions_runner_of_its_own_as_before() {
+    let mut rig = Rig::new(2).await;
+    rig.console.chase(MACHINE, Some(Value::Null));
+    rig.without_console().await;
+    held_job(&rig).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+    assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+}
+
+// added: `null` names the host for no group: it starts none for the group it sees held, however long, and still names
+// the group in its report for the console to name another host.
+#[tokio::test]
+async fn a_host_named_for_nothing_starts_none_and_still_reports_the_held_group() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    chase(&rig, Some(Value::Null)).await;
+    for _ in 0..3 {
+        later_heard(&rig, Duration::from_secs(130)).await;
+        rig.service.look_at_queue().await;
+        assert_eq!(own_runners(&rig), Vec::<String>::new());
+        assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    }
+    assert_eq!(
+        log.lines("this host chases"),
+        [
+            "this host chases no held jobs: the console names it for none, and no Actions runner of their own starts here"
+        ]
+    );
+}
+
+// added: a host that sees two groups held and is named for one starts an Actions runner of its own for that one and
+// none for the other, and reports both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_named_for_one_of_two_held_groups_starts_one_for_that_group_only() {
+    let rig = Rig::new(3).await;
+    lanes_held(&rig).await;
+    chase(&rig, Some(group(REPO, LANES[0]))).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(lanes_of(&own_lanes(&rig)), ["lane-a"]);
+    later_heard(&rig, Duration::from_secs(400)).await;
+    rig.service.look_at_queue().await;
+    assert!(
+        !lanes_of(&own_lanes(&rig)).contains(&"lane-b"),
+        "{:?}",
+        own_lanes(&rig)
+    );
+    let held = held_named(&rig.report()["status"]);
+    assert_eq!(held.len(), 2, "{held:?}");
+}
+
+// added: the word moves from one group to another, then to `null`, then away. The group named last gets its Actions
+// runner of its own and the one before keeps its own until today's rules retire it; `null` starts none once they are
+// gone; with no word again both groups get one. Each change is said once.
+#[tokio::test]
+async fn the_word_moves_from_group_to_group_to_nothing_to_none() {
+    let log = support::Log::start();
+    let rig = Rig::new(3).await;
+    lanes_held(&rig).await;
+    chase(&rig, Some(group(REPO, LANES[0]))).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    let first = own_lanes(&rig);
+    assert_eq!(lanes_of(&first), ["lane-a"]);
+
+    chase(&rig, Some(group(REPO, LANES[1]))).await;
+    rig.service.look_at_queue().await;
+    let both = own_lanes(&rig);
+    let mut lanes = lanes_of(&both);
+    lanes.sort_unstable();
+    assert_eq!(lanes, ["lane-a", "lane-b"]);
+    assert!(first.is_subset(&both), "lane-a's is not removed: {both:?}");
+    assert!(rig.github.removed_at_request().is_empty());
+
+    chase(&rig, Some(Value::Null)).await;
+    // Today's rule retires both once they waited five minutes.
+    later_heard(&rig, cf_daemon::held::OWN_WAIT + Duration::from_secs(10)).await;
+    rig.service.look_at_queue().await;
+    rig.settles("both retired and gone", || {
+        both.iter()
+            .all(|(name, _)| rig.github.removed_at_request().contains(name) && !rig.standing().contains(name))
+    })
+    .await;
+    later_heard(&rig, Duration::from_secs(10)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_lanes(&rig), BTreeSet::new(), "none starts for `null`");
+    assert_eq!(held_named(&rig.report()["status"]).len(), 2);
+
+    chase(&rig, None).await;
+    rig.service.look_at_queue().await;
+    let again = own_lanes(&rig);
+    let mut lanes = lanes_of(&again);
+    lanes.sort_unstable();
+    assert_eq!(lanes, ["lane-a", "lane-b"], "as before the console chose");
+    assert!(again.is_disjoint(&both));
+    let said = log.lines("this host chases");
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(said[0].contains("lane-a"), "{}", said[0]);
+    assert!(said[1].contains("lane-b"), "{}", said[1]);
+    assert!(
+        said[2].starts_with("this host chases no held jobs"),
+        "{}",
+        said[2]
+    );
+    assert!(
+        said[3].starts_with("this host chases every group of held jobs it sees: the console names no host")
+    );
+}
+
+// added: the named group matches the held set whatever the order, case and repeats of its labels and the case of its
+// repository, as GitHub's names are; a label more or fewer is another group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_named_group_matches_in_any_order_and_case_and_not_with_a_label_more_or_fewer() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    for other in [
+        group(REPO, &["self-hosted", "cf-2g", "cf-macos"]),
+        group(REPO, &["cf-2g"]),
+        group("org/app-other", &["self-hosted", "cf-2g"]),
+    ] {
+        chase(&rig, Some(other.clone())).await;
+        rig.service.look_at_queue().await;
+        assert_eq!(own_runners(&rig), Vec::<String>::new(), "{other}");
+        assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    }
+    chase(
+        &rig,
+        Some(group(&REPO.to_uppercase(), &["SELF-HOSTED", "cf-2g", "Cf-2G"])),
+    )
+    .await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+}
+
+// added: a group this host does not serve, of another repository or labels it has no scale set for, names it for
+// nothing it sees: none starts, and the group it sees is still reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_this_host_does_not_serve_starts_nothing() {
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    for (k, other) in [
+        group("org/elsewhere", &["self-hosted", "cf-2g"]),
+        group(REPO, &["self-hosted", "cf-8g"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chase(&rig, Some(other.clone())).await;
+        later_heard(&rig, Duration::from_secs(if k == 0 { 130 } else { 400 })).await;
+        rig.service.look_at_queue().await;
+        assert_eq!(own_runners(&rig), Vec::<String>::new(), "{other}");
+        assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    }
+}
+
+// added: `size` and `job` are for the log: wrong ones still match the group, and the log says them.
+#[tokio::test]
+async fn size_and_job_never_decide_the_match() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    let mut named = group(REPO, &["self-hosted", "cf-2g"]);
+    named["size"] = json!("cf-8g");
+    named["job"] = json!({"repo": "org/elsewhere", "jobId": 4242});
+    chase(&rig, Some(named)).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+    let said = log.lines("this host chases one group");
+    assert_eq!(said.len(), 1, "{said:?}");
+    for words in [format!("repo={REPO}"), "size=cf-8g".into(), "job=4242".into()] {
+        assert!(said[0].contains(&words), "{words} in {}", said[0]);
+    }
+}
+
+// added: a `chase` the Runner cannot read is no word at all, said once at WARN however often it comes, and the rest of
+// the answer holds: the pause and a command in it are done.
+#[tokio::test]
+async fn a_word_that_cannot_be_read_is_as_today_and_the_rest_of_the_answer_holds() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    chase(&rig, Some(json!("org/app"))).await;
+    answered_since(&rig, MACHINE).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1, "as today");
+    assert_eq!(log.lines("cannot be read").len(), 1, "said once");
+
+    for (k, bad) in [
+        json!(7),
+        json!({"repo": REPO}),
+        json!({"repo": REPO, "labels": ["self-hosted", 2]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.console.pause(k == 2);
+        let id = rig.console.queue_command("log-tail", Some(json!({"lines": 5})));
+        chase(&rig, Some(bad.clone())).await;
+        rig.settles("the command's result", || {
+            !results_of(&rig.console, &id).is_empty()
+        })
+        .await;
+        if k == 2 {
+            rig.settles("the pause", || {
+                rig.console
+                    .reports()
+                    .last()
+                    .is_some_and(|r| r["status"]["paused"] == json!(true))
+            })
+            .await;
+        }
+        assert_eq!(log.lines("cannot be read").len(), 2 + k, "{bad}");
+    }
+    assert_eq!(
+        log.lines("this host chases one group").len() + log.lines("this host chases no held jobs").len(),
+        0
+    );
+}
+
+// added: the word stands while the console does not answer for five minutes less a second; at five minutes the host
+// chases every group it sees again, says so once, and the held group gets its Actions runner of its own.
+#[tokio::test]
+async fn without_an_answer_for_five_minutes_the_host_chases_every_group_again() {
+    let log = support::Log::start();
+    let rig = Rig::new(2).await;
+    held_job(&rig).await;
+    // The answers are stamped with the test's time alone: the second short stays short however slow the Mac.
+    rig.clock.hold();
+    chase(&rig, Some(Value::Null)).await;
+    rig.console.reports_down(true);
+    let rounds = rig.rounds();
+    rig.settles("reports that go unanswered", || rig.rounds() >= rounds + 2)
+        .await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    rig.later(cf_daemon::held::CHASE_KEPT - Duration::from_secs(131));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig), Vec::<String>::new(), "a second short");
+    assert_eq!(log.lines("again").len(), 0);
+    rig.later(Duration::from_secs(1));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1, "five minutes without an answer");
+    let rounds = rig.rounds();
+    rig.settles("more reports that go unanswered", || rig.rounds() >= rounds + 3)
+        .await;
+    assert_eq!(
+        log.lines("this host chases every group of held jobs it sees again"),
+        [
+            "this host chases every group of held jobs it sees again: the console has not answered for as long after_s=300"
+        ]
+    );
+}
+
+// added: the word is kept in memory only: a Runner that starts again chases every group it sees until the console
+// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_that_starts_again_forgets_the_word() {
+    let mut rig = Rig::new(2).await;
+    held_job(&rig).await;
+    chase(&rig, Some(Value::Null)).await;
+    later_heard(&rig, Duration::from_secs(130)).await;
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig), Vec::<String>::new());
+    rig.console.reports_down(true);
+    rig.restart().await;
+    for set in rig.github.scale_sets() {
+        // GitHub lets a session that nobody polls expire.
+        rig.github.lose_session(set.id);
+    }
+    rig.service.discover().await;
+    room_again(&rig, &[&["self-hosted", "cf-2g"]]).await;
+    rig.later(Duration::from_secs(130));
+    rig.service.look_at_queue().await;
+    assert_eq!(own_runners(&rig).len(), 1);
+}
+
+/// A second host of the pool beside the rig's Mac: enrolled at the same console, served by the same GitHub on the
+/// same clock, with machines, records and a folder of its own, and its rounds run as the rig's are.
+struct Beside {
+    service: Arc<TestService>,
+    machines: Arc<TestMachines>,
+    _folder: tempfile::TempDir,
+    stop: Arc<AtomicBool>,
+    pump: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.pump.abort();
+        self.service.kill();
+    }
+}
+
+impl Beside {
+    async fn new(rig: &Rig, machine: &'static str) -> Beside {
+        rig.console.add_code("second-code");
+        let enrolled = enroll(
+            &Http::new(Duration::from_secs(5), RetryPolicy { retries: 0, ..fast() }),
+            &rig.console.url(),
+            &Enroll {
+                code: Secret::new("second-code".to_string()),
+                machine: machine.into(),
+                hostname: "Build-Mac-3.local".into(),
+                model: "Mac16,12".into(),
+                version: "0.1.0".into(),
+                cpus: 16,
+                memory_bytes: 64 << 30,
+                os: cf_console_client::Os::this(),
+            },
+        )
+        .await
+        .expect("enrolled");
+        assert!(rig.console.set_broker(machine, true));
+        let parts = TestParts {
+            vms: FakeVms::default(),
+            store: Arc::new(CrashingStore::default()),
+            roster: Arc::new(Roster::new()),
+            clock: rig.clock.clone(),
+            reports: Arc::new(ReportLog::default()),
+            settings: settings_for(2),
+            nudges: Arc::new(AtomicUsize::new(0)),
+            boot: "start-1".into(),
+            bell: Arc::new(Nudge::default()),
+        };
+        let machines = parts.machines(None);
+        let folder = tempfile::tempdir().expect("folder");
+        let outbox = Arc::new(Outbox::open(folder.path().join("outbox.json"), OUTBOX_CAPACITY));
+        let settings = Arc::new(FakeSettings::default());
+        let mut service_parts = parts_with(
+            &rig.github,
+            &rig.console,
+            &parts,
+            &machines,
+            &enrolled.token,
+            &rig.battery,
+            (&outbox, None, &settings, folder.path(), rig.update_limit),
+            |config| config.machine = machine.to_string(),
+        );
+        let client = Client::new(
+            &rig.console.url(),
+            Secret::new(enrolled.token.expose().clone()),
+            http(),
+        );
+        service_parts.app = app_on(
+            &rig.github,
+            &client,
+            machine,
+            http(),
+            parts.clock.clone(),
+            Arc::new(Ticks(parts.clock.clone())),
+        );
+        let service = Arc::new(Service::new(service_parts));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, rounds, round) = (stop.clone(), machines.clone(), service.clone());
+        let pump = tokio::spawn(async move {
+            while !stopped.load(Ordering::Relaxed) {
+                pass(&rounds, 1);
+                round.sweep().await;
+                round.look_at_holds();
+                round.report().await;
+                tokio::time::sleep(ROUND_PAUSE).await;
+            }
+        });
+        Beside {
+            service,
+            machines,
+            _folder: folder,
+            stop,
+            pump,
+        }
+    }
+}
+
+// added: two hosts of a pool see the same group held. The console names one: only that host registers an Actions
+// runner of its own, the other registers none, and both still name the group in their reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_hosts_that_see_one_held_group_only_the_one_the_console_names_starts_one() {
+    const OTHER: &str = "mac-c";
+    let rig = Rig::new(2).await;
+    let other = Beside::new(&rig, OTHER).await;
+    rig.service.discover().await;
+    other.service.discover().await;
+    rig.settles("both hosts' sessions", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 2
+    })
+    .await;
+    // Queued while neither host had room, then room on both, and GitHub does not look again.
+    let short = rig.parts.settings.away.floor_bytes + (1 << 30);
+    for machines in [&rig.machines, &other.machines] {
+        machines.with_host(|host| host.set(|reading| reading.available_bytes = short));
+    }
+    rig.settles("no room offered", || !rig.github.offers_room(REPO))
+        .await;
+    let job = rig.github.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
+    for machines in [&rig.machines, &other.machines] {
+        machines.with_host(|host| host.set(|reading| reading.available_bytes = 64 << 30));
+    }
+    rig.settles("room on both hosts' scale sets", || {
+        let sets = |service: &TestService| {
+            let sets = service.sets();
+            !sets.is_empty() && sets.iter().all(|set| set.room_since.is_some())
+        };
+        rig.github.offers_room(REPO) && sets(&rig.service) && sets(&other.service)
+    })
+    .await;
+    assert_eq!(rig.github.job_state(job), Some(JobState::Available));
+
+    rig.console.chase_group(MACHINE, REPO, &["self-hosted", "cf-2g"]);
+    rig.console.chase(OTHER, Some(Value::Null));
+    answered_since(&rig, MACHINE).await;
+    answered_since(&rig, OTHER).await;
+    rig.later(Duration::from_secs(130));
+    answered_since(&rig, MACHINE).await;
+    answered_since(&rig, OTHER).await;
+    rig.service.look_at_queue().await;
+    other.service.look_at_queue().await;
+    let own = own_runners(&rig);
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert!(own[0].starts_with(&format!("{MACHINE}-")), "{own:?}");
+    assert_eq!(held_named(&rig.report()["status"]), the_held_group());
+    pass(&other.machines, 1);
+    let status = serde_json::to_value(other.service.status()).expect("a report")["status"].clone();
+    assert_eq!(held_named(&status), the_held_group());
+    // However often the other host looks, it starts none.
+    rig.later(Duration::from_secs(400));
+    answered_since(&rig, OTHER).await;
+    other.service.look_at_queue().await;
+    assert!(
+        own_runners(&rig)
+            .iter()
+            .all(|name| !name.starts_with(&format!("{OTHER}-"))),
+        "{:?}",
+        own_runners(&rig)
+    );
+}
+
+// ---- a place in line for a deploy the console names, against GitHub's rules as the fake keeps them ----
+//
+// The incident of 2026-12-05: previews waited 8 to 15 minutes while the hosts were full and the monorepo's cf-4g set had
+// 20 jobs and more queued. As a machine's job ends GitHub hands the next job of that machine's own scale set, against
+// polls that still counted the ended job (inferred, `docs/github-protocol.md`; the fake does so), so a deploy waiting at
+// GitHub never got the room. The console names the deploy's size to one host, which offers its set a place in line
+// whatever sizes it runs; once GitHub hands the deploy there, it goes first for the next room any machine frees.
+
+const CF4G: &[&str] = &["self-hosted", "cf-4g"];
+const DEPLOY_4G: &[&str] = &["cf-deploy-4g"];
+const CF4G_WORKFLOW: &str = "on: push\njobs:\n  build:\n    runs-on: [self-hosted, cf-4g]\n    steps: []\n";
+
+/// A headless host of the Google hosts' size, 15.6 GB and 8 CPUs, at this CPU overcommit.
+fn google_host(overcommit: Option<u32>) -> Settings {
+    let settings = Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 15_600 * cf_budget::MIB,
+            cores: 8,
+        },
+        8,
+    );
+    match overcommit {
+        None => settings,
+        Some(percent) => settings
+            .limited(&cf_budget::Limits {
+                cpu_overcommit_percent: Some(percent),
+                ..cf_budget::Limits::default()
+            })
+            .expect("a headless host may overcommit"),
+    }
+}
+
+/// A headless host at 200% with 64 GB and 4 cores: full by its CPUs long before its memory.
+fn few_cores() -> Settings {
+    Settings::for_headless(
+        cf_budget::HostFacts {
+            total_bytes: 64 * GIB,
+            cores: 4,
+        },
+        4,
+    )
+    .limited(&cf_budget::Limits {
+        cpu_overcommit_percent: Some(200),
+        ..cf_budget::Limits::default()
+    })
+    .expect("a headless host may overcommit")
+}
+
+/// A full host: `machines` cf-4g jobs of the one set run, two more of it and a cf-deploy-4g are queued, and GitHub
+/// holds all three.
+struct Full {
+    rig: Rig,
+    running: Vec<String>,
+    next: Vec<i64>,
+    deploy: i64,
+}
+
+/// [`Full`] on a host of `settings`. Its cores report idle while it fills, then `busy`.
+async fn full_with_a_deploy_queued(settings: Settings, machines: usize, busy: u32) -> Full {
+    let mut rig = Rig::with_settings(settings).await;
+    rig.machines.with_host(|host| {
+        host.set(|r| {
+            r.cpu_busy_percent = Some(0);
+            r.available_bytes = r.available_bytes.max(60 * GIB);
+        })
+    });
+    rig.github.set_workflow(REPO, "ci.yml", CF4G_WORKFLOW);
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    let mut running = Vec::new();
+    for k in 0..machines {
+        rig.settles("the cf-4g set offers room", || {
+            rig.github.offers_room_to(REPO, CF4G)
+        })
+        .await;
+        let before = rig.standing();
+        rig.github.queue_job(REPO, CF4G, &format!("build {k}"));
+        rig.settles("a machine for it", || rig.standing().len() > before.len())
+            .await;
+        let runner = rig
+            .standing()
+            .into_iter()
+            .find(|runner| !before.contains(runner))
+            .expect("runner");
+        rig.github.start_job(&runner);
+        running.push(runner);
+    }
+    rig.machines
+        .with_host(|host| host.set(|r| r.cpu_busy_percent = Some(busy)));
+    rig.settles("full, and no poll offers room", || {
+        rig.machines.room_now() == Some(false) && !rig.github.offers_room(REPO)
+    })
+    .await;
+    let next = vec![
+        rig.github.queue_job(REPO, CF4G, "next"),
+        rig.github.queue_job(REPO, CF4G, "after"),
+    ];
+    let deploy = rig.github.queue_job(REPO, DEPLOY_4G, "preview");
+    rig.github.github_looks();
+    for job in next.iter().chain([&deploy]) {
+        assert_eq!(rig.github.job_state(*job), Some(JobState::Available));
+    }
+    Full {
+        rig,
+        running,
+        next,
+        deploy,
+    }
+}
+
+impl Full {
+    /// The console names `size` to this host, or none, and the host has read it.
+    async fn named(&self, size: Option<&str>) {
+        self.rig.console.make_room_for(size);
+        answered_since(&self.rig, MACHINE).await;
+    }
+
+    /// Named, the deploy set's polls offer a place; GitHub's next look hands the deploy there, where it waits first in
+    /// line.
+    async fn deploy_waits_here(&self) {
+        let rig = &self.rig;
+        rig.settles("the deploy set offers its place", || {
+            rig.github.offers_room_to(REPO, DEPLOY_4G)
+        })
+        .await;
+        rig.github.github_looks();
+        assert!(
+            matches!(rig.github.job_state(self.deploy), Some(JobState::Acquired(_))),
+            "{:?}",
+            rig.github.job_state(self.deploy)
+        );
+        self.first_in_line().await;
+        for job in &self.next {
+            assert_eq!(
+                rig.github.job_state(*job),
+                Some(JobState::Available),
+                "no cf-4g job handed"
+            );
+        }
+    }
+
+    async fn first_in_line(&self) {
+        self.rig
+            .settles("the deploy waits first in line", || {
+                let snapshot = self.rig.machines.snapshot();
+                snapshot.line.first().is_some_and(|job| job.size == Size::Deploy4)
+            })
+            .await;
+    }
+
+    /// The first machine's cf-4g job ends: GitHub hands its set the next one at once. Says the Actions runner of the
+    /// machine that starts in the room it leaves, with its job started.
+    async fn one_ends(&self, busy_after: Option<u32>) -> String {
+        let rig = &self.rig;
+        let before = rig.standing();
+        rig.finish(&self.running[0], "succeeded");
+        assert!(
+            matches!(rig.github.job_state(self.next[0]), Some(JobState::Acquired(_))),
+            "GitHub hands the ended machine's set its next job: {:?}",
+            rig.github.job_state(self.next[0])
+        );
+        if let Some(busy) = busy_after {
+            rig.machines
+                .with_host(|host| host.set(|r| r.cpu_busy_percent = Some(busy)));
+        }
+        rig.settles("a machine in the room it left", || {
+            rig.standing().iter().any(|runner| !before.contains(runner))
+        })
+        .await;
+        let runner = rig
+            .standing()
+            .into_iter()
+            .find(|runner| !before.contains(runner))
+            .expect("runner");
+        rig.github.start_job(&runner);
+        runner
+    }
+}
+
+// added: the fix, on a host that does not overcommit, and on one at 200% full by memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_named_deploy_takes_the_room_a_machine_leaves_before_its_sets_next_job() {
+    for overcommit in [None, Some(200)] {
+        let full = full_with_a_deploy_queued(google_host(overcommit), 3, 0).await;
+        assert_eq!(
+            full.rig.machines.snapshot().room(Size::Deploy4).why,
+            Some("full"),
+            "{overcommit:?}"
+        );
+        full.named(Some("cf-deploy-4g")).await;
+        full.deploy_waits_here().await;
+        assert_eq!(
+            full.rig.machines.snapshot().reason,
+            "assigned-first",
+            "{overcommit:?}"
+        );
+        let runner = full.one_ends(None).await;
+        assert_eq!(
+            full.rig.github.job_state(full.deploy),
+            Some(JobState::Running(runner)),
+            "{overcommit:?}"
+        );
+        assert!(
+            matches!(
+                full.rig.github.job_state(full.next[0]),
+                Some(JobState::Acquired(_))
+            ),
+            "its set's next job waits"
+        );
+        assert_eq!(full.rig.github.job_state(full.next[1]), Some(JobState::Available));
+    }
+}
+
+// added: the control, the incident: with no name the deploy stays at GitHub and the room goes to the job GitHub hands
+// the ended machine's set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_name_the_deploy_stays_at_github_and_the_room_goes_to_the_ended_machines_set() {
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    answered_since(&full.rig, MACHINE).await;
+    assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G));
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.next[0]),
+        Some(JobState::Running(runner))
+    );
+    full.rig.github.github_looks();
+    assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
+}
+
+// added: GitHub takes the deploy back after five minutes and, at the same look, hands it to the place its set still
+// offers: it waits first in line again and takes the next room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deploy_taken_back_is_handed_to_its_place_again_and_takes_the_next_room() {
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    full.named(Some("cf-deploy-4g")).await;
+    full.deploy_waits_here().await;
+    let handed = full.rig.github.assignments();
+    // The take-back is a look at the queue: the deploy set's last polls still counted the job, so the room they
+    // offered goes to it again at once (J2).
+    full.rig
+        .github
+        .pass(cf_fake_github::TAKE_BACK_AFTER + Duration::from_secs(1));
+    assert_eq!(full.rig.github.assignments(), handed + 1, "handed out again");
+    assert!(matches!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Acquired(_))
+    ));
+    full.first_in_line().await;
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Running(runner))
+    );
+}
+
+// added: the console takes the name back. While only the place stood, it goes, and GitHub keeps the deploy; once the
+// deploy waits here, it stays first in line and takes the next room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_name_taken_back_ends_the_place_but_not_the_deploy_already_here() {
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    full.named(Some("cf-deploy-4g")).await;
+    full.rig
+        .settles("the deploy set offers its place", || {
+            full.rig.github.offers_room_to(REPO, DEPLOY_4G)
+        })
+        .await;
+    full.named(None).await;
+    full.rig
+        .settles("the place is gone", || {
+            !full.rig.github.offers_room_to(REPO, DEPLOY_4G)
+        })
+        .await;
+    full.rig.github.github_looks();
+    assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.next[0]),
+        Some(JobState::Running(runner)),
+        "a place no job came to cost nothing"
+    );
+
+    let full = full_with_a_deploy_queued(google_host(None), 3, 0).await;
+    full.named(Some("cf-deploy-4g")).await;
+    full.deploy_waits_here().await;
+    full.named(None).await;
+    full.first_in_line().await;
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Running(runner))
+    );
+}
+
+// added: on a host at 200% full by the vCPUs its machines book, its memory free and its cores idle, the named deploy
+// gets its place, waits first in line, and takes the vCPUs the next machine to end gives back, before the job GitHub
+// hands that machine's set. Unnamed, it stays at GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_host_full_by_booked_vcpus_alone_the_named_deploy_gets_its_place_and_the_next_cores() {
+    let full = full_with_a_deploy_queued(few_cores(), 4, 0).await;
+    assert_eq!(full.rig.machines.snapshot().room(Size::Deploy4).why, Some("cpus"));
+    answered_since(&full.rig, MACHINE).await;
+    assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G), "unnamed");
+    full.named(Some("cf-deploy-4g")).await;
+    full.deploy_waits_here().await;
+    assert_eq!(
+        full.rig.machines.snapshot().room(Size::G4).why,
+        Some("cpus"),
+        "lacking only CPUs it holds nobody back: nothing else fits either"
+    );
+    // The vCPUs one machine gives back carry one more: the deploy's, so its set's next job keeps waiting.
+    let runner = full.one_ends(None).await;
+    assert_eq!(
+        full.rig.github.job_state(full.deploy),
+        Some(JobState::Running(runner))
+    );
+    assert!(
+        matches!(
+            full.rig.github.job_state(full.next[0]),
+            Some(JobState::Acquired(_))
+        ),
+        "its set's next job waits"
+    );
+}
+
+// added: the control: the same host short only of cores to spare, its vCPUs not all booked, offers the named deploy
+// no place, as before: busy cores need not come back as our machines end. The deploy stays at GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_host_short_only_of_busy_cores_the_named_deploy_stays_at_github() {
+    let full = full_with_a_deploy_queued(few_cores(), 2, 100).await;
+    assert_eq!(
+        full.rig.machines.snapshot().room(Size::Deploy4).why,
+        Some("cpus-busy")
+    );
+    full.named(Some("cf-deploy-4g")).await;
+    // A place would show within a few of the Runner's rounds, as it does on the host full by booked vCPUs.
+    let from = full.rig.rounds();
+    full.rig
+        .settles("30 rounds", || full.rig.rounds() >= from + 30)
+        .await;
+    assert!(!full.rig.github.offers_room_to(REPO, DEPLOY_4G));
+    full.rig.github.github_looks();
+    assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
 }

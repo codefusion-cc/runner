@@ -71,6 +71,29 @@ pub struct HostFacts {
     pub cores: u32,
 }
 
+/// The span a host measures [`HostReading::cpu_busy_percent`] over: as long as the pressure files' `avg10`, so a burst
+/// of a second or two does not decide, and short enough that a machine that just started shows within a few looks.
+/// A machine granted less than this before a reading is not fully in its busy share yet.
+pub const CPU_WINDOW: Millis = Millis::secs(10);
+
+/// How old a machine's reading of its wait for the host's CPUs may be and still count
+/// ([`crate::Budget::host_cpu_wait`]): three of its vm-host's publishes, 10 s apart. An older one is no word.
+pub const CPU_WAIT_FRESH: Millis = Millis::secs(30);
+
+/// How long after its grant a machine's readings of its wait for the host's CPUs count: two [`CPU_WINDOW`]s. Its
+/// machine starts some seconds after the grant, and the kernel's 10 s average of a boot's stall has not decayed for
+/// another window after that.
+pub const CPU_WAIT_SETTLE: Millis = Millis::secs(20);
+
+/// How many of a machine's readings of its wait for the host's CPUs the budget keeps: those of
+/// [`CPU_WAIT_FRESH`].
+pub const CPU_WAIT_READINGS: usize = 3;
+
+/// How far under [`Settings::overcommit_wait_percent`](crate::Settings::overcommit_wait_percent) the machines' wait
+/// must fall, in percentage points, before a host it closed starts machines past its CPUs again: a wait that hovers
+/// at the limit does not open and close the host at every look.
+pub const CPU_WAIT_REOPEN: u32 = 5;
+
 /// One reading of the host, taken about once a second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostReading {
@@ -98,6 +121,11 @@ pub struct HostReading {
     /// What the system frees on that volume as soon as something needs the space, beyond `disk_free_bytes`: on a
     /// Mac, Time Machine's local snapshots and purgeable caches. 0 where there is none.
     pub disk_reclaimable_bytes: u64,
+    /// The share of all cores' time that was not idle over the last few seconds, in percent, time the hypervisor
+    /// took from a cloud VM (steal) counted busy: on Linux, `/proc/stat` over [`CPU_WINDOW`]. `None`
+    /// where the host does not say (a Mac), and while it has no such span of counts yet. Only a CPU overcommit reads
+    /// it ([`crate::Settings::overcommit_busy_percent`]).
+    pub cpu_busy_percent: Option<u32>,
 }
 
 /// The host's battery, for the console's page: the budget itself reads only [`HostReading::on_battery`].

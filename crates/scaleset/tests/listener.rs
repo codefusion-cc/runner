@@ -71,6 +71,11 @@ async fn a_nudge_ends_the_wait_asks_the_scaler_and_loses_no_message() {
         asked.elapsed() < Duration::from_secs(5),
         "the nudge waited for the poll to run out"
     );
+    assert_eq!(
+        seen.heard_nothing.load(Ordering::SeqCst),
+        0,
+        "a wait the nudge ended says nothing of what the service had"
+    );
     // A job queued now arrives on the wait that followed the nudge.
     h.fake.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
     until("the job's message", || seen.messages().len() == 1).await;
@@ -79,8 +84,53 @@ async fn a_nudge_ends_the_wait_asks_the_scaler_and_loses_no_message() {
         0,
         "the number the ended wait carried reached the service"
     );
+    assert_eq!(seen.heard_nothing.load(Ordering::SeqCst), 0);
     trigger.trigger();
     task.await.unwrap().unwrap();
+}
+
+// A wait the service ends with nothing tells the scaler so, before it is asked again: no message came to the session
+// meanwhile. A wait that brought a message does not.
+#[tokio::test]
+async fn a_wait_that_brought_nothing_says_so_and_one_that_brought_a_message_does_not() {
+    let h = harness().await;
+    let (_, session) = with_session(&h).await;
+    h.fake.set_poll_timeout(Duration::from_millis(100));
+    let mut scaler = Recorder::new(1);
+    let seen = scaler.clone();
+    let (trigger, stop) = shutdown();
+    let task = tokio::spawn({
+        let session = session.clone();
+        async move { listen(&session, &mut scaler, stop).await }
+    });
+    until("a wait that brought nothing", || {
+        seen.heard_nothing.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    h.fake.queue_job(REPO, &["self-hosted", "cf-2g"], "build");
+    until("the job's message", || seen.messages().len() == 1).await;
+    until("a wait that brought nothing after it", || {
+        seen.seen
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|s| matches!(s, Seen::Quiet))
+    })
+    .await;
+    trigger.trigger();
+    task.await.unwrap().unwrap();
+    let quiet = seen
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| matches!(s, Seen::Quiet))
+        .count();
+    assert_eq!(
+        seen.heard_nothing.load(Ordering::SeqCst),
+        quiet,
+        "once for each wait that brought nothing, and for no other"
+    );
 }
 
 // A nudge that comes while the scaler is busy is kept, and taken before the next wait: the number the scaler gave

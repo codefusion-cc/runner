@@ -7,22 +7,29 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
-use cf_vmm::{Channel, ExitCell, Network, Vm, VmExit, VmSpec, Vmm, VmmError};
+use cf_vmm::{
+    Channel, ExitCell, MACOS_DISPLAY, MacOsGuest, Network, Owner, Vm, VmExit, VmSpec, Vmm, VmmError,
+};
 
 use crate::holder::Holder;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSError, NSString, NSURL};
 use objc2_virtualization::{
-    VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment, VZDiskImageSynchronizationMode,
-    VZEntropyDeviceConfiguration, VZFileSerialPortAttachment, VZLinuxBootLoader, VZMACAddress,
-    VZNATNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZSerialPortConfiguration,
-    VZSocketDeviceConfiguration, VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
+    VZDirectorySharingDeviceConfiguration, VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment,
+    VZDiskImageSynchronizationMode, VZEntropyDeviceConfiguration, VZFileSerialPortAttachment,
+    VZGraphicsDeviceConfiguration, VZKeyboardConfiguration, VZLinuxBootLoader, VZMACAddress,
+    VZMacAuxiliaryStorage, VZMacGraphicsDeviceConfiguration, VZMacGraphicsDisplayConfiguration,
+    VZMacHardwareModel, VZMacMachineIdentifier, VZMacOSBootLoader, VZMacPlatformConfiguration,
+    VZNATNetworkDeviceAttachment, VZNetworkDeviceConfiguration, VZPointingDeviceConfiguration,
+    VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare, VZSocketDeviceConfiguration,
+    VZStorageDeviceConfiguration, VZUSBKeyboardConfiguration,
+    VZUSBScreenCoordinatePointingDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
     VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
-    VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
-    VZVirtioSocketDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
+    VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection,
+    VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
     VZVirtualMachineDelegate, VZVirtualMachineState,
 };
 
@@ -57,8 +64,13 @@ impl Vmm for VzVmm {
         let mut built = None;
         queue.exec_sync(|| built = Some(build(spec, &queue, exit.clone()).map(OnQueue)));
         let OnQueue((machine, delegate)) = built.expect("the queue ran the block")?;
-        // The files only this machine opens; a read-only image may be open in every machine at once.
-        let mut own: Vec<&Path> = vec![&spec.kernel, &spec.console];
+        // The files only this machine opens; a read-only image may be open in every machine at once. A macOS machine
+        // reads no kernel of its own, but writes its own copy of the auxiliary storage.
+        let mut own: Vec<&Path> = vec![&spec.console];
+        match &spec.macos {
+            None => own.push(&spec.kernel),
+            Some(macos) => own.push(&macos.aux),
+        }
         own.extend(
             spec.disks
                 .iter()
@@ -71,6 +83,7 @@ impl Vmm for VzVmm {
             _delegate: OnQueue(delegate),
             exit,
             process: Holder::machine(&own),
+            macos: spec.macos.is_some(),
         };
 
         let (started, result) = mpsc::channel();
@@ -112,6 +125,8 @@ struct VzVm {
     exit: Arc<ExitCell>,
     /// The framework's process that runs the machine.
     process: Holder,
+    /// Whether the guest is macOS, whose machine a kill also ends by its process.
+    macos: bool,
 }
 
 impl VzVm {
@@ -229,8 +244,38 @@ impl Vm for VzVm {
     }
 
     fn kill(&self) {
+        // Found before the machine is let go of: once it is, its process may close the files it is found by.
+        let pid = self.macos.then(|| self.process.pid()).flatten();
         self.release();
+        if let Some(pid) = pid {
+            // Apple runs at most two macOS machines on a Mac: one whose process outlives its stop holds a place.
+            // The number is the holder's only while it still holds the machine's files, which `end_if_holder` asks.
+            self.process.end_if_holder(pid);
+        }
         self.exit.end(VmExit::Stopped);
+    }
+
+    fn request_stop(&self) -> Result<(), VmmError> {
+        let (answer, taken) = mpsc::channel();
+        self.on_queue(move |machine| {
+            // SAFETY: on the machine's queue.
+            let outcome = if unsafe { machine.canRequestStop() } {
+                // SAFETY: on the machine's queue.
+                unsafe { machine.requestStopWithError() }.map_err(|error| describe(&error))
+            } else {
+                Err("the guest takes no request to stop now".into())
+            };
+            let _ = answer.send(outcome);
+        });
+        match taken.recv_timeout(CONNECT_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(why)) => Err(VmmError::Stop(why)),
+            Err(_) => Err(VmmError::Stop(format!("no answer within {CONNECT_TIMEOUT:?}"))),
+        }
+    }
+
+    fn process(&self) -> Option<Owner> {
+        Owner::of(u32::try_from(self.process.pid()?).ok()?)
     }
 
     fn resident(&self) -> Option<u64> {
@@ -286,14 +331,154 @@ fn build(
     queue: &DispatchQueue,
     exit: Arc<ExitCell>,
 ) -> Result<(Retained<VZVirtualMachine>, Retained<Delegate>), VmmError> {
+    let configuration = configure(spec)?;
+    // SAFETY: the configuration was validated, the queue is the one this runs on, and the delegate lives as long
+    // as the machine's `VzVm`.
+    unsafe {
+        let machine =
+            VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &configuration, queue);
+        let delegate = Delegate::new(exit);
+        machine.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        Ok((machine, delegate))
+    }
+}
+
+/// Builds and validates a macOS machine's configuration without making the machine, let alone starting it: what
+/// the framework refuses of an installed image (a hardware model this Mac cannot run, a missing file) shows here.
+pub fn check_macos(spec: &VmSpec) -> Result<(), VmmError> {
+    if spec.macos.is_none() {
+        return Err(VmmError::Spec("not a macOS machine".into()));
+    }
+    spec.validate()?;
+    let queue = DispatchQueue::new("cc.codefusion.runner.check", None);
+    let mut checked = None;
+    queue.exec_sync(|| checked = Some(configure(spec).map(|_| ())));
+    checked.expect("the queue ran the block")
+}
+
+/// The machine's configuration, validated.
+fn configure(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>, VmmError> {
     let refuse = |what: &str, error: &NSError| VmmError::Spec(format!("{what}: {}", describe(error)));
-    // SAFETY: every object below is made and used here, on the machine's queue, and every argument is a valid
-    // object of the class the method takes.
+    let configuration = match &spec.macos {
+        None => linux(spec)?,
+        Some(macos) => mac(spec, macos)?,
+    };
+    // SAFETY: the configuration is complete and used on this thread only.
+    unsafe { configuration.validateWithError() }.map_err(|error| refuse("the configuration", &error))?;
+    Ok(configuration)
+}
+
+/// What a macOS guest has beside the devices every machine has: the Mac's own platform from the image's hardware
+/// model, this machine's auxiliary storage and an identity of its own, the paravirtual GPU with one display and no
+/// window, a keyboard and a pointer (the guest wants both), and the job's folder shared read-only under the tag
+/// macOS mounts by itself. No socket device: the guest's own agent reads the share and powers off.
+fn mac(spec: &VmSpec, macos: &MacOsGuest) -> Result<Retained<VZVirtualMachineConfiguration>, VmmError> {
+    let model = std::fs::read(&macos.hardware_model)
+        .map_err(|error| VmmError::Spec(format!("the hardware model: {error}")))?;
+    if !macos.aux.is_file() {
+        return Err(VmmError::Spec(format!(
+            "the auxiliary storage {} is not there",
+            macos.aux.display()
+        )));
+    }
+    if !macos.share.is_dir() {
+        return Err(VmmError::Spec(format!(
+            "the share {} is not a folder",
+            macos.share.display()
+        )));
+    }
+    // SAFETY: the data's bytes are copied into it, and the model is made and used here.
+    let model = unsafe {
+        VZMacHardwareModel::initWithDataRepresentation(
+            VZMacHardwareModel::alloc(),
+            &NSData::with_bytes(&model),
+        )
+    }
+    .ok_or_else(|| VmmError::Spec("the hardware model is not one Virtualization.framework reads".into()))?;
+    // SAFETY: a property of a model made here.
+    if !unsafe { model.isSupported() } {
+        return Err(VmmError::Spec(
+            "the image's hardware model is not supported on this Mac (a newer macOS than the host's?)".into(),
+        ));
+    }
+    let configuration = common(spec)?;
+    // SAFETY: every object below is made and used here, and every argument is a valid object of the class the method
+    // takes.
+    unsafe {
+        let platform = VZMacPlatformConfiguration::new();
+        platform.setHardwareModel(&model);
+        // A new identity for every job: nothing of one job's machine is the next one's.
+        platform.setMachineIdentifier(&VZMacMachineIdentifier::new());
+        platform.setAuxiliaryStorage(Some(&VZMacAuxiliaryStorage::initWithURL(
+            VZMacAuxiliaryStorage::alloc(),
+            &file_url(&macos.aux),
+        )));
+        configuration.setPlatform(&platform);
+        configuration.setBootLoader(Some(&VZMacOSBootLoader::new()));
+
+        let (width, height, ppi) = MACOS_DISPLAY;
+        let display = VZMacGraphicsDisplayConfiguration::initWithWidthInPixels_heightInPixels_pixelsPerInch(
+            VZMacGraphicsDisplayConfiguration::alloc(),
+            width as isize,
+            height as isize,
+            ppi as isize,
+        );
+        let graphics = VZMacGraphicsDeviceConfiguration::new();
+        graphics.setDisplays(&NSArray::from_retained_slice(&[display]));
+        let graphics: Retained<NSArray<VZGraphicsDeviceConfiguration>> =
+            NSArray::from_retained_slice(&[Retained::into_super(graphics)]);
+        configuration.setGraphicsDevices(&graphics);
+
+        let keyboards: Retained<NSArray<VZKeyboardConfiguration>> =
+            NSArray::from_retained_slice(&[Retained::into_super(VZUSBKeyboardConfiguration::new())]);
+        configuration.setKeyboards(&keyboards);
+        let pointers: Retained<NSArray<VZPointingDeviceConfiguration>> =
+            NSArray::from_retained_slice(&[Retained::into_super(
+                VZUSBScreenCoordinatePointingDeviceConfiguration::new(),
+            )]);
+        configuration.setPointingDevices(&pointers);
+
+        let shared = VZSharedDirectory::initWithURL_readOnly(
+            VZSharedDirectory::alloc(),
+            &file_url(&macos.share),
+            true,
+        );
+        let share = VZSingleDirectoryShare::initWithDirectory(VZSingleDirectoryShare::alloc(), &shared);
+        let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+            VZVirtioFileSystemDeviceConfiguration::alloc(),
+            &VZVirtioFileSystemDeviceConfiguration::macOSGuestAutomountTag(),
+        );
+        device.setShare(Some(&share));
+        let sharing: Retained<NSArray<VZDirectorySharingDeviceConfiguration>> =
+            NSArray::from_retained_slice(&[Retained::into_super(device)]);
+        configuration.setDirectorySharingDevices(&sharing);
+    }
+    Ok(configuration)
+}
+
+/// A Linux guest: the kernel and initramfs this binary carries, and a socket device for its supervisor.
+fn linux(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>, VmmError> {
+    let configuration = common(spec)?;
+    // SAFETY: every object below is made and used here, and every argument is a valid object of the class the
+    // method takes.
     unsafe {
         let boot = VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(&spec.kernel));
         boot.setInitialRamdiskURL(Some(&file_url(&spec.initramfs)));
         boot.setCommandLine(&NSString::from_str(cf_vmm::COMMAND_LINE));
+        configuration.setBootLoader(Some(&boot));
+        let sockets: Retained<NSArray<VZSocketDeviceConfiguration>> =
+            NSArray::from_retained_slice(&[Retained::into_super(VZVirtioSocketDeviceConfiguration::new())]);
+        configuration.setSocketDevices(&sockets);
+    }
+    Ok(configuration)
+}
 
+/// What every machine has: its CPUs and memory, the console to a file, entropy, its disks and its network.
+fn common(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>, VmmError> {
+    let refuse = |what: &str, error: &NSError| VmmError::Spec(format!("{what}: {}", describe(error)));
+    // SAFETY: every object below is made and used here, and every argument is a valid object of the class the
+    // method takes.
+    unsafe {
         let console = VZFileSerialPortAttachment::initWithURL_append_error(
             VZFileSerialPortAttachment::alloc(),
             &file_url(&spec.console),
@@ -338,27 +523,14 @@ fn build(
         }
         let network = NSArray::from_retained_slice(&network);
 
-        let sockets: Retained<NSArray<VZSocketDeviceConfiguration>> =
-            NSArray::from_retained_slice(&[Retained::into_super(VZVirtioSocketDeviceConfiguration::new())]);
-
         let configuration = VZVirtualMachineConfiguration::new();
-        configuration.setBootLoader(Some(&boot));
         configuration.setCPUCount(spec.cpus);
         configuration.setMemorySize(spec.memory_bytes);
         configuration.setSerialPorts(&ports);
         configuration.setEntropyDevices(&entropy);
         configuration.setStorageDevices(&disks);
         configuration.setNetworkDevices(&network);
-        configuration.setSocketDevices(&sockets);
-        configuration
-            .validateWithError()
-            .map_err(|error| refuse("the configuration", &error))?;
-
-        let machine =
-            VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &configuration, queue);
-        let delegate = Delegate::new(exit);
-        machine.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        Ok((machine, delegate))
+        Ok(configuration)
     }
 }
 

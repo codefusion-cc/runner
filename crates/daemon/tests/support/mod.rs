@@ -17,8 +17,8 @@ use cf_budget::{Size, Turn};
 use cf_daemon::names::job_name;
 use cf_daemon::testing::{Both, EventLog, FakeVms, ReportLog, TestMachines, TestParts, pass, settings_for};
 use cf_daemon::{
-    Claim, HostError, Hosts, MemoryStore, Refusal, Roster, RunnerSpec, Scaler, ScalerConfig, SetRegistry,
-    Slots, Ticket,
+    Capped, Claim, HostError, Hosts, MemoryStore, Refusal, Roster, RunnerSpec, Scaler, ScalerConfig,
+    SetRegistry, Slots, Ticket,
 };
 use cf_fake_github::{FakeGithub, Options};
 pub use cf_harness::{REPO, TestClock};
@@ -244,6 +244,10 @@ impl Slots for Spy {
         self.machines.set_turn(ticket, turn);
     }
 
+    fn stands_for(&self, ticket: Ticket, job: Option<cf_console_client::JobRef>) {
+        self.machines.stands_for(ticket, job);
+    }
+
     fn ready(&self, ticket: Ticket) -> bool {
         let ready = self.machines.ready(ticket);
         if ready {
@@ -257,16 +261,26 @@ impl Slots for Spy {
         self.machines.withdraw(ticket);
     }
 
-    fn open_slots(&self, size: Size) -> usize {
-        self.machines.open_slots(size)
+    fn open_slots(&self, size: Size, reach: cf_daemon::Reach) -> usize {
+        self.machines.open_slots(size, reach)
     }
 
-    fn offer_room(&self, set: &cf_daemon::SetKey, size: Size) -> usize {
-        self.machines.offer_room(set, size)
+    fn offer_room(
+        &self,
+        set: &cf_daemon::SetKey,
+        size: Size,
+        kind: Option<cf_daemon::Capped>,
+        reach: cf_daemon::Reach,
+    ) -> usize {
+        self.machines.offer_room(set, size, kind, reach)
     }
 
-    fn offers_place(&self, size: Size) -> bool {
-        self.machines.offers_place(size)
+    fn offers_place(&self, size: Size, reach: cf_daemon::Reach) -> bool {
+        self.machines.offers_place(size, reach)
+    }
+
+    fn makes_room_again(&self, size: Size) -> bool {
+        self.machines.makes_room_again(size)
     }
 
     fn withdraw_offer(&self, set: &cf_daemon::SetKey) {
@@ -285,16 +299,16 @@ impl Slots for Spy {
         self.machines.held()
     }
 
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
-        self.machines.reserve_docker(size)
+    fn reserve_capped(&self, size: Size, kind: Capped) -> Result<Ticket, Refusal> {
+        self.machines.reserve_capped(size, kind)
     }
 
-    fn mark_docker(&self, ticket: Ticket) {
-        self.machines.mark_docker(ticket);
+    fn mark_capped(&self, ticket: Ticket, kind: Capped) {
+        self.machines.mark_capped(ticket, kind);
     }
 
-    fn docker_room(&self) -> usize {
-        self.machines.docker_room()
+    fn capped_room(&self, kind: Capped) -> usize {
+        self.machines.capped_room(kind)
     }
 }
 
@@ -460,13 +474,36 @@ pub fn scaler_for(parts: &Parts<'_>, repo: &str) -> TestScaler {
 
 /// A scaler of `repo`'s scale set on the parts' machines, whose jobs get Docker when `docker` says so.
 pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
+    scaler_capped(parts, repo, docker.then_some(Capped::Docker))
+}
+
+/// A scaler of `repo`'s scale set on the parts' machines, whose jobs are of the capped kind.
+pub fn scaler_capped(parts: &Parts<'_>, repo: &str, capped: Option<Capped>) -> TestScaler {
+    scaler_sized(parts, repo, capped, SIZE)
+}
+
+/// A scaler of `repo`'s scale set of machines of `size` on the parts' machines, whose jobs are of the capped kind.
+pub fn scaler_sized(parts: &Parts<'_>, repo: &str, capped: Option<Capped>, size: Size) -> TestScaler {
+    scaler_reaching(parts, repo, capped, size, cf_daemon::Reach::Alone)
+}
+
+/// [`scaler_sized`] of a scale set that hosts of this `reach` serve.
+pub fn scaler_reaching(
+    parts: &Parts<'_>,
+    repo: &str,
+    capped: Option<Capped>,
+    size: Size,
+    reach: cf_daemon::Reach,
+) -> TestScaler {
     Scaler::new(
         ScalerConfig {
             scale_set_id: parts.set.id,
             repo: repo.into(),
             machine: MACHINE.into(),
-            size: SIZE,
-            docker,
+            size,
+            capped,
+            reach,
+            first_labels: vec![],
         },
         parts.session.clone(),
         SetRegistry::of_set(parts.client.clone(), parts.set.id),
@@ -483,6 +520,31 @@ pub fn scaler_with(parts: &Parts<'_>, repo: &str, docker: bool) -> TestScaler {
 }
 
 impl Harness {
+    /// A scaler of this harness's scale set that serves machines of `size`, on its machines.
+    pub fn scaler_of_size(&self, size: Size) -> TestScaler {
+        self.scaler_reaching(size, cf_daemon::Reach::Alone)
+    }
+
+    /// [`Harness::scaler_of_size`] of a scale set that hosts of this `reach` serve.
+    pub fn scaler_reaching(&self, size: Size, reach: cf_daemon::Reach) -> TestScaler {
+        scaler_reaching(
+            &Parts {
+                client: &self.client,
+                set: &self.set,
+                session: &self.session,
+                slots: &self.slots,
+                hosts: &self.hosts,
+                roster: &self.roster,
+                clock: &self.clock,
+                events: &self.events,
+            },
+            REPO,
+            None,
+            size,
+            reach,
+        )
+    }
+
     pub fn clock_now(&self) -> std::time::SystemTime {
         use cf_ghapp::Clock;
         self.clock.now()

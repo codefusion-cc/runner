@@ -66,6 +66,10 @@ pub trait Slots: Send + Sync {
     /// A ticket that no longer waits is not an error.
     fn set_turn(&self, ticket: Ticket, turn: Turn);
 
+    /// The job that waits with this ticket stands for this job of GitHub's, as the scaler pairs them, for the report
+    /// only ([`cf_console_client::WaitingJob::job`]). A ticket that no longer waits is not an error.
+    fn stands_for(&self, ticket: Ticket, job: Option<cf_console_client::JobRef>);
+
     /// Whether the job that waits with this ticket may start now. From then on the ticket is a slot like any other.
     fn ready(&self, ticket: Ticket) -> bool;
 
@@ -73,20 +77,28 @@ pub trait Slots: Send + Sync {
     /// whose Actions runner was never started.
     fn withdraw(&self, ticket: Ticket);
 
-    /// How many more slots of this size would open now; 0 while the machine takes no new jobs.
-    fn open_slots(&self, size: Size) -> usize;
+    /// How many more slots of this size would open now for a scale set of this `reach`, a place in line counting as
+    /// one; 0 while the machine takes no new jobs.
+    fn open_slots(&self, size: Size, reach: Reach) -> usize;
 
     /// Whether the poll scale set `set` is about to send may offer GitHub room for one more job of `size`: 1 or 0.
     /// The machine's scale sets share its room: a slot one poll in flight offers is offered by no other until that
     /// poll ends, so GitHub never assigns the machine more jobs than it can start. Scale sets with jobs queued go
-    /// before those without.
-    fn offer_room(&self, _set: &SetKey, size: Size) -> usize {
-        self.open_slots(size).min(1)
+    /// before those without. A job of a capped kind (`kind`) is counted as one: a macOS machine with its vCPUs. Only
+    /// a set of [`Reach::Alone`] is offered a place in line by a host that decides alone.
+    fn offer_room(&self, _set: &SetKey, size: Size, _kind: Option<Capped>, reach: Reach) -> usize {
+        self.open_slots(size, reach).min(1)
     }
 
-    /// Whether what this machine offers GitHub for `size` now is only a place in line: no machine of the size fits,
-    /// and a job of it waits for the smaller ones to end.
-    fn offers_place(&self, _size: Size) -> bool {
+    /// Whether what this machine offers GitHub for `size` now, to a scale set of this `reach`, is only a place in
+    /// line: no machine of the size fits, and a job of it waits for the smaller ones to end.
+    fn offers_place(&self, _size: Size, _reach: Reach) -> bool {
+        false
+    }
+
+    /// Whether room is made again for `size`, whose jobs were passed for ten minutes: a place in line of the size is
+    /// past [`crate::scaler::PLACE_LIMIT`] by then, and still counts for as long as that room is made.
+    fn makes_room_again(&self, _size: Size) -> bool {
         false
     }
 
@@ -107,29 +119,87 @@ pub trait Slots: Send + Sync {
         false
     }
 
-    /// [`Slots::reserve`] for a Docker job (`cf-docker`): refused while as many Docker jobs as the machine allows
-    /// hold a slot, and counted as one from then on ([`Slots::mark_docker`]). A machine without a cap takes it as
-    /// any other.
-    fn reserve_docker(&self, size: Size) -> Result<Ticket, Refusal> {
+    /// [`Slots::reserve`] for a job of a kind the machine caps ([`Capped`]): refused while as many jobs of the kind
+    /// as the machine allows hold a slot, and counted as one from then on ([`Slots::mark_capped`]). A machine without
+    /// a cap takes it as any other.
+    fn reserve_capped(&self, size: Size, _kind: Capped) -> Result<Ticket, Refusal> {
         self.reserve(size)
     }
 
-    /// [`Slots::reserve_docker`] for a Docker job, [`Slots::reserve`] for any other.
-    fn reserve_for(&self, size: Size, docker: bool) -> Result<Ticket, Refusal> {
-        if docker {
-            self.reserve_docker(size)
-        } else {
-            self.reserve(size)
+    /// [`Slots::reserve_capped`] for a job of a capped kind, [`Slots::reserve`] for any other.
+    fn reserve_for(&self, size: Size, kind: Option<Capped>) -> Result<Ticket, Refusal> {
+        match kind {
+            Some(kind) => self.reserve_capped(size, kind),
+            None => self.reserve(size),
         }
     }
 
-    /// Counts a slot as a Docker job's until it is given back: its machine gets a Docker daemon, and the cap counts
+    /// Counts a slot as a job of the kind until it is given back: its machine is of that kind, and the cap counts
     /// it. For a job GitHub assigned without a promise, which runs even past the cap, as any assigned job does.
-    fn mark_docker(&self, _ticket: Ticket) {}
+    fn mark_capped(&self, _ticket: Ticket, _kind: Capped) {}
 
-    /// How many more Docker jobs may hold a slot now.
-    fn docker_room(&self) -> usize {
+    /// How many more jobs of the kind may hold a slot now.
+    fn capped_room(&self, _kind: Capped) -> usize {
         usize::MAX
+    }
+}
+
+/// Which hosts can run a scale set's jobs: what decides whether a host that decides alone (not headless) offers its
+/// size a place in line and keeps room made for its job once GitHub took the job back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reach {
+    /// Only hosts like this one: the set asks for a host label (`cf-macos` and the like), or its machines run macOS.
+    /// No other host takes its jobs, so a place in line here is what gets them run.
+    #[default]
+    Alone,
+    /// Any host of the pool: a headless host could run its jobs too. A place in line here would win a job from a host
+    /// with room now, so such a set is offered one only when the console names its size, as on a headless host.
+    Pool,
+}
+
+impl Reach {
+    /// The reach of a scale set of these labels: [`Reach::Alone`] when it asks for a host label. A macOS machine's
+    /// label, `cf-macos-gpu` ([`cf_workflows::MACOS_GPU_LABEL`]), is one.
+    pub fn of(set: &cf_workflows::LabelSet) -> Reach {
+        if set.host_labels().next().is_some() {
+            Reach::Alone
+        } else {
+            Reach::Pool
+        }
+    }
+
+    /// Whether a headless host could run the set's jobs too.
+    pub fn pool(self) -> bool {
+        self == Reach::Pool
+    }
+}
+
+impl From<bool> for Reach {
+    /// [`Reach::Pool`] for a job a headless host could run too ([`cf_budget::Turn::pool`]).
+    fn from(pool: bool) -> Reach {
+        if pool { Reach::Pool } else { Reach::Alone }
+    }
+}
+
+/// The jobs a machine runs only so many of at once, each under a cap of its own on top of the budget's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capped {
+    /// A job with a Docker daemon of its own (`cf-docker`): a daemon and its builds take more of the processors.
+    Docker,
+    /// A macOS job (`cf-macos-gpu`): Apple runs two macOS machines on a Mac at most.
+    MacOs,
+}
+
+impl Capped {
+    /// The capped kind a label set asks for: `cf-macos-gpu` before `cf-docker`, which a macOS machine never gives.
+    pub fn of(set: &cf_workflows::LabelSet) -> Option<Capped> {
+        if set.macos_gpu() {
+            Some(Capped::MacOs)
+        } else if set.docker() {
+            Some(Capped::Docker)
+        } else {
+            None
+        }
     }
 }
 
@@ -194,6 +264,21 @@ pub trait Hosts: Send + Sync {
     fn lost_with_job(&self, _repo: &str, _scale_set_id: i64) -> usize {
         0
     }
+
+    /// Where the answers [`Hosts::ended_unheard`] counts stand now: counts GitHub gives from now on are newer than
+    /// each of them.
+    fn unheard_mark(&self) -> u64 {
+        0
+    }
+
+    /// How many jobs of this repository's scale set ended without a word of GitHub's messages, by answers newer than
+    /// `after` (a [`Hosts::unheard_mark`]): the sweep found the registration gone under a machine that came up, so the
+    /// one job was over. Counts GitHub gave at `after` may still name them, and no machine is started in their place
+    /// until newer counts come, or a wait for messages that began after them ends with nothing. The older ones are
+    /// forgotten.
+    fn ended_unheard(&self, _repo: &str, _scale_set_id: i64, _after: u64) -> usize {
+        0
+    }
 }
 
 impl<T: Hosts> Hosts for std::sync::Arc<T> {
@@ -215,6 +300,14 @@ impl<T: Hosts> Hosts for std::sync::Arc<T> {
 
     fn lost_with_job(&self, repo: &str, scale_set_id: i64) -> usize {
         (**self).lost_with_job(repo, scale_set_id)
+    }
+
+    fn unheard_mark(&self) -> u64 {
+        (**self).unheard_mark()
+    }
+
+    fn ended_unheard(&self, repo: &str, scale_set_id: i64, after: u64) -> usize {
+        (**self).ended_unheard(repo, scale_set_id, after)
     }
 
     fn start(&self, spec: RunnerSpec) -> impl Future<Output = Result<String, HostError>> + Send {
@@ -289,4 +382,39 @@ pub trait Events: Send + Sync {
 
     /// A completed job had used up its memory.
     fn out_of_memory(&self, event: &JobEvent);
+
+    /// A job GitHub assigned to the scale set left it at `at` before an Actions runner here started it
+    /// ([`crate::evidence`]). Nothing is decided on it: the report carries it.
+    fn left_unstarted(&self, at: std::time::SystemTime, job: cf_console_client::LeftJob);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reach(labels: &[&str]) -> Reach {
+        Reach::of(&cf_workflows::LabelSet::new(labels))
+    }
+
+    #[test]
+    fn a_set_with_a_host_label_or_macos_machines_is_served_only_by_hosts_like_this_one() {
+        for labels in [
+            &["self-hosted", "cf-6g", "cf-macos"][..],
+            &["cf-2g", "cf-studio"],
+            &["cf-macos-gpu"],
+            &["cf-8g", "cf-macos-gpu", "cf-docker"],
+        ] {
+            assert_eq!(reach(labels), Reach::Alone, "{labels:?}");
+        }
+        for labels in [
+            &["self-hosted", "cf-6g"][..],
+            &["cf-2g"],
+            &["cf-docker"],
+            &["cf-4g", "cf-docker"],
+            &["cf-deploy"],
+            &["self-hosted"],
+        ] {
+            assert_eq!(reach(labels), Reach::Pool, "{labels:?}");
+        }
+    }
 }
