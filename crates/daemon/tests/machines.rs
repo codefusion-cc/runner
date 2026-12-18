@@ -247,6 +247,7 @@ async fn a_jobs_load_and_stalls_show_while_it_runs_and_its_worst_stalls_at_its_e
     pass(&w.m, 1);
     // The counts at the end are the job's, not the first look's.
     w.parts.vms.disk(&job, 5 * GIB, 3 * GIB);
+    w.parts.vms.host_io(&job, psi(9900, 6150));
     w.parts.vms.end(&job, End::Ok);
     w.github(EventKind::Completed, &runner, "succeeded");
     pass(&w.m, 2);
@@ -278,7 +279,7 @@ async fn a_jobs_load_and_stalls_show_while_it_runs_and_its_worst_stalls_at_its_e
     assert_eq!(gone.len(), 1, "{gone:?}");
     assert!(
         gone[0].ends_with(&format!(
-            "disk_read_bytes={} disk_written_bytes={}",
+            "disk_read_bytes={} disk_written_bytes={} host_io_peak=Some(Psi {{ some: 9900, full: 6150 }})",
             5 * GIB,
             3 * GIB
         )),
@@ -1117,6 +1118,69 @@ async fn a_machine_that_boots_or_runs_while_the_daemon_starts_again_is_adopted_a
             .iter()
             .filter_map(|r| r.end)
             .all(|end| end == EndKind::Success)
+    );
+    w.assert_nothing_left();
+}
+
+#[tokio::test]
+async fn a_jobs_disk_figures_go_on_across_a_daemon_that_starts_again_and_end_in_its_record() {
+    let mut w = World::new(2);
+    let runner = w.running().await;
+    let job = job_name(&runner).to_string();
+    let psi = |some, full| Psi { some, full };
+    let disk_of = |w: &World| {
+        let snapshot = w.m.snapshot();
+        let machine = snapshot
+            .machines
+            .iter()
+            .find(|m| m.runner == runner)
+            .expect("the machine");
+        (machine.disk_read_bytes, machine.disk_written_bytes)
+    };
+    pass(&w.m, 1);
+    assert_eq!(disk_of(&w), (None, None), "nothing read yet is none, not 0");
+    w.parts.vms.disk(&job, 2 * GIB, GIB);
+    w.parts.vms.host_io(&job, psi(9900, 6150));
+    pass(&w.m, 1);
+    assert_eq!(disk_of(&w), (Some(2 * GIB), Some(GIB)));
+
+    w.restart();
+    pass(&w.m, 1);
+    assert_eq!(
+        disk_of(&w),
+        (Some(2 * GIB), Some(GIB)),
+        "the adopted machine's totals go on"
+    );
+    w.parts.vms.disk(&job, 5 * GIB, u64::MAX);
+    w.parts.vms.host_io(&job, psi(100, 0));
+    pass(&w.m, 1);
+    assert_eq!(disk_of(&w), (Some(5 * GIB), Some(u64::MAX)));
+    w.parts.vms.end(&job, End::Ok);
+    w.github(EventKind::Completed, &runner, "succeeded");
+    pass(&w.m, 2);
+
+    let reports = w.reports();
+    let done = &reports.last().expect("the end").machine;
+    assert_eq!(
+        (done.disk_read_bytes, done.disk_written_bytes, done.host_io_peak),
+        (Some(5 * GIB), Some(u64::MAX), Some(psi(9900, 6150))),
+        "the end has the job's totals and the worst disk wait before the restart"
+    );
+    let record = w
+        .parts
+        .store
+        .load()
+        .into_iter()
+        .find(|r| r.runner == runner)
+        .expect("the record");
+    let ended = record.ended.expect("its end");
+    assert_eq!(
+        (
+            ended.disk_read_bytes,
+            ended.disk_written_bytes,
+            ended.host_io_peak
+        ),
+        (Some(5 * GIB), Some(u64::MAX), Some(psi(9900, 6150)))
     );
     w.assert_nothing_left();
 }

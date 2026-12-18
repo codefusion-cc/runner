@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cf_budget::{Host, HostError, HostFacts, HostReading, Now};
 
-use crate::parse::CpuTicks;
+use crate::parse::{CpuTicks, Psi};
 use crate::{CpuWindow, Raw, read, reading};
 
 /// A Linux host. It only reads: nothing it does changes a setting, a file or another process.
@@ -69,6 +69,11 @@ impl LinuxHost {
     /// [`cpu_percent`](crate::cpu_percent). `None` when Linux will not say.
     pub fn cpu_ticks(&self) -> Option<CpuTicks> {
         read::cpu_ticks(&self.root)
+    }
+
+    /// How long tasks waited for the host's disks over the last 10 s ([`io_pressure`](crate::io_pressure)).
+    pub fn io_pressure(&self) -> Option<Psi> {
+        read::io_pressure(&self.root)
     }
 
     /// What Linux says of the file system with the job disks.

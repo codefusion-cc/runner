@@ -274,10 +274,11 @@ jobs:
 
   machine:
     # Real machines under KVM, which a GitHub-hosted Linux runner has: the Runner built here with its embedded guest
-    # (the kernel and the supervisor of this commit), the newest signed image, and `cargo xtask it --only firewall`.
-    # Two machines behind pasta: each reaches github.com and nothing of the host, takes pasta's MTU from its DHCP, and
-    # downloads megabytes whole in frames larger than Ethernet's. No KVM fails the job: nothing here may pass by
-    # skipping.
+    # (the kernel and the supervisor of this commit), the newest signed image, and
+    # `cargo xtask it --only firewall,disk-io`. Two machines behind pasta: each reaches github.com and nothing of the
+    # host, takes pasta's MTU from its DHCP, and downloads megabytes whole in frames larger than Ethernet's. A third
+    # writes 64 MiB to its work disk: the bytes its monitor's `/proc/<pid>/io` counts reach its state, with the host's
+    # disk wait. No KVM fails the job: nothing here may pass by skipping.
     name: Real machines boot and reach the network (x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -335,7 +336,7 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export XDG_RUNTIME_DIR
           for _ in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
-          systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only firewall
+          systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only firewall,disk-io
       - name: What the machines said
         if: always()
         run: |

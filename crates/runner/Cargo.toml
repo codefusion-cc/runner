@@ -45,6 +45,7 @@ cf-test-program = { path = "../test-program" }
 cf-budget = { path = "../budget" }
 cf-fake-github = { path = "../fake-github" }
 ed25519-dalek.workspace = true
+proptest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 

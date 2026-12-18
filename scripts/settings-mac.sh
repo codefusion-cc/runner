@@ -9,9 +9,16 @@
 # It ends once the Runner started again on the new file, or says why not: settings the Runner refuses (nothing
 # changes), a file it would not start on (the file goes back), or a wait for the machines that ran out. When the
 # settings set `macos` or a key in it, it also waits for the Runner to say whether it offers macOS jobs. Settings the file
-# already holds change nothing. A file that changed again while the script waited (the console's settings) never goes
-# back.
+# already holds change nothing. A file that changed again while the script waited never goes back: a person, the
+# Runner taking its App key out, or a Runner older than its console's own file taking the console's settings may write
+# it. Each key given that the console's settings (console-settings.json in the state folder) hold over the file is
+# said, as host-setup.sh says them: the file's value applies only once the console clears its own.
 set -euo pipefail
+# console_overrides, from the script Linux hosts run; sourced, it only defines its functions.
+# shellcheck source=scripts/host-setup.sh
+source "$(dirname "${BASH_SOURCE[0]}")/host-setup.sh"
+trap - ERR EXIT TERM HUP INT
+set +E
 [ $# -gt 0 ] || { echo "no settings: give key=<json> pairs, such as disk_stop_gb=10"; exit 1; }
 # A key is a setting's name, or a path into one such as macos.cpus: plutil reads dots as that path.
 for pair in "$@"; do
@@ -46,6 +53,18 @@ for pair in "$@"; do
     exit 1
   fi
 done
+# The console's settings over the keys given, one line each; this script never writes the console's file.
+CONSOLE_FILE=$STATE/console-settings.json
+if [ -f "$CONSOLE_FILE" ] && ! command -v jq > /dev/null; then
+  echo "the console's settings ($CONSOLE_FILE) may hold over these keys; without jq they are not read here"
+elif [ -f "$CONSOLE_FILE" ]; then
+  keys=$(for pair in "$@"; do key=${pair%%=*}; printf '%s\n' "${key%%.*}"; done | jq -R . | jq -sc .)
+  # One JSON object, as the Runner takes it, else null: an empty file or two values are no settings either.
+  held=$(head -c 65537 "$CONSOLE_FILE" | jq -sc --argjson keys "$keys" \
+    'if length == 1 and (.[0] | type) == "object" then .[0] | with_entries(select(.key as $k | $keys | index($k))) else null end' \
+    2>/dev/null || echo null)
+  console_overrides "$(jq -c . "$NEXT")" "$held"
+fi
 # The same settings again would change nothing the Runner reads, and plutil writes keys in no set order: so the files
 # are compared as XML, whose keys it sorts.
 same_settings() {
@@ -68,7 +87,7 @@ fi
 # Swapped in, unless the file changed since it was read; the running Runner looks every 30 seconds.
 if ! cmp -s "$CONFIG" "$WORK/read"; then
   rm -f "$NEXT"
-  echo "not changed: the file changed while this ran (the console's settings?); run it again"
+  echo "not changed: the file changed while this ran (a person, the App key's take-out or an older Runner?); run it again"
   exit 1
 fi
 BEFORE=$CONFIG.before-settings
@@ -82,7 +101,7 @@ put_back() {
     mv "$BEFORE" "$CONFIG"
     echo "not changed: $1; the file went back"
   else
-    echo "$1; the file changed again since the swap (the console's settings?), so it stays, and the one before is at $BEFORE"
+    echo "$1; the file changed again since the swap (a person, the App key's take-out or an older Runner?), so it stays, and the one before is at $BEFORE"
   fi
   exit 1
 }
