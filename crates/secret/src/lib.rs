@@ -116,6 +116,7 @@ mod tests {
 
     #[test]
     fn debug_prints_nothing_of_the_value() {
+        let _serial = held::tests::serial();
         let secret = Secret::new("ghs_supersecret".to_string());
         assert_eq!(format!("{secret:?}"), "Secret(..)");
         assert_eq!(format!("{secret:#?}"), "Secret(..)");
@@ -123,6 +124,7 @@ mod tests {
 
     #[test]
     fn a_struct_holding_a_secret_does_not_show_it() {
+        let _serial = held::tests::serial();
         #[derive(Debug)]
         #[allow(dead_code)]
         struct Holder {
@@ -141,6 +143,7 @@ mod tests {
 
     #[test]
     fn expose_gives_the_value_back() {
+        let _serial = held::tests::serial();
         let secret = Secret::new(vec![1u8, 2, 3]);
         assert_eq!(secret.expose(), &[1, 2, 3]);
     }
