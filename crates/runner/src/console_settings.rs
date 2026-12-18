@@ -214,13 +214,14 @@ mod tests {
 
     #[test]
     fn the_consoles_values_go_over_the_hosts_and_its_vcpus_over_the_hosts_by_size() {
-        let host = json!({"max_jobs": 3, "ci_cpus": 8, "vcpus": {"cf-2g": 1, "cf-4g": 2}, "machine": "lon1"});
+        let host =
+            json!({"max_jobs": 3, "ci_cpus": 8, "vcpus": {"cf-2g": 1, "cf-4g": 2}, "machine": "mac-host"});
         assert_eq!(
             over(
                 &host,
                 &object(json!({"max_jobs": 2, "vcpus": {"cf-4g": 3, "cf-8g": 4}, "ci_memory_gb": 24}))
             ),
-            json!({"max_jobs": 2, "ci_cpus": 8, "vcpus": {"cf-2g": 1, "cf-4g": 3, "cf-8g": 4}, "machine": "lon1",
+            json!({"max_jobs": 2, "ci_cpus": 8, "vcpus": {"cf-2g": 1, "cf-4g": 3, "cf-8g": 4}, "machine": "mac-host",
                    "ci_memory_gb": 24})
         );
         assert_eq!(over(&host, &Overrides::new()), host, "none changes nothing");

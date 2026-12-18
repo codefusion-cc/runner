@@ -12,13 +12,13 @@ use std::process::{Command, Output};
 const NEW_SETTINGS: &str = "2026-12-02T21:59:00Z INFO  cf_daemon::service new settings; no new job until the machines that stand are gone, then the Runner starts again on them";
 const DRAINING: &str =
     "2026-12-02T21:59:00Z INFO  cf_daemon::machines the host is closed: a new job waits why=\"draining\"";
-const STARTS: &str = "2026-12-02T22:03:31Z INFO  codefusion_runner::service the Runner starts version=\"0.1.0+912a6ed9bf6e\" machine=mini-vm";
+const STARTS: &str = "2026-12-02T22:03:31Z INFO  codefusion_runner::service the Runner starts version=\"0.1.0+912a6ed9bf6e\" machine=mac-host";
 const MACOS_RUNS: &str = "2026-12-02T22:03:40Z INFO  cf_daemon::service macOS jobs run here: cf-macos-gpu is offered image=macos-2026.12.02-25G83-5 (macOS 26.6.2)";
 const MACOS_ASKS: &str = "2026-12-02T22:04:02Z WARN  cf_daemon::service macOS jobs do not run here: cf-macos-gpu is not offered why=the macOS store /Volumes/External/codefusion-runner/macos does not answer within 30s";
 const UNUSABLE: &str = "2026-12-02T21:59:30Z WARN  cf_daemon::service the settings file changed and no Runner could start on it; this one goes on as it is why=bad";
 const GAVE_UP: &str = "2026-12-02T22:55:00Z WARN  cf_daemon::service new settings were not taken up; the Runner goes on with the ones it has until the file changes again waited=55m";
 
-const BEFORE: &str = r#"{"machine":"mini-vm","image":"image-2026.11.01-1"}"#;
+const BEFORE: &str = r#"{"machine":"mac-host","image":"image-2026.11.01-1"}"#;
 const OTHER_WRITES: &str = "other writes ";
 
 /// A Mac with a Runner installed: its launchd file, settings file, state folder and log, and a `PATH` whose `sleep`
@@ -92,7 +92,7 @@ fn mac_with(events: &[&str], more: serde_json::Value, older_plutil: bool) -> Mac
         ),
     );
     let log = state.join("logs/runner.log");
-    fs::write(&log, "2026-12-02T21:15:31Z INFO  codefusion_runner::service the Runner starts version=\"old\" machine=mini-vm\n").unwrap();
+    fs::write(&log, "2026-12-02T21:15:31Z INFO  codefusion_runner::service the Runner starts version=\"old\" machine=mac-host\n").unwrap();
     let events_file = root.path().join("events");
     fs::write(&events_file, events.join("\n") + "\n").unwrap();
     cf_test_program::program(
@@ -517,7 +517,7 @@ fn settings_the_file_already_holds_change_nothing_and_end_at_once() {
 
 #[test]
 fn settings_never_put_back_over_a_file_that_changed_since() {
-    let newer = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
+    let newer = r#"{"machine":"mac-host","image":"image-2026.11.01-1","max_jobs":1}"#;
     let mac = mac(&[&format!("{OTHER_WRITES}{newer}"), UNUSABLE]);
     let output = mac.settings(&["disk_stop_gb=10"]);
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
@@ -540,7 +540,7 @@ fn settings_never_put_back_over_a_file_that_changed_since() {
 
 #[test]
 fn settings_never_swap_over_a_file_that_changed_while_they_ran() {
-    let newer = r#"{"machine":"mini-vm","image":"image-2026.11.01-1","max_jobs":1}"#;
+    let newer = r#"{"machine":"mac-host","image":"image-2026.11.01-1","max_jobs":1}"#;
     let mac = mac(&[NEW_SETTINGS, STARTS]);
     fs::write(
         mac.log.parent().unwrap().parent().unwrap().join("other-writes"),

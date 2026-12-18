@@ -1,5 +1,5 @@
 //! A scale set whose jobs go first ([`First`]), on a Mac with room for two machines that other repositories' jobs
-//! keep full: the mini of 2026-11-30, where a `[cf-2g, cf-ops]` job waited one to three hours behind them.
+//! keep full: the Mac host of 2026-11-30, where a `[cf-2g, cf-ops]` job waited one to three hours behind them.
 
 mod support;
 
@@ -296,7 +296,7 @@ async fn a_place_put_first_that_comes_to_stand_for_a_job_not_put_first_draws_no_
 #[tokio::test]
 async fn a_scale_set_whose_jobs_go_first_sees_room_made_again_for_its_size() {
     let (w, _) =
-        support::world::mini_with_one(support::world::MINI_PEAK, Some(support::world::MINI_HELD)).await;
+        support::world::mac16_with_one(support::world::MAC16_PEAK, Some(support::world::MAC16_HELD)).await;
     w.m.with_host(|host| host.set(|r| r.available_bytes = 5 * cf_budget::GIB));
     let ops = First::new(w.m.clone());
     let plain = Turn {

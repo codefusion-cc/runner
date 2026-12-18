@@ -3598,7 +3598,7 @@ async fn a_host_kept_for_a_label_serves_only_the_jobs_that_ask_for_it() {
     );
 }
 
-/// The mini of 2026-11-30: two slots full of other jobs, and GitHub's rate limit on the App's installation keeps
+/// The Mac host of 2026-11-30: two slots full of other jobs, and GitHub's rate limit on the App's installation keeps
 /// every look at the repositories failing. With `first_labels: ["cf-ops"]` a `[cf-2g, cf-ops]` job gets a third
 /// machine at once and both others go on; with no label put first its scale set offers no room and the job waits at
 /// GitHub, as before.
@@ -4356,7 +4356,7 @@ async fn a_report_says_the_memory_that_is_available_what_the_runner_keeps_free_a
     );
 }
 
-/// The Air and the mini, 2026-10-12. Each of a Mac's scale sets offers GitHub the Mac's free slot with its long
+/// Two Mac hosts, 2026-10-12. Each of a Mac's scale sets offers GitHub the Mac's free slot with its long
 /// poll, and GitHub assigns against that number for as long as the poll stands. A slot one repository's job took
 /// must end the other repositories' polls, or their next job is assigned to this Mac, where it waits in line,
 /// instead of staying at GitHub for a Mac with room.
@@ -6942,7 +6942,7 @@ async fn an_update_whose_machine_outlasts_its_limit_installs_nothing_and_takes_j
 // --- A host that waits to restart retires the Actions runners that wait for a job ---
 
 /// A job is queued, its machine comes up, and GitHub never hands it over: an Actions runner that waits for its job,
-/// as on pdx1 on 2026-12-06, which waited 7 minutes. The job stays GitHub's for the scale set, so the scaler sees no
+/// as on a Linux host on 2026-12-06, which waited 7 minutes. The job stays GitHub's for the scale set, so the scaler sees no
 /// surplus and only a restart's hold can retire it. Past [`cf_daemon::IDLE_GRACE`] on the Runner's clock. Says which.
 async fn idle_runner(rig: &Rig) -> String {
     let runner = waiting_runner(rig).await;
@@ -7033,7 +7033,7 @@ async fn removed_at_the_grace(rig: &Rig, runner: &str) {
     .await;
 }
 
-/// The pdx1 case: an update while the one machine is an Actions runner that waits for its job. Its removal is asked
+/// The Linux host case: an update while the one machine is an Actions runner that waits for its job. Its removal is asked
 /// for at once, GitHub takes it, and the update installs well within the idle limit and without waiting
 /// `RESULT_WAIT` for a job that never was. The console hears no job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

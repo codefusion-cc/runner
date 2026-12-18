@@ -1,5 +1,5 @@
-//! Room made for a larger size, on the mini of 2026-10-13: a cf-6g job waited for hours while cf-4g and cf-2g jobs
-//! took every slot that freed, and GitHub took it back every five minutes. Every number here is the mini's: with
+//! Room made for a larger size, on the Mac host of 2026-10-13: a cf-6g job waited for hours while cf-4g and cf-2g jobs
+//! took every slot that freed, and GitHub took it back every five minutes. Every number here is the Mac host's: with
 //! one cf-4g machine holding 4109 MiB, its other programs left 5 GiB available, 9229 MiB without the machine. That
 //! carries a cf-2g machine beside the cf-4g one, a cf-6g one only on its own (and never beside it: 7 vCPUs of 6), and
 //! never a cf-8g one.
@@ -17,22 +17,24 @@ use cf_daemon::{Claim, EventKind, PASSED_LIMIT, Slots, Ticket};
 use cf_vmhost::End;
 use proptest::prelude::*;
 use support::Log;
-use support::world::{Load, MINI_HELD, MINI_PEAK, Steady, World, mini, mini_with_one, passed_bound as bound};
+use support::world::{
+    Load, MAC16_HELD, MAC16_PEAK, Steady, World, mac16, mac16_with_one, passed_bound as bound,
+};
 
-const HELD: u64 = MINI_HELD;
+const HELD: u64 = MAC16_HELD;
 const AVAILABLE: u64 = 5 * GIB;
 
-/// The mini's settings with a job that waits holding it for `seconds`.
+/// The Mac host's settings with a job that waits holding it for `seconds`.
 fn holding(seconds: u64) -> cf_budget::Settings {
     cf_budget::Settings {
         hold_wait: Millis::secs(seconds),
-        ..mini()
+        ..mac16()
     }
 }
 
-/// The mini with a cf-4g machine running.
-async fn mini_with_a_cf4g() -> (World, String) {
-    let (w, runner) = mini_with_one(MINI_PEAK, Some(HELD)).await;
+/// The Mac host with a cf-4g machine running.
+async fn mac16_with_a_cf4g() -> (World, String) {
+    let (w, runner) = mac16_with_one(MAC16_PEAK, Some(HELD)).await;
     w.m.with_host(|host| host.set(|r| r.available_bytes = AVAILABLE));
     pass(&w.m, 1);
     (w, runner)
@@ -66,7 +68,7 @@ fn polls(w: &World, size: Size, seconds: u64) -> Vec<usize> {
 #[tokio::test]
 async fn a_cf6g_that_waits_holds_back_the_cf2g_jobs_that_keep_coming_for_two_minutes() {
     let log = Log::start();
-    let (w, cf4g) = mini_with_a_cf4g().await;
+    let (w, cf4g) = mac16_with_a_cf4g().await;
     assert_eq!(
         w.m.open_slots(Size::G2, Reach::Alone),
         1,
@@ -109,7 +111,7 @@ async fn a_cf6g_that_waits_holds_back_the_cf2g_jobs_that_keep_coming_for_two_min
 
 #[tokio::test]
 async fn without_a_larger_job_waiting_the_cf2g_jobs_take_the_second_slot() {
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     assert!(matches!(w.m.claim(Size::G2, None), Claim::Start(_)));
 }
 
@@ -117,7 +119,7 @@ async fn without_a_larger_job_waiting_the_cf2g_jobs_take_the_second_slot() {
 async fn a_size_whose_polls_found_no_room_for_ten_minutes_is_offered_a_place_in_line_and_a_size_the_mac_never_runs_is_not()
  {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     // The first poll that found no room was at second 1: the one ten minutes later offers a place.
     let offered = polls(&w, Size::G6, 601);
     assert!(offered[..600].iter().all(|offered| *offered == 0), "{offered:?}");
@@ -152,7 +154,7 @@ async fn a_size_whose_polls_found_no_room_for_ten_minutes_is_offered_a_place_in_
 
 #[tokio::test]
 async fn a_place_in_line_rings_the_bells_once_and_not_at_every_look() {
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     polls(&w, Size::G6, 599);
     let before = w.nudges();
     pass(&w.m, 10);
@@ -165,7 +167,7 @@ async fn a_place_in_line_rings_the_bells_once_and_not_at_every_look() {
 #[tokio::test]
 async fn a_job_github_takes_back_keeps_its_place_and_the_room_is_given_up_when_it_does_not_come_again() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     // Five minutes of hold, the most: room made lasts long enough for the job to leave and come back.
     w.m.set_settings(holding(300)).expect("settings");
     let (first, _) = waits(w.m.claim(Size::G6, None));
@@ -207,7 +209,7 @@ async fn a_job_github_takes_back_keeps_its_place_and_the_room_is_given_up_when_i
 #[tokio::test]
 async fn on_a_mac_room_is_made_for_two_minutes_then_again_once_the_size_was_passed_for_ten() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
     assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
@@ -253,7 +255,7 @@ async fn on_a_mac_room_is_made_for_two_minutes_then_again_once_the_size_was_pass
 #[tokio::test]
 async fn room_kept_for_a_job_github_took_back_ends_with_the_hold_too() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
     // A minute on its job is taken back: nothing waits, and room is still made while GitHub may hand it here again.
@@ -278,7 +280,7 @@ async fn room_kept_for_a_job_github_took_back_ends_with_the_hold_too() {
 #[tokio::test]
 async fn with_no_hold_no_room_is_made_and_nothing_waits_behind_a_job_that_does_not_fit() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     w.m.set_settings(holding(0)).expect("settings");
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
@@ -291,7 +293,7 @@ async fn with_no_hold_no_room_is_made_and_nothing_waits_behind_a_job_that_does_n
 #[tokio::test]
 async fn an_empty_mac_whose_other_programs_hold_the_room_stops_making_it() {
     let log = Log::start();
-    let (w, cf4g) = mini_with_a_cf4g().await;
+    let (w, cf4g) = mac16_with_a_cf4g().await;
     // Five minutes of hold, so that the empty Mac's own two minutes end the room first.
     w.m.set_settings(holding(300)).expect("settings");
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
@@ -314,7 +316,7 @@ async fn an_empty_mac_whose_other_programs_hold_the_room_stops_making_it() {
 #[tokio::test]
 async fn no_room_is_made_for_a_size_the_mac_already_runs_or_while_it_takes_no_jobs() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     // A second cf-4g job waits for the memory the first holds: the room comes back when the first ends.
     let (second, why) = waits(w.m.claim(Size::G4, None));
     assert_eq!(why, "memory");
@@ -337,7 +339,7 @@ async fn no_room_is_made_for_a_size_the_mac_already_runs_or_while_it_takes_no_jo
 #[tokio::test]
 async fn a_job_handed_here_again_once_the_room_is_there_ends_the_making_at_once() {
     for promised in [false, true] {
-        let (w, cf4g) = mini_with_a_cf4g().await;
+        let (w, cf4g) = mac16_with_a_cf4g().await;
         let (cf6g, _) = waits(w.m.claim(Size::G6, None));
         pass(&w.m, 300);
         w.m.withdraw(cf6g);
@@ -360,7 +362,7 @@ async fn a_job_handed_here_again_once_the_room_is_there_ends_the_making_at_once(
 #[tokio::test]
 async fn a_job_behind_one_a_hold_keeps_out_has_no_room_made_for_it() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     w.m.pause(true);
     let (_, why) = waits(w.m.claim(Size::G2, None));
     assert_eq!(why, "paused");
@@ -374,11 +376,11 @@ async fn a_job_behind_one_a_hold_keeps_out_has_no_room_made_for_it() {
 #[tokio::test]
 async fn room_made_for_a_size_the_settings_then_rule_out_is_given_up_at_once() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     let _ = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
     assert_eq!(w.m.snapshot().room(Size::G2).why, Some("making-room"));
-    let mut settings = mini();
+    let mut settings = mac16();
     settings.away.cap_bytes = 5 * GIB;
     settings.in_use.cap_bytes = settings.in_use.cap_bytes.min(5 * GIB);
     w.m.set_settings(settings).expect("settings");
@@ -399,7 +401,7 @@ async fn room_made_for_a_size_the_settings_then_rule_out_is_given_up_at_once() {
 
 #[tokio::test]
 async fn the_size_room_is_made_for_is_promised_the_room_before_the_jobs_held_back_for_it() {
-    let (w, cf4g) = mini_with_a_cf4g().await;
+    let (w, cf4g) = mac16_with_a_cf4g().await;
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
     let (cf2g, why) = waits(w.m.claim(Size::G2, None));
@@ -554,13 +556,13 @@ async fn the_pool_host_the_console_names_starts_the_cf6g_job_within_ten_minutes_
     assert!(after <= bound(JOB_S), "the cf-6g job waited {after} s");
 }
 
-/// The mini under three cf-2g jobs of [`JOB_S`] that end a third of a job apart, each followed at once by the next:
+/// The Mac host under three cf-2g jobs of [`JOB_S`] that end a third of a job apart, each followed at once by the next:
 /// a cf-6g job needs 4 of its 6 vCPUs, so two must end with none started in their place.
 #[tokio::test]
 async fn on_a_mac_a_cf6g_job_passed_by_cf2g_jobs_that_keep_coming_starts_within_ten_minutes_and_one_jobs_length()
  {
     let log = Log::start();
-    let mut w = World::on(mini());
+    let mut w = World::on(mac16());
     let load = Load::thirds(Size::G2, JOB_S);
     let cf6g = under_load(
         &mut w,
@@ -584,7 +586,7 @@ async fn on_a_mac_a_cf6g_job_passed_by_cf2g_jobs_that_keep_coming_starts_within_
 #[tokio::test]
 async fn a_job_handed_here_again_into_a_place_past_its_hold_still_starts_within_ten_minutes_and_one_jobs_length()
  {
-    let mut w = World::on(mini());
+    let mut w = World::on(mac16());
     let mut newer = None;
     let load = Load::thirds(Size::G2, JOB_S);
     let larger = [(Size::G6, Turn::default())];
@@ -602,7 +604,7 @@ async fn a_job_handed_here_again_into_a_place_past_its_hold_still_starts_within_
 // minutes, and their whole length.
 #[tokio::test]
 async fn a_cf6g_job_passed_by_cf2g_jobs_that_started_just_before_room_is_made_again_waits_the_whole_bound() {
-    let mut w = World::on(mini());
+    let mut w = World::on(mac16());
     let job_s = 15 * 60;
     let load = Load {
         size: Size::G2,
@@ -635,7 +637,7 @@ async fn a_cf6g_job_passed_by_cf2g_jobs_that_started_just_before_room_is_made_ag
 #[tokio::test]
 async fn a_cf6g_job_github_takes_back_every_five_minutes_still_starts_within_the_bound_and_the_gap() {
     for gap in [120, 240, 540] {
-        let mut w = World::on(mini());
+        let mut w = World::on(mac16());
         let load = Load::thirds(Size::G2, JOB_S);
         let (mut came, mut back) = (0, None);
         let cf6g = under_load(
@@ -669,7 +671,7 @@ async fn a_cf6g_job_github_takes_back_every_five_minutes_still_starts_within_the
 // one larger than what runs starts within the same bound, where main held the host for it until it fit.
 #[tokio::test]
 async fn an_urgent_cf6g_job_passed_by_cf2g_jobs_starts_within_the_bound() {
-    let mut w = World::on(mini());
+    let mut w = World::on(mac16());
     let load = Load::thirds(Size::G2, JOB_S);
     let urgent = Turn {
         urgent: true,
@@ -688,7 +690,7 @@ async fn an_urgent_cf6g_job_passed_by_cf2g_jobs_starts_within_the_bound() {
 // added: two sizes passed at once have room made for them one after the other, the first in line first.
 #[tokio::test]
 async fn two_sizes_passed_at_once_have_room_made_one_after_the_other() {
-    let mut w = World::on(mini());
+    let mut w = World::on(mac16());
     // No cf-2g job ends within the first two minutes, so both are passed.
     let load = Load {
         size: Size::G2,
@@ -714,7 +716,7 @@ async fn two_sizes_passed_at_once_have_room_made_one_after_the_other() {
 #[tokio::test]
 async fn room_made_again_for_half_an_hour_rests_half_an_hour_then_is_made_again() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     let making = |w: &World| w.m.snapshot().room(Size::G2).why == Some("making-room");
     // Made at second 1 for the hold, and again at 12:00, once passed for ten minutes.
@@ -744,7 +746,7 @@ async fn room_made_again_for_half_an_hour_rests_half_an_hour_then_is_made_again(
 #[tokio::test]
 async fn a_restart_while_a_size_is_passed_costs_one_more_hold_and_ten_minutes_at_most() {
     for restart in (130..=790).step_by(60) {
-        let mut w = World::on(mini());
+        let mut w = World::on(mac16());
         let load = Load::thirds(Size::G2, JOB_S);
         let cf6g = under_load(
             &mut w,
@@ -773,7 +775,7 @@ async fn a_restart_while_a_size_is_passed_costs_one_more_hold_and_ten_minutes_at
 #[tokio::test]
 async fn no_room_is_made_once_a_passed_size_has_no_job_in_line() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 200);
     w.m.withdraw(cf6g);
@@ -799,7 +801,7 @@ async fn no_room_is_made_once_a_passed_size_has_no_job_in_line() {
 // the console sends it changes nothing for such a set.
 #[tokio::test]
 async fn a_mac_the_console_names_still_waits_ten_minutes_before_offering_a_place() {
-    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let (w, _cf4g) = mac16_with_a_cf4g().await;
     w.m.make_room_for(Some(Size::G6));
     assert_eq!(
         w.m.open_slots(Size::G6, Reach::Alone),
@@ -894,7 +896,7 @@ async fn a_pool_host_that_overcommits_makes_room_for_the_next_job_at_once_after_
 #[tokio::test]
 async fn room_made_for_a_later_job_of_the_size_is_not_ended_by_an_earlier_one_whose_hold_ran_out() {
     let log = Log::start();
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     let (first, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
     pass(&w.m, 125);
@@ -921,10 +923,10 @@ async fn room_made_for_a_later_job_of_the_size_is_not_ended_by_an_earlier_one_wh
 
 #[tokio::test]
 async fn a_job_in_line_of_a_size_the_settings_no_longer_run_lacks_what_the_sizes_say() {
-    let (w, _) = mini_with_a_cf4g().await;
+    let (w, _) = mac16_with_a_cf4g().await;
     let (cf6g, _) = waits(w.m.claim(Size::G6, None));
     pass(&w.m, 1);
-    let small = mini()
+    let small = mac16()
         .limited(&cf_budget::Limits {
             ci_bytes: Some(5 * GIB),
             ..cf_budget::Limits::default()
@@ -951,7 +953,7 @@ async fn a_job_in_line_of_a_size_the_settings_no_longer_run_lacks_what_the_sizes
 #[tokio::test]
 async fn a_cf_deploy_4g_that_waits_holds_the_mac_first_in_line() {
     let log = Log::start();
-    let settings = mini();
+    let settings = mac16();
     let mut w = World::on(settings.clone());
     let runner = w.running_sized(Size::G2).await;
     let held = settings.host_bytes(Size::G2);
@@ -1019,7 +1021,7 @@ fn holds_back(w: &World) -> bool {
 #[tokio::test]
 async fn on_a_mac_a_pool_sets_cf6g_polls_offer_nothing_however_long_they_find_no_room() {
     let log = Log::start();
-    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let (w, _cf4g) = mac16_with_a_cf4g().await;
     let (cf2g_set, cf4g_set) = (
         (support::world::REPO.to_string(), 72),
         (support::world::REPO.to_string(), 73),
@@ -1054,7 +1056,7 @@ async fn on_a_mac_a_pool_sets_cf6g_polls_offer_nothing_however_long_they_find_no
 #[tokio::test]
 async fn on_a_mac_a_set_only_hosts_like_it_serve_gets_its_place_at_ten_minutes_as_before() {
     for kind in [None, Some(cf_daemon::Capped::MacOs)] {
-        let (w, _cf4g) = mini_with_a_cf4g().await;
+        let (w, _cf4g) = mac16_with_a_cf4g().await;
         let offered: Vec<usize> = (0..601)
             .map(|_| {
                 pass(&w.m, 1);
@@ -1072,7 +1074,7 @@ async fn on_a_mac_a_set_only_hosts_like_it_serve_gets_its_place_at_ten_minutes_a
 
 #[tokio::test]
 async fn on_a_mac_a_pool_set_gets_a_place_at_once_while_the_console_names_its_size() {
-    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let (w, _cf4g) = mac16_with_a_cf4g().await;
     assert_eq!(offer(&w, &pool_set(), Size::G6, Reach::Pool), 0);
     w.m.make_room_for(Some(Size::G6));
     assert_eq!(
@@ -1114,7 +1116,7 @@ async fn on_a_mac_a_pool_set_gets_a_place_at_once_while_the_console_names_its_si
 #[tokio::test]
 async fn a_mac_with_a_pool_set_and_a_set_only_it_serves_of_one_size_gives_the_place_to_the_second_only() {
     let log = Log::start();
-    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let (w, _cf4g) = mac16_with_a_cf4g().await;
     let mut alone = Vec::new();
     for second in 0..601 {
         pass(&w.m, 1);
@@ -1159,11 +1161,11 @@ async fn a_mac_with_a_pool_set_and_a_set_only_it_serves_of_one_size_gives_the_pl
     );
 }
 
-/// Two cf-6g jobs wait on the mini beside its cf-4g, of sets of reach `first` and `second` in that order, and GitHub
+/// Two cf-6g jobs wait on the Mac host beside its cf-4g, of sets of reach `first` and `second` in that order, and GitHub
 /// takes them back in that order, a second apart or (`together`) at one look. Says whether, once both are gone, the
 /// host still makes room for the size, a set only it serves is offered a place, and a pool set is.
 async fn two_jobs_of_one_size_taken_back(first: Reach, second: Reach, together: bool) -> (bool, bool, bool) {
-    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let (w, _cf4g) = mac16_with_a_cf4g().await;
     w.m.set_settings(holding(300)).expect("settings");
     let (one, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(first)));
     let (two, _) = waits(w.m.claim_in_turn(Size::G6, None, turn_of(second)));
@@ -1212,14 +1214,14 @@ async fn room_made_for_a_size_is_kept_while_a_job_only_hosts_like_this_serve_was
     }
 }
 
-/// The mini with a cf-4g machine of 2 vCPUs running, its job holding 4109 MiB: a cf-6g one of 4 fits beside it by
+/// The Mac host with a cf-4g machine of 2 vCPUs running, its job holding 4109 MiB: a cf-6g one of 4 fits beside it by
 /// the CPUs, and by the memory while the Mac's other programs leave 14 GiB.
-async fn mini_with_a_small_cf4g() -> World {
+async fn mac16_with_a_small_cf4g() -> World {
     let mut settings = holding(120);
     settings.vcpus[Size::G4.index()] = 2;
     let mut w = World::on(settings);
     let runner = w.running_sized(Size::G4).await;
-    w.parts.vms.usage(job_name(&runner), MINI_PEAK, 0);
+    w.parts.vms.usage(job_name(&runner), MAC16_PEAK, 0);
     w.parts.vms.resident(job_name(&runner), Some(HELD));
     w.m.with_host(|host| host.set(|r| r.available_bytes = 14 * GIB));
     pass(&w.m, 1);
@@ -1230,7 +1232,7 @@ async fn mini_with_a_small_cf4g() -> World {
 /// memory before it starts. A minute later GitHub takes it back. Says whether room was made for it while it was
 /// here, and whether after it left the host still held the others back and the set's poll got a place.
 async fn taken_back_after_the_memory_went(reach: Reach) -> (bool, bool, bool) {
-    let w = mini_with_a_small_cf4g().await;
+    let w = mac16_with_a_small_cf4g().await;
     let set = if reach.pool() { pool_set() } else { alone_set() };
     assert_eq!(
         offer(&w, &set, Size::G6, reach),
@@ -1280,7 +1282,7 @@ async fn a_pool_job_assigned_on_room_that_went_holds_while_here_and_nothing_once
 
 #[tokio::test]
 async fn a_pool_job_taken_back_leaves_no_room_made_and_no_place_for_the_next_ten_minutes() {
-    let w = mini_with_a_small_cf4g().await;
+    let w = mac16_with_a_small_cf4g().await;
     assert_eq!(offer(&w, &pool_set(), Size::G6, Reach::Pool), 1);
     w.m.with_host(|host| host.set(|r| r.available_bytes = AVAILABLE));
     pass(&w.m, 1);
@@ -1300,7 +1302,7 @@ async fn a_pool_job_taken_back_leaves_no_room_made_and_no_place_for_the_next_ten
 
 #[tokio::test]
 async fn an_empty_mac_offers_a_pool_sets_cf6g_poll_what_fits() {
-    let w = World::on(mini());
+    let w = World::on(mac16());
     pass(&w.m, 1);
     let alone = w.m.open_slots(Size::G6, Reach::Alone);
     assert!(alone > 0);
@@ -1310,8 +1312,8 @@ async fn an_empty_mac_offers_a_pool_sets_cf6g_poll_what_fits() {
 }
 
 /// The Mac mini as it is now: 4 CPUs for jobs, a cf-2g or cf-4g machine of 2 vCPUs, a cf-6g one of 4.
-fn mini_of_four() -> cf_budget::Settings {
-    let mut settings = mini();
+fn mac16_of_four() -> cf_budget::Settings {
+    let mut settings = mac16();
     settings.away.cpus = 4;
     settings.in_use.cpus = 4;
     settings.vcpus = [2, 2, 4, 4];
@@ -1322,8 +1324,8 @@ fn mini_of_four() -> cf_budget::Settings {
 /// each followed by the next. A cf-6g job of a set of `reach` is queued at GitHub throughout: GitHub hands it here
 /// whenever the set's poll offers room, and takes it back after five minutes. Says for how many seconds the host
 /// held the others back for it, and whether it was ever handed here.
-async fn mini_under_cf2g_jobs_with_a_cf6g_queued(reach: Reach) -> (u64, bool) {
-    let mut w = World::on(mini_of_four());
+async fn mac16_under_cf2g_jobs_with_a_cf6g_queued(reach: Reach) -> (u64, bool) {
+    let mut w = World::on(mac16_of_four());
     let load = Load {
         size: Size::G2,
         job_s: JOB_S,
@@ -1372,12 +1374,12 @@ async fn mini_under_cf2g_jobs_with_a_cf6g_queued(reach: Reach) -> (u64, bool) {
 #[tokio::test]
 async fn the_mac_mini_under_small_jobs_never_holds_them_back_for_a_pool_cf6g_job() {
     assert_eq!(
-        mini_under_cf2g_jobs_with_a_cf6g_queued(Reach::Pool).await,
+        mac16_under_cf2g_jobs_with_a_cf6g_queued(Reach::Pool).await,
         (0, false),
         "(seconds held back, handed here)"
     );
     // The rule of before, which a set only hosts like it serve still has: the same run holds them back.
-    let (held, handed) = mini_under_cf2g_jobs_with_a_cf6g_queued(Reach::Alone).await;
+    let (held, handed) = mac16_under_cf2g_jobs_with_a_cf6g_queued(Reach::Alone).await;
     assert!(handed && held >= 60, "held back {held} s");
 }
 
@@ -1992,7 +1994,7 @@ async fn on_a_host_that_overcommits_and_is_short_only_of_busy_cores_a_named_depl
 #[tokio::test]
 async fn a_mac_named_a_deploy_size_does_as_a_headless_host_and_holds_nothing_once_it_is_gone() {
     let log = Log::start();
-    let (w, _cf4g) = mini_with_a_cf4g().await;
+    let (w, _cf4g) = mac16_with_a_cf4g().await;
     assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("full"));
     assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false));
     w.m.make_room_for(Some(Size::Deploy4));
@@ -2012,7 +2014,7 @@ async fn a_mac_named_a_deploy_size_does_as_a_headless_host_and_holds_nothing_onc
 
 /// A host of one kind, full for a deploy of `size`: with no deploy named, so many cf-4g machines that no more fits,
 /// then machines of the deploy's size until it fits no more. Kind 0 is a headless host of the Google hosts' size, 1
-/// the same at 200% CPU overcommit with its cores idle, both full by memory; 2 the Mac mini, full by its vCPUs; 3 a
+/// the same at 200% CPU overcommit with its cores idle, both full by memory; 2 the 16 GB Mac, full by its vCPUs; 3 a
 /// headless host at 200% with few cores, idle, and its memory free, full by booked vCPUs. Says the host and its
 /// machines.
 async fn full_for_a_deploy(kind: usize, size: Size) -> (World, Vec<(String, Size)>) {
