@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cf_daemon::update::{NO_HEAD, Pending, SelfUpdate, UpdateFrom, is_commit};
+use cf_daemon::update::{Built, NO_HEAD, Pending, SelfUpdate, UpdateFrom, is_commit};
 use cf_ghapp::{Compared, Monotonic, Release, Releases, RetryPolicy, SystemMonotonic, is_whole_commit};
 
 use crate::commands::VERSION;
@@ -289,7 +289,7 @@ impl SelfUpdate for ReleaseUpdate {
         format!("https://github.com/{REPO} releases")
     }
 
-    fn build(&self, commit: Option<&str>) -> Result<String, String> {
+    fn build(&self, commit: Option<&str>) -> Result<Built, String> {
         let running = running_commit(&self.running)?;
         let Some(name) = commit else {
             return Err(NO_HEAD.into());
@@ -305,13 +305,13 @@ impl SelfUpdate for ReleaseUpdate {
         }
         let short = &name[..12];
         if short == running {
-            return Ok(self.running.clone());
+            return Ok(Built::running(&self.running));
         }
         let path = self.download();
         let fetched = block_on(self.fetch(name, short, running));
         let offered = fetched.and_then(|downloaded| {
             if !downloaded {
-                return Ok(self.running.clone());
+                return Ok(Built::running(&self.running));
             }
             make_runnable(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))
@@ -694,7 +694,10 @@ mod tests {
     fn a_newer_commit_of_main_is_fetched_checked_and_installed_and_rolled_back_when_it_does_not_stay_up() {
         let bench = bench();
         let version = format!("0.1.0+{}", &NEW[..12]);
-        assert_eq!(bench.update.build(Some(NEW)), Ok(version.clone()));
+        assert_eq!(
+            bench.update.build(Some(NEW)).map(|built| built.version),
+            Ok(version.clone())
+        );
         assert_eq!(
             bench.left(),
             ["codefusion-runner.next"],
@@ -880,7 +883,10 @@ mod tests {
                 Reply::json(&serde_json::json!([])),
             ],
         );
-        assert_eq!(bench.update.build(Some(NEW)), Ok(format!("0.1.0+{}", &NEW[..12])));
+        assert_eq!(
+            bench.update.build(Some(NEW)).map(|built| built.version),
+            Ok(format!("0.1.0+{}", &NEW[..12]))
+        );
         let seen = bench.seen();
         let count = |path: &str| seen.iter().filter(|seen| *seen == path).count();
         assert_eq!((count(&tags), count(&format!("/repos/{REPO}/releases"))), (3, 2));
@@ -945,7 +951,10 @@ mod tests {
                 hub.releases.insert(0, fake);
             }
         }
-        assert_eq!(bench.update.build(Some(NEW)), Ok(format!("0.1.0+{}", &NEW[..12])));
+        assert_eq!(
+            bench.update.build(Some(NEW)).map(|built| built.version),
+            Ok(format!("0.1.0+{}", &NEW[..12]))
+        );
     }
 
     #[test]
@@ -971,7 +980,10 @@ mod tests {
             &Bench::file_path(NEW, ASSET),
             vec![Reply::empty(503), Reply::empty(429)],
         );
-        assert_eq!(bench.update.build(Some(NEW)), Ok(format!("0.1.0+{}", &NEW[..12])));
+        assert_eq!(
+            bench.update.build(Some(NEW)).map(|built| built.version),
+            Ok(format!("0.1.0+{}", &NEW[..12]))
+        );
         assert_eq!(bench.seen().iter().filter(|path| **path == tags).count(), 3);
 
         // One that lasts ends the update, said as GitHub's.
@@ -996,7 +1008,10 @@ mod tests {
             sent: ours.len() / 2,
         };
         bench.fault(&Bench::file_path(NEW, ASSET), vec![cut_short()]);
-        assert_eq!(bench.update.build(Some(NEW)), Ok(format!("0.1.0+{}", &NEW[..12])));
+        assert_eq!(
+            bench.update.build(Some(NEW)).map(|built| built.version),
+            Ok(format!("0.1.0+{}", &NEW[..12]))
+        );
         assert_eq!(
             std::fs::read(bench.update.installer.next()).expect("offered"),
             ours
@@ -1142,7 +1157,7 @@ mod tests {
         }
         // The commit that runs: nothing to do.
         assert_eq!(
-            bench.update.build(Some(RUNNING_FULL)),
+            bench.update.build(Some(RUNNING_FULL)).map(|built| built.version),
             Ok(bench.update.running.clone())
         );
         assert_eq!(bench.seen(), Vec::<String>::new());
@@ -1204,7 +1219,10 @@ mod tests {
         let said = runtime
             .block_on(runtime.spawn_blocking(move || fetching.build(Some(NEW))))
             .expect("the thread");
-        assert_eq!(said, Ok(format!("0.1.0+{}", &NEW[..12])));
+        assert_eq!(
+            said.map(|built| built.version),
+            Ok(format!("0.1.0+{}", &NEW[..12]))
+        );
     }
 
     #[test]

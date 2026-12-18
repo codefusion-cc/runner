@@ -9,6 +9,8 @@
 
 mod adapters;
 pub mod caches;
+#[cfg(test)]
+mod contract_guard;
 pub mod docker_check;
 mod ends;
 pub mod evidence;

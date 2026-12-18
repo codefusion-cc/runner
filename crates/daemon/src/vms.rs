@@ -6,6 +6,7 @@ use cf_vmhost::control::{self, Request};
 use cf_vmhost::{JobRequest, JobState, Layout};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -95,7 +96,7 @@ const GONE_WAIT: Duration = Duration::from_secs(2);
 /// What the Runner writes down of a vm-host it started, in `run/<job>.pid`: until the vm-host writes its own
 /// state, this is all a Runner that starts next knows of the process.
 #[derive(Debug, Serialize, Deserialize)]
-struct Spawned {
+pub(crate) struct Spawned {
     /// The vm-host's process.
     pid: u32,
     /// Seconds since 1970 when it was started.
@@ -189,39 +190,53 @@ impl VmHosts {
 
     /// The command that starts the job's vm-host: the Runner's binary, or `systemd_run` with it in a scope named
     /// after the job whose cgroup is delegated to it. The job's name is one [`JobRequest::check`] took.
-    fn command(&self, job: &str) -> Result<Command, VmError> {
-        let mut command = match &self.systemd_run {
-            None => Command::new(&self.program),
-            Some(systemd_run) => {
-                let mut command = Command::new(systemd_run);
-                command
-                    .args([
-                        "--user",
-                        "--scope",
-                        "--quiet",
-                        "--collect",
-                        "--property=Delegate=yes",
-                    ])
-                    .arg(format!("--unit={}", scope_unit(job)))
-                    .arg("--")
-                    .arg(&self.program);
-                // The bus of the user's systemd, which a Runner started by hand under `sudo -iu` may not be told of.
-                #[cfg(target_os = "linux")]
-                command.envs(
-                    crate::platform::this_user_bus_env()
-                        .map_err(|why| VmError(format!("no scope for the vm-host: {why}")))?,
-                );
-                command
-            }
-        };
-        command.arg("vm").arg("--state-dir").arg(&self.state_dir);
-        if let Some(disks) = self.layout.job_disks() {
-            command.arg("--job-disk-dir").arg(&disks.dir);
-        }
-        if let Some((socket, machine)) = &self.engine {
-            command.arg("--engine").arg(socket).arg("--machine").arg(machine);
+    pub(crate) fn command(&self, job: &str) -> Result<Command, VmError> {
+        let words = self.words(job);
+        let mut command = Command::new(&words[0]);
+        command.args(&words[1..]);
+        // The bus of the user's systemd, which a Runner started by hand under `sudo -iu` may not be told of.
+        #[cfg(target_os = "linux")]
+        if self.systemd_run.is_some() {
+            command.envs(
+                crate::platform::this_user_bus_env()
+                    .map_err(|why| VmError(format!("no scope for the vm-host: {why}")))?,
+            );
         }
         Ok(command)
+    }
+
+    /// The command line of [`VmHosts::command`], its program first.
+    pub(crate) fn words(&self, job: &str) -> Vec<OsString> {
+        let mut words: Vec<OsString> = Vec::new();
+        if let Some(systemd_run) = &self.systemd_run {
+            words.push(systemd_run.into());
+            words.extend(
+                [
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--property=Delegate=yes",
+                ]
+                .map(OsString::from),
+            );
+            words.push(format!("--unit={}", scope_unit(job)).into());
+            words.push("--".into());
+        }
+        words.push(self.program.clone().into());
+        words.extend(["vm", "--state-dir"].map(OsString::from));
+        words.push(self.state_dir.clone().into());
+        if let Some(disks) = self.layout.job_disks() {
+            words.push("--job-disk-dir".into());
+            words.push(disks.dir.clone().into());
+        }
+        if let Some((socket, machine)) = &self.engine {
+            words.push("--engine".into());
+            words.push(socket.into());
+            words.push("--machine".into());
+            words.push(machine.into());
+        }
+        words
     }
 
     /// Whether the process with this number is the vm-host that was started by `born_by` (seconds since 1970): it
@@ -286,7 +301,7 @@ fn started_by(process: &Process, born_by: u64, mark: Option<u64>) -> bool {
 
 /// The name of the systemd scope a job's vm-host runs in. A job's name ([`JobRequest::check`]) is one a unit can
 /// carry as it is.
-fn scope_unit(job: &str) -> String {
+pub(crate) fn scope_unit(job: &str) -> String {
     format!("codefusion-runner-{job}.scope")
 }
 

@@ -10,7 +10,7 @@ use cf_image::{DirFiles, TRUSTED_PUBLIC_KEY, parse_public_key, verify};
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("CF_BUILT_AT"));
 
 const USAGE: &str = "usage: codefusion-runner
-  version
+  version [--contract]                  with --contract, what it shares with the machines of another build
   check --config <file> [--github]      what an install needs and, with --github, what GitHub shows this host
   enroll --config <file>                enrol at the console with the one-time code on standard input
   install --config <file>               install or update the service (a launchd agent on macOS, a systemd
@@ -65,6 +65,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     match words.as_slice() {
         ["version"] | ["--version"] => {
             println!("codefusion-runner {VERSION}");
+            Ok(())
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ["version", cf_daemon::update::Contract::OPTION] => {
+            // The version's line stays first and alone: a Runner before the contract reads `version` whole.
+            println!(
+                "codefusion-runner {VERSION}\n{}",
+                cf_daemon::update::Contract::OURS.said()
+            );
             Ok(())
         }
         ["image", "verify", folder, "--version", version] => verify_folder(folder, version),

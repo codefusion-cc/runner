@@ -11,7 +11,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use cf_daemon::update::{AtStart, Pending, SelfUpdate, UpdateFile, at_start, is_commit, spoken};
+use cf_daemon::update::{
+    AtStart, Built, Contract, Pending, SelfUpdate, UpdateFile, at_start, is_commit, spoken,
+};
 
 use crate::commands::VERSION;
 
@@ -298,7 +300,7 @@ impl SelfUpdate for CheckoutUpdate {
         self.source.clone()
     }
 
-    fn build(&self, commit: Option<&str>) -> Result<String, String> {
+    fn build(&self, commit: Option<&str>) -> Result<Built, String> {
         let running = running_commit(&self.running)?;
         if let Some(name) = commit.filter(|name| !is_commit(name)) {
             return Err(format!(
@@ -316,7 +318,7 @@ impl SelfUpdate for CheckoutUpdate {
         };
         let short = &target[..12.min(target.len())];
         if short == running {
-            return Ok(self.running.clone());
+            return Ok(Built::running(&self.running));
         }
         // Main moves on; a Runner that is not on it is not taken back to what main says, nor to a commit before it.
         // The running commit is looked up as the one asked for is: a branch or tag named like it does not stand for it.
@@ -379,12 +381,35 @@ impl Installer {
     }
 
     /// Offers `program` (`what` names it) for the install once it says it is of the commit `short` and `fit` passes
-    /// a copy of it: the copy is the one installed. Answers the version it says.
-    pub fn offer(&self, program: &Path, short: &str, what: &str) -> Result<String, String> {
-        let printed = run_at_most(Command::new(program).arg("version"), GIT_LIMIT)
-            .map_err(|error| format!("{what} does not run on this host: {error}"))?;
-        let version = printed
-            .trim()
+    /// a copy of it: the copy is the one installed. Answers the version it says, with its contract
+    /// (`version --contract`); a program from before the contract fails that, and is asked its version alone.
+    pub fn offer(&self, program: &Path, short: &str, what: &str) -> Result<Built, String> {
+        self.offer_within(program, short, what, GIT_LIMIT)
+    }
+
+    /// [`Installer::offer`], each question to the program for at most `limit`.
+    fn offer_within(
+        &self,
+        program: &Path,
+        short: &str,
+        what: &str,
+        limit: Duration,
+    ) -> Result<Built, String> {
+        let asked = |args: &[&str]| run_within(Command::new(program).args(args), limit);
+        let refused = |failed: Failed| format!("{what} does not run on this host: {}", failed.said());
+        // A build before the contract fails `version --contract` with its usage, at once. Any program that fails it
+        // is asked `version` alone and has no contract, so its update waits for the machines as it always did; only
+        // one that did not end is not asked again, which would double the wait.
+        let (printed, contract) = match asked(&["version", Contract::OPTION]) {
+            Ok(printed) => {
+                let contract = Contract::read(&printed);
+                (printed, contract)
+            }
+            Err(Failed::Said(_)) => (asked(&["version"]).map_err(refused)?, None),
+            Err(failed @ Failed::NotEnded(_)) => return Err(refused(failed)),
+        };
+        let first = printed.lines().next().unwrap_or_default().trim();
+        let version = first
             .strip_prefix("codefusion-runner ")
             .unwrap_or_default()
             .to_string();
@@ -396,7 +421,7 @@ impl Installer {
         }
         copy_whole(program, &self.next())?;
         (self.fit)(&self.next())?;
-        Ok(version)
+        Ok(Built { version, contract })
     }
 
     /// Puts the program offered last in place of the running one, keeping the running one to go back to, with
@@ -557,6 +582,27 @@ fn git(checkout: &Path, args: &[&str]) -> Result<String, String> {
 /// program may be one written a moment before (a new program asked its version): see
 /// [`cf_daemon::update::start_new_program`].
 pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<String, String> {
+    run_within(command, limit).map_err(Failed::said)
+}
+
+/// How a command run by [`run_within`] failed.
+enum Failed {
+    /// It ended by itself, unsuccessfully, saying this (or its exit status when it said nothing).
+    Said(String),
+    /// It did not start, or ran out of time and was ended.
+    NotEnded(String),
+}
+
+impl Failed {
+    fn said(self) -> String {
+        match self {
+            Failed::Said(said) | Failed::NotEnded(said) => said,
+        }
+    }
+}
+
+/// [`run_at_most`], telling a command that ended unsuccessfully from one that did not end by itself.
+fn run_within(command: &mut Command, limit: Duration) -> Result<String, Failed> {
     let mut child = cf_daemon::update::start_new_program(
         command
             .stdin(Stdio::null())
@@ -564,7 +610,7 @@ pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<Stri
             .stderr(Stdio::piped())
             .process_group(0),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| Failed::NotEnded(error.to_string()))?;
     // Read while it runs: a child that writes more than a pipe holds would wait for its reader.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
@@ -587,16 +633,19 @@ pub(crate) fn run_at_most(command: &mut Command, limit: Duration) -> Result<Stri
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
-    let status = wait_at_most(&mut child, limit).map_err(|error| error.to_string())?;
+    let status = wait_at_most(&mut child, limit).map_err(|error| Failed::NotEnded(error.to_string()))?;
     let (stdout, stderr) = (
         stdout.join().unwrap_or_default(),
         stderr.join().unwrap_or_default(),
     );
     match status {
         Some(status) if status.success() => Ok(stdout.trim().to_string()),
-        Some(status) if stderr.trim().is_empty() => Err(status.to_string()),
-        Some(_) => Err(cut(stderr.trim(), 300)),
-        None => Err(format!("took longer than {} and was ended", spoken(limit))),
+        Some(status) if stderr.trim().is_empty() => Err(Failed::Said(status.to_string())),
+        Some(_) => Err(Failed::Said(cut(stderr.trim(), 300))),
+        None => Err(Failed::NotEnded(format!(
+            "took longer than {} and was ended",
+            spoken(limit)
+        ))),
     }
 }
 
@@ -672,6 +721,128 @@ mod tests {
 
     fn unsigned(program: &Path) -> Result<(), String> {
         Err(format!("{} is not signed", program.display()))
+    }
+
+    /// An installer in `dir`, and a program there that runs `script` (a shell script's body).
+    fn offering(dir: &Path, script: &str) -> (Installer, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let program = dir.join("new");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let installer = Installer {
+            installed: dir.join("codefusion-runner"),
+            records: dir.join("run"),
+            state_dir: dir.to_path_buf(),
+            fit: signed,
+        };
+        (installer, program)
+    }
+
+    const SHORT: &str = "0123456789ab";
+
+    /// A program of this build says its contract; one of a build before answers `version --contract` with its
+    /// usage and a failure, and is still offered, with no contract; one that says other numbers shares nothing.
+    #[test]
+    fn a_program_is_offered_with_the_contract_it_says_and_none_when_it_says_none() {
+        let ours = Contract::OURS;
+        let cases = [
+            (
+                format!(
+                    "[ \"$2\" = --contract ] && printf 'codefusion-runner 0.1.0+{SHORT}\\n{}\\n' && exit 0\necho \
+                     codefusion-runner 0.1.0+{SHORT}",
+                    ours.said().replace('\n', "\\n")
+                ),
+                Some(ours),
+            ),
+            (
+                format!(
+                    "[ $# -gt 1 ] && {{ echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }}\necho \
+                     codefusion-runner 0.1.0+{SHORT}"
+                ),
+                None,
+            ),
+            // A program that fails `version --contract` some other way but says its version: asked again, no
+            // contract, so its update waits for the machines as before the contract.
+            (
+                format!(
+                    "[ $# -gt 1 ] && {{ echo 'something else went wrong' >&2; exit 2; }}\necho codefusion-runner \
+                     0.1.0+{SHORT}"
+                ),
+                None,
+            ),
+            // The same build on a host where it warns before anything else it says.
+            (
+                format!(
+                    "echo 'codefusion-runner: core dumps could not be turned off: Operation not permitted' >&2\n[ $# \
+                     -gt 1 ] && {{ echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }}\necho \
+                     codefusion-runner 0.1.0+{SHORT}"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "printf 'codefusion-runner 0.1.0+{SHORT}\\nvm-host contract {}\\nrecord rules {}\\n'",
+                    ours.vm_host + 1,
+                    ours.records
+                ),
+                Some(Contract {
+                    vm_host: ours.vm_host + 1,
+                    ..ours
+                }),
+            ),
+        ];
+        for (script, contract) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            let (installer, program) = offering(dir.path(), &script);
+            let built = installer.offer(&program, SHORT, "the program").expect(&script);
+            assert_eq!(built.version, format!("0.1.0+{SHORT}"), "{script}");
+            assert_eq!(built.contract, contract, "{script}");
+            assert_eq!(built.shares_contract(), contract == Some(ours), "{script}");
+            assert!(installer.next().exists(), "{script}");
+        }
+    }
+
+    /// A program that fails `version --contract` and then `version` is not offered, and says why with what the
+    /// second said.
+    #[test]
+    fn a_program_that_fails_its_version_either_way_is_not_offered() {
+        for script in [
+            "[ $# -gt 1 ] && { echo first >&2; exit 3; }\necho broken >&2; exit 3",
+            "[ $# -gt 1 ] && { echo 'codefusion-runner: usage: codefusion-runner' >&2; exit 1; }\necho broken >&2; \
+             exit 3",
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (installer, program) = offering(dir.path(), script);
+            let said = installer
+                .offer(&program, SHORT, "the program")
+                .expect_err("refused");
+            assert_eq!(said, "the program does not run on this host: broken", "{script}");
+            assert!(!installer.next().exists());
+        }
+    }
+
+    /// A program that does not answer `version --contract` in time is not asked again: a build before the contract
+    /// answers it at once with its usage, and a second wait would double the first.
+    #[test]
+    fn a_program_that_does_not_answer_in_time_is_asked_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let asked = dir.path().join("asked");
+        let (installer, program) = offering(
+            dir.path(),
+            &format!("echo \"$*\" >> '{}'\nexec sleep 5", asked.display()),
+        );
+        let said = installer
+            .offer_within(&program, SHORT, "the program", Duration::from_secs(1))
+            .expect_err("refused");
+        assert_eq!(
+            said,
+            "the program does not run on this host: took longer than 1 second and was ended"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&asked).expect("asked"),
+            "version --contract\n"
+        );
+        assert!(!installer.next().exists());
     }
 
     fn run(dir: &Path, args: &[&str]) -> String {
@@ -856,7 +1027,10 @@ chmod +x target/release/codefusion-runner"#;
             bench.update.source(),
             format!("{} main", bench.root.join("origin").display())
         );
-        assert_eq!(bench.update.build(None), Ok(Bench::version_of(&bench.second)));
+        assert_eq!(
+            bench.update.build(None).map(|built| built.version),
+            Ok(Bench::version_of(&bench.second))
+        );
         assert_eq!(bench.head(), bench.second);
         assert_eq!(bench.builds(), 1);
     }
@@ -865,7 +1039,10 @@ chmod +x target/release/codefusion-runner"#;
     fn main_at_the_running_commit_builds_nothing() {
         let mut bench = bench(BUILDS);
         bench.update.running = format!("0.1.0+{}", &bench.second[..12]);
-        assert_eq!(bench.update.build(None), Ok(bench.update.running.clone()));
+        assert_eq!(
+            bench.update.build(None).map(|built| built.version),
+            Ok(bench.update.running.clone())
+        );
         assert_eq!(bench.builds(), 0);
         assert_eq!(bench.head(), bench.first, "nothing is checked out");
     }
@@ -1021,7 +1198,7 @@ chmod +x target/release/codefusion-runner"#;
         let bench = bench(BUILDS);
         bench.main_moves_on();
         assert_eq!(
-            bench.update.build(Some(&bench.second)),
+            bench.update.build(Some(&bench.second)).map(|built| built.version),
             Ok(Bench::version_of(&bench.second))
         );
         assert_eq!(bench.head(), bench.second);
@@ -1041,7 +1218,10 @@ chmod +x target/release/codefusion-runner"#;
             let bench = bench(BUILDS);
             bench.main_moves_on();
             assert_eq!(
-                bench.update.build(Some(&bench.second[..asked])),
+                bench
+                    .update
+                    .build(Some(&bench.second[..asked]))
+                    .map(|built| built.version),
                 Ok(Bench::version_of(&bench.second)),
                 "{asked} characters"
             );
@@ -1086,7 +1266,10 @@ chmod +x target/release/codefusion-runner"#;
         let bench = bench(BUILDS);
         bench.main_moves_on();
         assert_eq!(
-            bench.update.build(Some(&bench.first[..7])),
+            bench
+                .update
+                .build(Some(&bench.first[..7]))
+                .map(|built| built.version),
             Ok(bench.update.running.clone())
         );
         assert_eq!((bench.builds(), bench.head()), (0, bench.first.clone()));
@@ -1165,7 +1348,10 @@ chmod +x target/release/codefusion-runner"#;
         );
         for asked in [7, 8] {
             assert_eq!(
-                bench.update.build(Some(&bench.second[..asked])),
+                bench
+                    .update
+                    .build(Some(&bench.second[..asked]))
+                    .map(|built| built.version),
                 Ok(Bench::version_of(&bench.second)),
                 "{asked} characters"
             );
@@ -1188,7 +1374,10 @@ chmod +x target/release/codefusion-runner"#;
             )
         );
         assert_eq!((bench.builds(), bench.head()), (0, bench.first.clone()));
-        assert_eq!(bench.update.build(None), Ok(Bench::version_of(&bench.second)));
+        assert_eq!(
+            bench.update.build(None).map(|built| built.version),
+            Ok(Bench::version_of(&bench.second))
+        );
         assert_eq!(bench.head(), bench.second);
     }
 
@@ -1234,7 +1423,7 @@ chmod +x target/release/codefusion-runner"#;
         // `git checkout` takes a branch of that name before the commit, though git warns no such branch should be.
         run(&bench.update.checkout, &["branch", &bench.second, &bench.first]);
         assert_eq!(
-            bench.update.build(Some(&bench.second)),
+            bench.update.build(Some(&bench.second)).map(|built| built.version),
             Ok(Bench::version_of(&bench.second))
         );
         assert_eq!((bench.builds(), bench.head()), (1, bench.second.clone()));

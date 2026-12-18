@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc fae341a0b06ea0f4de9a7badaac304d759ce41d7007c9341d7b9069931529f2e # shrinks to from = "0.1.0+aa0aa0a0a00a", to = "0.1.0+aa000aaaa0aa", other = "0.1.0+aa000000aaa0", starts = 0
+cc 35190955387471b4d77ffe8917a6fb528db6b6ec44f9aac288ca212ac54f8838 # shrinks to bytes = [], vm_host = Some(0), records = Some(0), junk = "￼"
