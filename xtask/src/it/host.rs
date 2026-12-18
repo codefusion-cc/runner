@@ -115,10 +115,15 @@ mod linux {
         pub peak: u64,
     }
 
+    /// The cgroup delegated to the suite, claimed once.
+    fn delegation() -> Option<&'static Delegation> {
+        static DELEGATION: OnceLock<Option<Delegation>> = OnceLock::new();
+        DELEGATION.get_or_init(|| Delegation::claim().ok()).as_ref()
+    }
+
     /// The cgroups of the machines the vm-host `host` started, beside the suite's `host` leaf.
     pub fn groups_of(host: u32) -> Vec<Group> {
-        static DELEGATION: OnceLock<Option<Delegation>> = OnceLock::new();
-        let Some(delegation) = DELEGATION.get_or_init(|| Delegation::claim().ok()) else {
+        let Some(delegation) = delegation() else {
             return Vec::new();
         };
         delegation
@@ -136,6 +141,24 @@ mod linux {
                     max: read("memory.max")?,
                     peak: group.peak().or_else(|| read("memory.current"))?,
                 })
+            })
+            .collect()
+    }
+
+    /// Every process in the cgroups of the machines the vm-host `host` started: the monitor, pasta and what they
+    /// started.
+    pub fn machine_processes(host: u32) -> Vec<u32> {
+        let Some(delegation) = delegation() else {
+            return Vec::new();
+        };
+        delegation
+            .machines_of(host)
+            .iter()
+            .filter_map(|group| fs::read_to_string(group.path().join("cgroup.procs")).ok())
+            .flat_map(|pids| {
+                pids.lines()
+                    .filter_map(|pid| pid.trim().parse().ok())
+                    .collect::<Vec<u32>>()
             })
             .collect()
     }

@@ -304,6 +304,7 @@ fn host(v: &Value, path: &str) -> Check {
     }
     field(o, path, "bootTime", Nullish, optional_time)?;
     field(o, path, "idleSeconds", Default, |v, p| number(v, p, -1.0, 1e9))
+    // `cpuWait` and `ioPressure`, the host's wait for its CPUs and its disks, are not read: the schema drops them.
 }
 
 fn runner(v: &Value, path: &str) -> Check {
@@ -326,6 +327,8 @@ fn runner(v: &Value, path: &str) -> Check {
         let u = object(v, p)?;
         field(u, p, "cpuPercent", Required, |v, p| number(v, p, -1.0, 1e5))?;
         field(u, p, "memoryBytes", Required, bytes)
+        // `fileBytes`, `stalls` and `hostCpu` end in `.catch(undefined)`; `diskReadBytes` and `diskWrittenBytes` are not
+        // read, and the schema drops them.
     })
     // `size` and `countedBytes` end in `.catch(undefined)`: a value the console cannot read is dropped, never refused.
 }
@@ -437,7 +440,8 @@ fn job_event(v: &Value, path: &str) -> Check {
     field(o, path, "result", Nullish, text(30))
     // `outOfMemory` and `machine` end in `.catch()`: a malformed one is read as not said, so neither refuses an
     // event. `machine` reads `limitBytes`, `memoryPeakBytes`, `stallsPeak` and `hostCpuPeak` and drops every other
-    // field, `memoryPeakNoCacheBytes` among them until the console reads it.
+    // field, `memoryPeakNoCacheBytes`, `hostIoPeak`, `diskReadBytes` and `diskWrittenBytes` among them until the
+    // console reads them.
 }
 
 fn command_result(v: &Value, path: &str) -> Check {

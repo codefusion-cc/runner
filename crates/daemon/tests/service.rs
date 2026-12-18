@@ -117,8 +117,12 @@ impl Rig {
     async fn with_session() -> Rig {
         let mut rig = Rig::new(2).await;
         rig.service.discover().await;
-        until("the scale set's session", || {
-            rig.github.scale_sets().iter().any(|s| s.has_session)
+        // Recorded just after GitHub opened it: a test that reads the record must not race the write.
+        until("the scale set's session, open and recorded", || {
+            rig.github
+                .scale_sets()
+                .iter()
+                .any(|s| s.has_session && recorded_session(&rig, &s.name).is_some())
         })
         .await;
         rig.stop_pump().await;
@@ -703,14 +707,21 @@ fn parts_with(
             cpu_percent: 12.0,
             boot: Some(1_790_000_000),
             battery: *battery.lock().expect("battery"),
+            io_pressure: Some(Psi {
+                some: 6025,
+                full: 4210,
+            }),
         }),
         updates: updates.map(|updates| updates.clone() as Arc<dyn cf_daemon::update::SelfUpdate>),
         results: Some(folder.join("results.json")),
+        github_cache: Some(folder.join(cf_daemon::github_cache::FILE)),
         pause: Some(folder.join("pause")),
         holds: Some(cf_daemon::holds::holds_dir(folder)),
         status: Some(cf_daemon::holds::status_file(folder)),
         settings: Some(settings.clone()),
         held_key: None,
+        sessions: Some(cf_daemon::sessions::sessions_dir(folder)),
+
         log: Some(cf_daemon::log_tail::log_file(folder)),
     }
 }
@@ -762,6 +773,10 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
     assert_eq!(report["status"]["host"]["memoryPressure"], json!(1));
     assert_eq!(report["status"]["host"]["load1"], json!(1.5));
     assert_eq!(
+        report["status"]["host"]["ioPressure"],
+        json!({"some": 6025, "full": 4210})
+    );
+    assert_eq!(
         report["status"]["host"]["bootTime"],
         json!("2026-09-21T14:13:20Z")
     );
@@ -776,6 +791,9 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
         io: psi(60, 20),
     };
     rig.parts.vms.strain(&job, 40, strained, psi(2500, 300));
+    rig.parts.vms.disk(&job, 3 << 30, 7 << 30);
+    rig.parts.vms.host_io(&job, psi(9900, 6150));
+    rig.parts.vms.host_io(&job, psi(120, 0));
     until("the job's stalls in a report", || {
         rig.console
             .reports()
@@ -796,6 +814,8 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
                 "io": {"some": 60, "full": 20},
             },
             "hostCpu": {"some": 2500, "full": 300},
+            "diskReadBytes": 3u64 << 30,
+            "diskWrittenBytes": 7u64 << 30,
         })
     );
     // Beside the machine that runs, its 4 GB of machines take one more cf-2g and no cf-4g; larger sizes, never.
@@ -835,6 +855,12 @@ async fn a_job_goes_from_githubs_queue_to_the_consoles_page_and_leaves_nothing()
         completed["machine"]["hostCpuPeak"],
         json!({"some": 2500, "full": 300})
     );
+    assert_eq!(
+        completed["machine"]["hostIoPeak"],
+        json!({"some": 9900, "full": 6150})
+    );
+    assert_eq!(completed["machine"]["diskReadBytes"], json!(3u64 << 30));
+    assert_eq!(completed["machine"]["diskWrittenBytes"], json!(7u64 << 30));
     rig.nothing_left().await;
     assert_eq!(rig.events().len(), 2, "each once");
 }
@@ -1253,6 +1279,11 @@ async fn a_runner_started_again_while_the_limit_is_used_up_serves_the_scale_sets
         .into_iter()
         .map(|s| (s.id, s.name))
         .collect();
+    until("its session recorded", || {
+        recorded_session(&rig, &before[0].1).is_some()
+    })
+    .await;
+    let old = recorded_session(&rig, &before[0].1).expect("recorded");
     rig.restart().await;
     rig.github
         .fail_until_recovered("GET /repos/org/app/contents", rate_limited(Some(&reset_in(61))));
@@ -1276,6 +1307,23 @@ async fn a_runner_started_again_while_the_limit_is_used_up_serves_the_scale_sets
             .is_some_and(|e| e.contains("org/app: its workflows could not be read")),
         "still said"
     );
+    // A scale set served on what it stands on records its session and ends it on a stop, as one a look read does.
+    let (set, name) = &before[0];
+    until("the new Runner's own session recorded", || {
+        recorded_session(&rig, name).is_some_and(|now| now != old)
+    })
+    .await;
+    let session = recorded_session(&rig, name).expect("its session recorded");
+    let deletes = session_deletes(&rig, *set).len();
+    rig.service.shutdown().await;
+    let ended = session_deletes(&rig, *set);
+    assert_eq!(ended.len(), deletes + 1, "the stop ended it: {ended:?}");
+    assert!(ended[deletes].ends_with(&session), "{ended:?}");
+    assert!(
+        !rig.github.scale_sets()[0].has_session,
+        "GitHub holds no session of it"
+    );
+    assert_eq!(recorded_session(&rig, name), None, "and forgot it");
 }
 
 /// A Runner started again while GitHub fails otherwise stands on nothing: only a rate limit says what it served
@@ -1314,6 +1362,1101 @@ async fn a_rate_limited_list_of_repositories_keeps_what_the_host_serves() {
     assert_eq!(rig.service.sets().len(), 1, "kept");
     let error = rig.service.discovery_error().expect("said");
     assert!(error.contains("installation 1: not read until"), "{error}");
+}
+
+/// GitHub's list of the installation's repositories, the first call of every look.
+const LISTING: &str = "GET /installation/repositories";
+
+/// How a test makes one of GitHub's answers.
+type ReplyOf = fn() -> Reply;
+
+/// What a test changes on disk before the Runner starts again.
+type RigEdit = fn(&Rig);
+
+/// The repositories kept on disk across starts.
+fn kept_file(rig: &Rig) -> std::path::PathBuf {
+    rig.folder.path().join(cf_daemon::github_cache::FILE)
+}
+
+/// Changes the kept list as something that writes the state folder could.
+fn edit_kept(rig: &Rig, edit: impl FnOnce(&mut cf_daemon::github_cache::CacheFile)) {
+    let path = kept_file(rig);
+    let mut file: cf_daemon::github_cache::CacheFile =
+        serde_json::from_slice(&std::fs::read(&path).expect("a kept list")).expect("its JSON");
+    edit(&mut file);
+    cf_secret::replace_private(&path, &cf_daemon::github_cache::to_bytes(&file)).expect("written");
+}
+
+/// Sets when installation 1's list was read, `seconds` before the Runner's now (after it, when negative).
+fn read_ago(rig: &Rig, seconds: i64) {
+    let at = epoch(rig.clock.now()) - seconds;
+    edit_kept(rig, |file| {
+        file.installations.get_mut(&1).expect("installation 1").read_at = at;
+    });
+}
+
+/// The names of the scale sets the Runner serves.
+fn served_sets(rig: &Rig) -> Vec<String> {
+    rig.service.sets().into_iter().map(|s| s.name).collect()
+}
+
+/// A host that served [`REPO`] and starts again, once `edit` changed what it left on disk, while GitHub answers its
+/// list of repositories with `reply`; with the scale sets it served before.
+async fn started_again(reply: Reply, edit: impl FnOnce(&Rig)) -> (Rig, Vec<String>) {
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    assert_eq!(before.len(), 1);
+    rig.restart_after(edit).await;
+    rig.github.fail_until_recovered(LISTING, reply);
+    rig.service.discover().await;
+    (rig, before)
+}
+
+/// The production case of 2026-12-05: a host that updated itself while the installation's rate limit was used up got
+/// no list of repositories at its first look and served nothing for 25 minutes. With the list it kept, it serves the
+/// scale sets GitHub has of it at once, says so, asks GitHub nothing more until the reset, and then reads afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_again_while_its_list_of_repositories_is_rate_limited_serves_from_the_kept_one() {
+    let (rig, before) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+        // What was kept: this user's alone, and nothing a token or a workflow is made of.
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = kept_file(rig);
+        let mode = std::fs::metadata(&path).expect("kept").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let bytes = String::from_utf8(std::fs::read(&path).expect("kept")).expect("text");
+        for secret in [
+            "ghs_",
+            "gha_",
+            "ghr_",
+            "Bearer",
+            rig.token.expose().as_str(),
+            "runs-on",
+            "cf-2g",
+        ] {
+            assert!(!bytes.contains(secret), "{secret} in {bytes}");
+        }
+        assert!(bytes.contains(REPO), "{bytes}");
+    })
+    .await;
+    let workflows = rig.github.count("/repos/org/app/contents");
+    assert_eq!(served_sets(&rig), before, "served at once");
+    until("its session again", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    assert_eq!(rig.github.scale_sets().len(), 1, "none made or deleted");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("installation 1: serving from a list read at ")
+            && error.contains("; GitHub's limit resets at "),
+        "{error}"
+    );
+    until("the console hears it", || {
+        rig.console.reports().last().is_some_and(|r| {
+            r["status"]["discoveryError"]
+                .as_str()
+                .is_some_and(|e| e.contains("serving from a list read at"))
+        })
+    })
+    .await;
+    let status = rig.folder.path().join("status.json");
+    until("the status on the machine says it", || {
+        cf_daemon::holds::read_status(&status)
+            .and_then(|s| s.github)
+            .is_some_and(|said| said.starts_with("installation 1: serving from a list read at "))
+    })
+    .await;
+
+    // Nothing is asked of GitHub's REST API until the reset, however many looks come.
+    rig.service.discover().await;
+    rig.service.look_at_queue().await;
+    assert_eq!(
+        rig.github.count(LISTING),
+        1 + 1,
+        "the first look's, and the one refused"
+    );
+    assert_eq!(rig.github.count("/repos/org/app/contents"), workflows);
+    assert_eq!(served_sets(&rig), before);
+
+    // After the reset the list is read again and nothing is said of a kept one.
+    rig.github.recover(LISTING);
+    rig.later(Duration::from_secs(120));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before);
+    assert_eq!(rig.service.discovery_error(), None);
+    until("the status no longer says it", || {
+        cf_daemon::holds::read_status(&status).is_some_and(|s| s.github.is_none())
+    })
+    .await;
+}
+
+/// A kept list is used up to 90 minutes after it was read, and not when older, nor when it says it was read after
+/// the Runner's now (a clock that went back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_list_stands_for_ninety_minutes_after_its_read_and_never_from_the_future() {
+    for (ago, serves, why) in [
+        (89 * 60, true, ""),
+        (91 * 60, false, "older than 90 minutes"),
+        (-120, false, "is from the future"),
+    ] {
+        let (rig, before) = started_again(rate_limited(Some(&reset_in(61))), |rig| read_ago(rig, ago)).await;
+        let error = rig.service.discovery_error().expect("said");
+        if serves {
+            assert_eq!(served_sets(&rig), before, "{ago}");
+            assert!(error.contains("serving from a list read at"), "{error}");
+        } else {
+            assert!(served_sets(&rig).is_empty(), "{ago}: {:?}", served_sets(&rig));
+            let asked = rig
+                .github
+                .requests()
+                .iter()
+                .filter(|l| l.line == "GET /repos/org/app")
+                .count();
+            assert_eq!(asked, 0, "{ago}: nothing asked");
+            assert!(
+                error.contains("installation 1: ") && error.contains("rate limit") && error.contains(why),
+                "{ago}: {error}"
+            );
+            assert!(!error.contains("serving from"), "{error}");
+        }
+    }
+}
+
+/// Only GitHub's rate limit lets a kept list stand in: a refusal of access, a token GitHub refuses, a list that is
+/// not there, a fault of GitHub's and no answer at all each leave the host as it was before kept lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_refused_for_anything_but_the_rate_limit_never_uses_the_kept_one() {
+    let cases: [(&str, ReplyOf); 5] = [
+        ("access", || {
+            Reply::status_json(403, &json!({"message": "Resource not accessible by integration"}))
+        }),
+        ("token", || {
+            Reply::status_json(401, &json!({"message": "Bad credentials"}))
+        }),
+        ("missing", || {
+            Reply::status_json(404, &json!({"message": "Not Found"}))
+        }),
+        ("fault", || Reply::text(502, "Bad gateway")),
+        ("network", || Reply::Drop),
+    ];
+    for (case, reply) in cases {
+        let (rig, _) = started_again(reply(), |_| {}).await;
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+        let error = rig.service.discovery_error().expect("said");
+        assert!(!error.contains("serving from"), "{case}: {error}");
+        assert_eq!(rig.service.next_retry(), None, "{case}");
+    }
+
+    // A refusal of access on the call that used the installation's last unit has `x-ratelimit-remaining: 0`, and is
+    // no rate limit all the same: the kept list does not stand in for it.
+    let access_on_the_last_unit =
+        Reply::status_json(403, &json!({"message": "Resource not accessible by integration"}))
+            .with_header("x-ratelimit-remaining", "0")
+            .with_header("x-ratelimit-reset", &reset_in(61));
+    let (rig, _) = started_again(access_on_the_last_unit, |_| {}).await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(!error.contains("serving from"), "{error}");
+}
+
+/// A kept list's age is measured on GitHub's clock, the `Date` of its rate-limit refusal, when it has one: a list
+/// written while this host's clock ran ahead looks fresher by this host's clock than it is, and one dated after
+/// GitHub's now is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_lists_age_is_measured_on_githubs_clock() {
+    let cases: [(&str, i64, i64, &str); 2] = [
+        // Read an hour ago by this host's clock, which is 35 minutes behind GitHub's: 95 minutes old.
+        ("this host behind", 60 * 60, 35 * 60, "older than 90 minutes"),
+        // Read a minute ago by this host's clock, which is 5 minutes ahead of GitHub's: after GitHub's now.
+        ("this host ahead", 60, -5 * 60, "is from the future"),
+    ];
+    for (case, ago, github_ahead, why) in cases {
+        let github_now = epoch(std::time::SystemTime::now()) + github_ahead;
+        let refusal = rate_limited(Some(&(github_now + 61).to_string()))
+            .with_header("date", &cf_fake_github::http_date(github_now));
+        let (rig, _) = started_again(refusal, |rig| read_ago(rig, ago)).await;
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains(why) && !error.contains("serving from"),
+            "{case}: {error}"
+        );
+    }
+}
+
+/// With no kept list, a Runner started again under a rate-limited list serves what it did before kept lists:
+/// nothing, and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_kept_list_a_rate_limited_start_serves_nothing_as_before() {
+    let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+        std::fs::remove_file(kept_file(rig)).expect("removed");
+    })
+    .await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("installation 1: ") && error.contains("rate limit exceeded"),
+        "{error}"
+    );
+    assert!(!error.contains("serving from"), "{error}");
+    assert!(retry_in(&rig).is_some(), "asked again at the reset");
+}
+
+/// A kept list is judged by the host's rules as a fresh one is, and serves only what GitHub's scale set service still
+/// has under this host's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_list_goes_through_the_hosts_rules_and_the_scale_sets_github_has() {
+    type Edit = fn(&mut cf_daemon::github_cache::KeptRepo);
+    let cases: [(&str, Edit); 3] = [
+        ("archived", |repo| repo.archived = true),
+        ("public and not in public_repos", |repo| repo.private = false),
+        ("disabled", |repo| repo.disabled = true),
+    ];
+    for (case, change) in cases {
+        let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+            edit_kept(rig, |file| {
+                change(&mut file.installations.get_mut(&1).expect("one").repositories[0]);
+            });
+        })
+        .await;
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+    }
+
+    // One in the list whose workflows ask for a scale set that GitHub's scale set service has under another host's
+    // name only: nothing is served or made for it, and its workflows are not read.
+    let extra = "org/extra";
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.github.add_repo(extra, true);
+    rig.github.set_workflow(extra, "ci.yml", WORKFLOW);
+    // Another host serves it, and its scale set stands at GitHub under that host's name: the console lists it to
+    // that host alone. And one under this host's name that it does not give these labels, as a Runner before it
+    // could have left: listed to this host, and still not its set for the repository.
+    let this_host = Client::new(
+        &rig.console.url(),
+        Secret::new(rig.token.expose().clone()),
+        http(),
+    );
+    let other_host = enrolled(&rig.console, "mac-c", http()).await;
+    for (machine, client, name) in [
+        ("mac-c", other_host, "mac-c--cf-2g"),
+        (MACHINE, this_host, "mac-b--cf-2g-00000000"),
+    ] {
+        let sets = ScaleSetClient::new(
+            app_on(
+                &rig.github,
+                &client,
+                machine,
+                http(),
+                rig.parts.clock.clone(),
+                Arc::new(Ticks(rig.parts.clock.clone())),
+            ),
+            client,
+            machine,
+            1,
+            extra,
+            &format!("https://github.com/{extra}"),
+            Duration::from_secs(5),
+        );
+        let labels = ["self-hosted".to_string(), "cf-2g".to_string()];
+        sets.ensure_scale_set(name, &labels).await.expect("a scale set");
+    }
+    assert_eq!(
+        rig.github
+            .scale_sets()
+            .iter()
+            .filter(|set| set.repo == extra)
+            .count(),
+        2
+    );
+    rig.restart_after(|rig| {
+        edit_kept(rig, |file| {
+            let repos = &mut file.installations.get_mut(&1).expect("one").repositories;
+            let mut kept = repos[0].clone();
+            kept.full_name = extra.into();
+            kept.html_url = format!("https://github.com/{extra}");
+            repos.push(kept);
+        });
+    })
+    .await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(61))));
+    let read = rig.github.count("GET /repos/org/extra/contents");
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before);
+    assert!(
+        rig.service.sets().iter().all(|set| set.repo != extra),
+        "{:?}",
+        served_sets(&rig)
+    );
+    assert_eq!(rig.github.count("GET /repos/org/extra/contents"), read);
+}
+
+/// A repository private when the list was kept and public now could run a stranger's pull request on this host:
+/// GitHub is asked with no token, and one it shows to anyone, or does not answer about, is not served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_private_in_the_kept_list_and_public_now_is_not_served() {
+    let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+        rig.github.set_private(REPO, false);
+    })
+    .await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+
+    let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+        rig.github
+            .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    })
+    .await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/app: not served until GitHub shows it is still private"),
+        "{error}"
+    );
+}
+
+/// The host's rules do not say all that hangs on a repository being private: a host that lists one in both
+/// `public_repos` and `docker_repos` gives its `cf-docker` jobs a Docker daemon only while it is private. Private in
+/// the kept list and public now, it is asked of GitHub all the same, and its `cf-docker` set is not served, so a
+/// fork's pull request gets no Docker daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_docker_set_of_a_repository_private_in_the_kept_list_and_public_now_is_not_served() {
+    let mut rig = Rig::new(3).await;
+    rig.stop_pump().await;
+    rig.github.set_workflow(
+        REPO,
+        "docker.yml",
+        "on: push\njobs:\n  image:\n    runs-on: [self-hosted, cf-2g, cf-docker]\n    steps: []\n",
+    );
+    let runner = || {
+        service_with(
+            &rig.github,
+            &rig.console,
+            &rig.parts,
+            &rig.machines,
+            &rig.token,
+            &rig.battery,
+            (
+                &rig.outbox,
+                None,
+                &rig.settings,
+                rig.folder.path(),
+                rig.update_limit,
+            ),
+            |config| {
+                config.policy.public_repos = vec![REPO.into()];
+                config.policy.docker_repos = vec![REPO.into()];
+            },
+        )
+    };
+    let first = runner();
+    first.discover().await;
+    assert!(serves_docker(&first), "{:?}", first.sets());
+    until("the cf-docker set at GitHub", || {
+        rig.github
+            .scale_sets()
+            .iter()
+            .any(|set| set.labels.iter().any(|label| label == "cf-docker"))
+    })
+    .await;
+    first.kill();
+
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(61))));
+    rig.github.set_private(REPO, false);
+    let again = runner();
+    again.discover().await;
+    assert!(!serves_docker(&again), "{:?}", again.sets());
+    let asked = rig
+        .github
+        .requests()
+        .iter()
+        .filter(|l| l.line == "GET /repos/org/app")
+        .count();
+    assert_eq!(asked, 1, "GitHub asked whether it is still private");
+    again.kill();
+}
+
+/// A repository served from the kept list that GitHub then shows public has its scale sets closed at that look. One
+/// GitHub gives no answer about keeps the sets it has, as GitHub last said it was private, and gets no new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_served_from_the_kept_list_that_turns_public_is_closed_at_once() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3600))));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    // Past the 30 minutes an answer stands, GitHub does not answer: what is served goes on.
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "kept while GitHub does not answer");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/app: not served until GitHub shows it is still private"),
+        "{error}"
+    );
+
+    // GitHub shows it public once the failed question's hold ended: its sets close in that look, long before the
+    // limit resets.
+    rig.github.recover("GET /repos/org/app");
+    rig.github.set_private(REPO, false);
+    rig.later(Duration::from_secs(5 * 60) + cf_daemon::RETRY_SPREAD + Duration::from_secs(1));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/app: private in the kept list and public now"),
+        "{error}"
+    );
+}
+
+/// A visibility question GitHub refused or failed is not asked again before its hold ends, so failures do not spend
+/// the address's 60 calls an hour at every look; the repository is not served meanwhile. The limit for calls with no
+/// token (a 403 naming it, or a 429) holds every question until it resets; any other failure holds that repository's
+/// for the wait GitHub named, else five minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_visibility_question_is_not_asked_again_before_its_hold_ends() {
+    let five_minutes = Duration::from_secs(5 * 60);
+    let cases: [(&str, ReplyOf, Option<Duration>, Duration, &str); 3] = [
+        (
+            "the limit, 403",
+            || {
+                Reply::status_json(
+                    403,
+                    &json!({"message": "API rate limit exceeded for 203.0.113.1."}),
+                )
+            },
+            None,
+            cf_daemon::RETRY_CEILING,
+            "GitHub's limit for calls with no token holds until ",
+        ),
+        (
+            "the limit, 429",
+            || {
+                Reply::status_json(429, &json!({"message": "Too many requests"}))
+                    .with_header("retry-after", "120")
+            },
+            Some(Duration::from_secs(100)),
+            Duration::from_secs(120),
+            "GitHub's limit for calls with no token holds until ",
+        ),
+        (
+            "a fault",
+            || Reply::text(502, "Bad gateway"),
+            Some(five_minutes - Duration::from_secs(20)),
+            five_minutes,
+            "GitHub did not answer the last question; asked again after ",
+        ),
+    ];
+    for (case, reply, before, hold, why) in cases {
+        let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), |rig| {
+            rig.github.fail_until_recovered("GET /repos/org/app", reply());
+        })
+        .await;
+        let asks = |rig: &Rig| {
+            rig.github
+                .requests()
+                .iter()
+                .filter(|l| l.line == "GET /repos/org/app")
+                .count()
+        };
+        assert_eq!(asks(&rig), 1, "{case}");
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+        for _ in 0..3 {
+            rig.service.discover().await;
+        }
+        if let Some(before) = before {
+            rig.later(before);
+            rig.service.discover().await;
+        }
+        assert_eq!(asks(&rig), 1, "{case}: held back");
+        let error = rig.service.discovery_error().expect("said");
+        assert!(
+            error.contains(&format!(
+                "org/app: not served until GitHub shows it is still private ({why}"
+            )),
+            "{case}: {error}"
+        );
+
+        rig.github.recover("GET /repos/org/app");
+        rig.later(hold + cf_daemon::RETRY_SPREAD + Duration::from_secs(1));
+        rig.service.discover().await;
+        assert_eq!(asks(&rig), 2, "{case}: asked again once its hold ended");
+    }
+}
+
+/// However many private repositories a kept list holds, one look asks the visibility of ten at most, those GitHub
+/// answered longest ago (or never) first, so the questions go round all of them over the looks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_look_asks_the_visibility_of_ten_repositories_at_most_and_goes_round_them_all() {
+    let (rig, _) = started_again(rate_limited(Some(&reset_in(3 * 3600))), |rig| {
+        edit_kept(rig, |file| {
+            let repos = &mut file.installations.get_mut(&1).expect("one").repositories;
+            let first = repos[0].clone();
+            for at in 0..40 {
+                let mut more = first.clone();
+                more.full_name = format!("org/r{at:02}");
+                more.html_url = format!("https://github.com/org/r{at:02}");
+                repos.push(more);
+            }
+        });
+    })
+    .await;
+    let asked = |rig: &Rig| -> Vec<String> {
+        rig.github
+            .requests()
+            .iter()
+            .filter(|l| l.line.starts_with("GET /repos/org/") && l.line.matches('/').count() == 3)
+            .map(|l| l.line.clone())
+            .collect()
+    };
+    let first = asked(&rig);
+    assert_eq!(first.len(), 10);
+    // Every answer is past its 30 minutes: those never asked go before those asked at the first look.
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    let second = asked(&rig)[10..].to_vec();
+    assert_eq!(second.len(), 10, "{second:?}");
+    assert!(
+        second.iter().all(|line| !first.contains(line)),
+        "{first:?} then {second:?}"
+    );
+}
+
+/// A set served from a kept list is closed once the list is older than 90 minutes (by GitHub's clock) and GitHub
+/// has not said within 30 minutes that its repository is still private: the job already running on it ends as
+/// any job does and reaches the console. Once the list is read again, the repository is served again in that look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_served_from_a_kept_list_closes_once_its_last_confirmation_is_older_than_ninety_minutes() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    // A job runs on it while the Runner starts again.
+    let busy = rig.job_running().await;
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    // GitHub no longer answers the question with no token.
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(89 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "89 minutes after the list was read");
+
+    rig.later(Duration::from_secs(2 * 60));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("org/app: its scale sets are closed: its last confirmation, the list read at ")
+            && error.contains(" is older than 90 minutes; GitHub's limit resets at "),
+        "{error}"
+    );
+
+    // The job that was running goes on, and ends as a job whose set is gone does: its machine ends, its end
+    // reaches the console (as `finished`: the closed set no longer hears GitHub's result) and nothing is left.
+    assert!(rig.standing().contains(&busy), "{:?}", rig.standing());
+    rig.finish(&busy, "succeeded");
+    until("the job's end at the console", || {
+        rig.events()
+            .iter()
+            .any(|(id, _)| *id == format!("{busy}/completed"))
+    })
+    .await;
+    assert_eq!(
+        rig.events(),
+        [
+            (format!("{busy}/started"), Value::Null),
+            (format!("{busy}/completed"), json!("finished"))
+        ]
+    );
+    rig.nothing_left().await;
+
+    // The list is read again: served again in that look.
+    rig.github.recover(LISTING);
+    rig.github.recover("GET /repos/org/app");
+    rig.later(cf_daemon::RETRY_CEILING + cf_daemon::RETRY_SPREAD + Duration::from_secs(1));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served again once the list is read");
+}
+
+/// Past 90 minutes, a "still private" answer from GitHub in the last 30 minutes keeps the set served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_still_private_answer_keeps_a_set_past_ninety_minutes() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    rig.service.discover().await;
+    // Asked again once its first answer is past 30 minutes: a 404, still private, 81 minutes after the read.
+    rig.later(Duration::from_secs(81 * 60));
+    rig.service.discover().await;
+    // Then GitHub stops answering: the answer of 10 minutes ago stands.
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(10 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "91 minutes, answered 10 minutes ago");
+    let error = rig.service.discovery_error().expect("said");
+    assert!(
+        error.contains("older than 90 minutes, so it starts nothing"),
+        "{error}"
+    );
+}
+
+/// Two installations refused for the rate limit, one whose kept list is fresh and one whose list is past 90 minutes
+/// with no answer from GitHub: only the second's sets close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_sets_of_the_installation_whose_list_is_past_ninety_minutes_close() {
+    let mut rig = Rig::lasting(3).await;
+    rig.github.add_repo(SECOND, true);
+    rig.github.set_workflow(SECOND, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    until("both scale sets' sessions", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 2
+    })
+    .await;
+    rig.restart_after(|rig| {
+        rig.console.set_installations(&[(1, "org"), (2, "org")]);
+        let hour_ago = epoch(rig.clock.now()) - 60 * 60;
+        edit_kept(rig, |file| {
+            let first = file.installations.get_mut(&1).expect("one");
+            let at = first
+                .repositories
+                .iter()
+                .position(|repo| repo.full_name == SECOND)
+                .expect("the second");
+            let second = first.repositories.remove(at);
+            let mut list = first.clone();
+            list.repositories = vec![second];
+            list.read_at = hour_ago;
+            file.installations.insert(2, list);
+        });
+    })
+    .await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    rig.service.discover().await;
+    let repos = |rig: &Rig| -> BTreeSet<String> { rig.service.sets().into_iter().map(|s| s.repo).collect() };
+    assert_eq!(
+        repos(&rig),
+        BTreeSet::from([REPO.to_string(), SECOND.to_string()])
+    );
+
+    rig.github
+        .fail_until_recovered("GET /repos/org/second", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert_eq!(repos(&rig), BTreeSet::from([REPO.to_string()]));
+}
+
+/// A host serving from its kept list, then GitHub answering the installation's list with anything but the rate
+/// limit (a fault, no answer at all): the 90-minute bound still holds. Nothing closes before it; past it, with no
+/// answer about the repository, its set closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_kept_from_the_list_closes_past_ninety_minutes_whatever_github_answers_for_the_list() {
+    let cases: [(&str, ReplyOf); 2] = [
+        ("a fault", || Reply::text(502, "Bad gateway")),
+        ("no answer", || Reply::Hang),
+    ];
+    for (case, reply) in cases {
+        let mut rig = Rig::lasting(2).await;
+        rig.service.discover().await;
+        until("the scale set's session", || {
+            rig.github.scale_sets().iter().any(|s| s.has_session)
+        })
+        .await;
+        let before = served_sets(&rig);
+        rig.restart().await;
+        rig.github
+            .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+        rig.service.discover().await;
+        assert_eq!(served_sets(&rig), before, "{case}: served from the kept list");
+
+        rig.github.recover(LISTING);
+        rig.github.fail_until_recovered(LISTING, reply());
+        rig.github
+            .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+        rig.later(Duration::from_secs(89 * 60));
+        rig.service.discover().await;
+        assert_eq!(served_sets(&rig), before, "{case}: 89 minutes");
+        rig.later(Duration::from_secs(2 * 60));
+        rig.service.discover().await;
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+    }
+}
+
+/// GitHub's clock `skew` seconds ahead of this host's (negative: behind), as time passes on both.
+fn github_ahead(rig: &Rig, skew: i64) {
+    let host_ahead = epoch(rig.clock.now()) - epoch(std::time::SystemTime::now());
+    rig.github.set_clock_offset(host_ahead + skew);
+}
+
+/// The list refused for GitHub's rate limit, with GitHub's `Date` at `github_now` and its reset 3 hours on.
+fn rate_limited_at(github_now: i64) -> Reply {
+    rate_limited(Some(&(github_now + 3 * 3600).to_string()))
+        .with_header("date", &cf_fake_github::http_date(github_now))
+}
+
+/// A host whose clock is not GitHub's adopts a kept list on a dated refusal, then the list's calls fail with no
+/// `Date` at all: the list's age goes on by GitHub's clock, through the offset of the last answer that had one. Its
+/// set closes past 90 minutes by GitHub's clock, neither never (a host behind GitHub's) nor early (one ahead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_with_no_date_ages_the_kept_list_by_githubs_last_clock() {
+    for skew in [2 * 3600, 10 * 60, -2 * 3600] {
+        let mut rig = Rig::lasting(2).await;
+        github_ahead(&rig, skew);
+        rig.service.discover().await;
+        until("the scale set's session", || {
+            rig.github.scale_sets().iter().any(|s| s.has_session)
+        })
+        .await;
+        let before = served_sets(&rig);
+        rig.restart().await;
+        github_ahead(&rig, skew);
+        rig.github
+            .fail_until_recovered(LISTING, rate_limited_at(epoch(rig.clock.now()) + skew));
+        rig.service.discover().await;
+        assert_eq!(served_sets(&rig), before, "{skew}: served from the kept list");
+
+        rig.github.recover(LISTING);
+        rig.github.fail_until_recovered(LISTING, Reply::Drop);
+        rig.github
+            .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+        rig.later(Duration::from_secs(89 * 60));
+        github_ahead(&rig, skew);
+        rig.service.discover().await;
+        assert_eq!(served_sets(&rig), before, "{skew}: 89 minutes by GitHub's clock");
+        rig.later(Duration::from_secs(2 * 60));
+        github_ahead(&rig, skew);
+        rig.service.discover().await;
+        assert!(served_sets(&rig).is_empty(), "{skew}: {:?}", served_sets(&rig));
+    }
+}
+
+/// Once a set was served from the kept list, a refusal whose `Date` puts the list in the future (GitHub's clock, or
+/// this host's, moved back) does not make its age unknown: the list counts as past it, and the set closes with no
+/// answer about its repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_list_dated_in_the_future_after_it_served_closes_its_sets() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    let read = epoch(rig.clock.now());
+    // A reset a minute on, so the next look asks again.
+    rig.github.fail_until_recovered(
+        LISTING,
+        rate_limited(Some(&(read + 120).to_string()))
+            .with_header("date", &cf_fake_github::http_date(read + 60)),
+    );
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    rig.github.recover(LISTING);
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited_at(read - 10 * 60));
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    // Past the answer GitHub gave at the adoption.
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(error.contains("is dated after GitHub's now"), "{error}");
+}
+
+/// The App's installations refused (the console cannot be reached) while a set is served from the kept list: it
+/// stays under 90 minutes, and closes past them with no answer about its repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_apps_installations_refused_past_ninety_minutes_close_a_set_kept_from_the_list() {
+    // Tokens of an hour, so the installations are asked of the console again by then.
+    let mut rig = Rig::new(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.console.down(true);
+    rig.later(Duration::from_secs(89 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "89 minutes");
+    rig.later(Duration::from_secs(2 * 60));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(error.contains("org/app: its scale sets are closed: "), "{error}");
+}
+
+/// A set served from a list read in this run of the host keeps #119's rule: refusals of the list past 90 minutes
+/// and no answer about its repository do not close it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_from_a_list_read_in_this_run_is_not_closed_by_the_kept_lists_bound() {
+    let rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.github
+        .fail_until_recovered(LISTING, Reply::text(502, "Bad gateway"));
+    rig.github
+        .fail_until_recovered("GET /repos/org/app", Reply::text(502, "Bad gateway"));
+    rig.later(Duration::from_secs(91 * 60));
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before);
+}
+
+/// Past 90 minutes the bound on questions a look never keeps a set from closing: twelve repositories whose
+/// questions fail take every question of each look before it, and its set closes once GitHub's last answer about
+/// it is 30 minutes and one look old. With GitHub answering, it is asked in its turn and stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_the_question_bound_never_reaches_closes_within_the_bound() {
+    for answers in [true, false] {
+        let mut rig = Rig::lasting(2).await;
+        rig.service.discover().await;
+        until("the scale set's session", || {
+            rig.github.scale_sets().iter().any(|s| s.has_session)
+        })
+        .await;
+        let before = served_sets(&rig);
+        rig.restart_after(|rig| {
+            // The installation of org/app is looked at first at the start, and last after it.
+            rig.console.set_installations(&[(2, "org"), (1, "org")]);
+            let hour_ago = epoch(rig.clock.now()) - 60 * 60;
+            edit_kept(rig, |file| {
+                let first = file.installations.get_mut(&1).expect("one");
+                let mut second = first.clone();
+                second.read_at = hour_ago;
+                let template = first.repositories[0].clone();
+                first.repositories = (0..12)
+                    .map(|at| {
+                        let mut more = template.clone();
+                        more.full_name = format!("org/r{at:02}");
+                        more.html_url = format!("https://github.com/org/r{at:02}");
+                        more
+                    })
+                    .collect();
+                file.installations.insert(2, second);
+            });
+        })
+        .await;
+        rig.github
+            .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+        if !answers {
+            rig.github
+                .fail_until_recovered("GET /repos/org/r", Reply::text(502, "Bad gateway"));
+        }
+        rig.service.discover().await;
+        assert_eq!(served_sets(&rig), before, "{answers}: served from the kept list");
+        rig.console.set_installations(&[(1, "org"), (2, "org")]);
+        // Looks every five and a half minutes, past every failed question's hold: 38.5 minutes after the answer.
+        for _ in 0..7 {
+            rig.later(Duration::from_secs(5 * 60 + 31));
+            rig.service.discover().await;
+        }
+        if answers {
+            assert_eq!(served_sets(&rig), before, "answered in its turn");
+        } else {
+            assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+            let error = rig.service.discovery_error().expect("said");
+            assert!(error.contains("org/app: its scale sets are closed: "), "{error}");
+        }
+    }
+}
+
+/// A repository public in the kept list, which the host serves for `public_repos`, and that GitHub answers 404 for
+/// past 90 minutes (private now, or gone) is no longer what the list says: its set closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_public_in_the_kept_list_that_github_no_longer_shows_closes_past_ninety_minutes() {
+    let mut rig = Rig::lasting(3).await;
+    rig.stop_pump().await;
+    let runner = || {
+        service_with(
+            &rig.github,
+            &rig.console,
+            &rig.parts,
+            &rig.machines,
+            &rig.token,
+            &rig.battery,
+            (
+                &rig.outbox,
+                None,
+                &rig.settings,
+                rig.folder.path(),
+                rig.update_limit,
+            ),
+            |config| config.policy.public_repos = vec![REPO.into()],
+        )
+    };
+    rig.github.set_private(REPO, false);
+    let first = runner();
+    first.discover().await;
+    until("the scale set at GitHub", || !rig.github.scale_sets().is_empty()).await;
+    let before: Vec<String> = first.sets().into_iter().map(|s| s.name).collect();
+    first.kill();
+
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(3 * 3600))));
+    let again = runner();
+    again.discover().await;
+    let served =
+        |service: &TestService| -> Vec<String> { service.sets().into_iter().map(|s| s.name).collect() };
+    assert_eq!(served(&again), before, "public, in public_repos: served");
+    rig.github.set_private(REPO, true);
+    rig.later(Duration::from_secs(91 * 60));
+    again.discover().await;
+    assert!(served(&again).is_empty(), "{:?}", served(&again));
+    again.kill();
+}
+
+/// A repository of the first installation's kept list that is public now has its sets closed at that look, though
+/// a later installation's list is refused too, which keeps every repository with a set being served unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_public_now_is_closed_when_a_later_installation_is_refused_too() {
+    let mut rig = Rig::lasting(2).await;
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let before = served_sets(&rig);
+    rig.restart().await;
+    let limited = || rate_limited(Some(&reset_in(3600)));
+    rig.console.set_installations(&[(1, "org"), (2, "org")]);
+    rig.github.fail_until_recovered(LISTING, limited());
+    rig.service.discover().await;
+    assert_eq!(served_sets(&rig), before, "served from the kept list");
+
+    rig.github.set_private(REPO, false);
+    rig.later(Duration::from_secs(31 * 60));
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+}
+
+/// The list is kept as read at GitHub's clock, the `Date` of its answer, so both ends of its age are GitHub's: one
+/// read while this host's clock ran half an hour ahead is not taken for fresher than it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_list_is_dated_by_githubs_clock_when_it_is_read() {
+    let mut rig = Rig::lasting(2).await;
+    rig.github.set_clock_offset(-30 * 60);
+    rig.service.discover().await;
+    until("the scale set's session", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    rig.restart().await;
+    // 65 minutes later by this host's clock, 95 by GitHub's since the read.
+    let github_now = epoch(std::time::SystemTime::now()) + 65 * 60;
+    rig.github.fail_until_recovered(
+        LISTING,
+        rate_limited(Some(&(github_now + 61).to_string()))
+            .with_header("date", &cf_fake_github::http_date(github_now)),
+    );
+    rig.service.discover().await;
+    assert!(served_sets(&rig).is_empty(), "{:?}", served_sets(&rig));
+    let error = rig.service.discovery_error().expect("said");
+    assert!(error.contains("older than 90 minutes"), "{error}");
+}
+
+/// A kept list that is not this user's alone, of another installation, or no file of this Runner's is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_list_that_cannot_be_trusted_is_not_used() {
+    let cases: [(&str, RigEdit); 3] = [
+        ("others may read it", |rig| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(kept_file(rig), std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        }),
+        ("another installation", |rig| {
+            edit_kept(rig, |file| {
+                let list = file.installations.remove(&1).expect("one");
+                file.installations.insert(2, list);
+            });
+        }),
+        ("not JSON", |rig| {
+            cf_secret::replace_private(&kept_file(rig), b"{\"version\": 1, \"api\"").expect("written");
+        }),
+    ];
+    for (case, edit) in cases {
+        let (rig, _) = started_again(rate_limited(Some(&reset_in(61))), edit).await;
+        assert!(served_sets(&rig).is_empty(), "{case}: {:?}", served_sets(&rig));
+    }
+}
+
+/// Once the limit reset, the list GitHub gives replaces the kept one: a repository taken out of the installation
+/// meanwhile stops being served and its scale set goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_reset_a_repository_taken_out_meanwhile_stops_being_served() {
+    let mut rig = Rig::new(3).await;
+    rig.github.add_repo("org/gone", true);
+    rig.github.set_workflow("org/gone", "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    until("both scale sets", || repos_with_sets(&rig).len() == 2).await;
+    rig.restart().await;
+    rig.github.remove_repo("org/gone");
+    rig.github
+        .fail_until_recovered(LISTING, rate_limited(Some(&reset_in(61))));
+    rig.service.discover().await;
+    assert_eq!(rig.service.sets().len(), 2, "both, from the kept list");
+
+    rig.github.recover(LISTING);
+    rig.later(Duration::from_secs(120));
+    rig.service.discover().await;
+    let served: Vec<String> = rig.service.sets().into_iter().map(|s| s.repo).collect();
+    assert_eq!(served, [REPO]);
+    until("its scale set deleted", || {
+        repos_with_sets(&rig) == BTreeSet::from([REPO.to_string()])
+    })
+    .await;
+    let kept = std::fs::read_to_string(kept_file(&rig)).expect("kept");
+    assert!(!kept.contains("org/gone"), "{kept}");
 }
 
 /// Variables GitHub refused for its rate limit are no missing permission: the repository keeps the scale sets its
@@ -6543,7 +7686,7 @@ struct Holding {
     taken: Arc<AtomicUsize>,
 }
 
-fn holding(rig: &Rig, fails: Option<&'static str>) -> Holding {
+fn holding(rig: &Rig, fails: Option<&'static str>, console_http: Http) -> Holding {
     let file = rig.folder.path().join("app").join("app.pem");
     std::fs::create_dir_all(file.parent().expect("a folder")).expect("the App's folder");
     std::fs::write(&file, "a key file").expect("the key file");
@@ -6570,7 +7713,7 @@ fn holding(rig: &Rig, fails: Option<&'static str>) -> Holding {
         client: Client::new(
             &rig.console.url(),
             Secret::new(rig.token.expose().clone()),
-            Http::new(Duration::from_millis(300), fast()),
+            console_http,
         ),
         outbox: rig.outbox.clone(),
     });
@@ -6610,7 +7753,7 @@ fn answered_scaleset_calls(console: &FakeConsole, machine: &str) -> usize {
 async fn a_host_that_holds_the_key_takes_it_out_once_the_consoles_scale_set_calls_answered_it() {
     let mut rig = Rig::new(2).await;
     rig.stop_pump().await;
-    let held = holding(&rig, None);
+    let held = holding(&rig, None, http());
     assert_eq!(held.service.key_kept().as_deref(), Some(KEY_NOT_ASKED));
     held.service.report().await;
     let status = last_status(&rig.console);
@@ -6678,7 +7821,7 @@ async fn a_host_whose_console_does_not_answer_its_scale_set_calls_keeps_the_key_
             Some(answer) => rig.console.scaleset_answer(Some(answer)),
             None => assert!(rig.console.set_broker(MACHINE, false)),
         }
-        let held = holding(&rig, None);
+        let held = holding(&rig, None, Http::new(Duration::from_millis(300), fast()));
         rig.service = Arc::new(held.service);
         rig.pump();
         rig.service.discover().await;
@@ -6722,7 +7865,7 @@ async fn a_host_whose_console_does_not_answer_its_scale_set_calls_keeps_the_key_
 async fn a_key_that_cannot_be_taken_out_stays_and_the_report_says_why() {
     let mut rig = Rig::new(2).await;
     rig.stop_pump().await;
-    let held = holding(&rig, Some("the settings file is read-only"));
+    let held = holding(&rig, Some("the settings file is read-only"), http());
     held.service.discover().await;
     assert_eq!(held.taken.load(Ordering::SeqCst), 1);
     assert!(held.file.exists());
@@ -6757,7 +7900,8 @@ async fn the_key_is_taken_out_once_the_console_answered_about_any_repository_the
         rig.stop_pump().await;
         rig.github.add_repo(OTHER, true);
         rig.github.set_workflow(OTHER, "ci.yml", WORKFLOW);
-        let held = holding(&rig, None);
+        // Count repository choices, not transport retries after a slow reply on a loaded host.
+        let held = holding(&rig, None, http().without_retries());
         rig.console.answer_next(first);
         held.service.discover().await;
         let asked: Vec<(String, u16)> = rig
@@ -10358,6 +11502,431 @@ async fn a_paused_host_drops_the_queued_sets_of_a_repository_it_no_longer_serves
         rig.service.sets().is_empty()
     })
     .await;
+}
+
+// ---- the sessions a stop ends, and those a start finds ----
+
+/// A host serving two repositories, each with its scale set and its session, the pump stopped.
+async fn two_sessions() -> Rig {
+    const OTHER: &str = "org/other";
+    let mut rig = Rig::new(3).await;
+    rig.github.add_repo(OTHER, true);
+    rig.github.set_workflow(OTHER, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    until("a session for each repository's scale set", || {
+        let sets = rig.github.scale_sets();
+        sets.len() == 2
+            && sets
+                .iter()
+                .all(|s| s.has_session && recorded_session(&rig, &s.name).is_some())
+    })
+    .await;
+    rig.stop_pump().await;
+    rig
+}
+
+/// A stop leaves no session open at GitHub, and ends them all at once: GitHub taking 3 s for each delete does not
+/// make two of them take 6.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_leaves_no_session_open_and_ends_them_all_at_once() {
+    let rig = two_sessions().await;
+    rig.github.delay(
+        "DELETE /svc/_apis/runtime/runnerscalesets/",
+        Duration::from_secs(3),
+        2,
+    );
+    let began = std::time::Instant::now();
+    rig.service.shutdown().await;
+    let took = began.elapsed();
+    assert!(
+        rig.github.scale_sets().iter().all(|s| !s.has_session),
+        "a session stayed open: {:?}",
+        rig.github.scale_sets()
+    );
+    assert!(took < Duration::from_millis(5500), "the stop took {took:?}");
+}
+
+/// The record of the open session of the scale set `name`, as the Runner left it on disk: none when there is none.
+fn recorded(rig: &Rig, name: &str) -> Option<Value> {
+    let path = cf_daemon::sessions::sessions_dir(rig.folder.path()).join(format!("{name}.json"));
+    let bytes = std::fs::read(path).ok()?;
+    Some(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// The id of the session GitHub has open for the scale set `set`, if any, as the Runner recorded it.
+fn recorded_session(rig: &Rig, name: &str) -> Option<String> {
+    recorded(rig, name).and_then(|record| record["sessionId"].as_str().map(str::to_string))
+}
+
+/// Requests to end a session of the scale set `set` that reached GitHub.
+fn session_deletes(rig: &Rig, set: i64) -> Vec<String> {
+    let prefix = format!("DELETE /svc/_apis/runtime/runnerscalesets/{set}/sessions/");
+    rig.github
+        .requests()
+        .into_iter()
+        .filter(|r| r.line.starts_with(&prefix))
+        .map(|r| r.line)
+        .collect()
+}
+
+/// Whatever GitHub answers a stop's deletes, the stop ends within its bound and in order, and a session GitHub did not
+/// end stays recorded for the Runner that starts next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_within_its_bound_whatever_github_answers() {
+    // Each row: what GitHub does with the delete, whether the session is gone after the stop.
+    type Fault = Box<dyn Fn(&FakeGithub, i64)>;
+    let rows: Vec<(&str, Fault, bool)> = vec![
+        ("answers at once", Box::new(|_, _| {}), true),
+        (
+            "answers slowly",
+            Box::new(|github, _| {
+                github.delay(
+                    "DELETE /svc/_apis/runtime/runnerscalesets/",
+                    Duration::from_secs(3),
+                    1,
+                );
+            }),
+            true,
+        ),
+        (
+            "had it no more (404)",
+            Box::new(|github, set| github.lose_session(set)),
+            true,
+        ),
+        (
+            "fails (500)",
+            Box::new(|github, _| {
+                github.fail_until_recovered(
+                    "DELETE /svc/_apis/runtime/runnerscalesets/",
+                    Reply::text(500, "broken"),
+                );
+            }),
+            false,
+        ),
+        (
+            "never answers",
+            Box::new(|github, _| {
+                github.delay(
+                    "DELETE /svc/_apis/runtime/runnerscalesets/",
+                    Duration::from_secs(60),
+                    1,
+                );
+            }),
+            false,
+        ),
+    ];
+    for (what, fault, ended) in rows {
+        let rig = Rig::with_session().await;
+        let set = rig.github.scale_sets()[0].clone();
+        let session = recorded_session(&rig, &set.name).expect("the open session is recorded");
+        fault(&rig.github, set.id);
+        let reports = rig.console.reports().len();
+        let began = std::time::Instant::now();
+        rig.service.shutdown().await;
+        let took = began.elapsed();
+        assert!(
+            took < cf_daemon::SESSIONS_END_WITHIN + Duration::from_millis(1500),
+            "{what}: the stop took {took:?}"
+        );
+        assert!(
+            rig.console.reports().len() > reports,
+            "{what}: the last report was sent"
+        );
+        let last = rig.console.reports().last().cloned().expect("a last report");
+        assert_eq!(last["status"]["reason"], json!("draining"), "{what}");
+        // One delete, not one from the listener and one from the stop; a 500 is tried again as every call is.
+        if what != "fails (500)" {
+            assert_eq!(session_deletes(&rig, set.id).len(), 1, "{what}");
+        }
+        if ended {
+            assert!(!rig.github.scale_sets()[0].has_session, "{what}");
+            assert_eq!(
+                recorded(&rig, &set.name),
+                None,
+                "{what}: the record went with the session"
+            );
+        } else {
+            assert_eq!(
+                recorded_session(&rig, &set.name),
+                Some(session),
+                "{what}: the record stays for the Runner that starts next"
+            );
+        }
+        rig.github.recover("DELETE /svc/_apis/runtime/runnerscalesets/");
+    }
+}
+
+/// A session that opens while the stop is under way is ended too: the listener asked for it just before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_opened_a_moment_before_the_stop_is_ended_too() {
+    let mut rig = Rig::new(2).await;
+    rig.console.slow_next("session/open", Duration::from_millis(500));
+    rig.service.discover().await;
+    until("the listener's open waits at the console", || {
+        rig.console.slowed() == 1
+    })
+    .await;
+    rig.stop_pump().await;
+    rig.service.shutdown().await;
+    until("the opened session is ended", || {
+        rig.github.scale_sets().iter().all(|s| !s.has_session)
+    })
+    .await;
+    let set = rig.github.scale_sets()[0].clone();
+    assert_eq!(session_opens(&rig), [1], "it did open");
+    assert_eq!(recorded(&rig, &set.name), None);
+}
+
+/// A stop while the listener waits in GitHub's long poll does not wait for the poll to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_the_long_poll_ends_the_session_at_once() {
+    let rig = Rig::with_session().await;
+    rig.github.set_poll_timeout(Duration::from_secs(60));
+    let polls = rig.github.count("/messages");
+    until("a long poll waits", || rig.github.count("/messages") > polls).await;
+    let began = std::time::Instant::now();
+    rig.service.shutdown().await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(2), "the stop took {took:?}");
+    assert!(!rig.github.scale_sets()[0].has_session);
+}
+
+/// One scale set whose session GitHub will not end does not keep the other's from ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_scale_sets_whose_one_delete_fails_still_end_the_other() {
+    let rig = two_sessions().await;
+    let sets = rig.github.scale_sets();
+    let (broken, fine) = (&sets[0], &sets[1]);
+    rig.github.fail_until_recovered(
+        &format!(
+            "DELETE /svc/_apis/runtime/runnerscalesets/{}/sessions/",
+            broken.id
+        ),
+        Reply::text(500, "broken"),
+    );
+    rig.service.shutdown().await;
+    let after = rig.github.scale_sets();
+    let has = |id: i64| after.iter().find(|s| s.id == id).expect("set").has_session;
+    assert!(!has(fine.id), "the other is ended");
+    assert!(has(broken.id), "GitHub kept this one");
+    assert_eq!(recorded(&rig, &fine.name), None);
+    assert!(
+        recorded_session(&rig, &broken.name).is_some(),
+        "recorded for the next start"
+    );
+}
+
+/// A Runner that died with its session open (power lost, killed, its stop ran out of time): the next one ends that
+/// session first, then opens its own at once, without waiting for GitHub to drop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_ends_the_session_a_runner_before_left_open_and_opens_its_own() {
+    let mut rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    let old = recorded_session(&rig, &set.name).expect("recorded");
+    rig.restart().await;
+    rig.service.discover().await;
+    until("a session of the new Runner's own", || {
+        recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+            && rig.github.scale_sets()[0].has_session
+    })
+    .await;
+    assert_eq!(
+        session_deletes(&rig, set.id),
+        [format!(
+            "DELETE /svc/_apis/runtime/runnerscalesets/{}/sessions/{old}",
+            set.id
+        )]
+    );
+    assert_eq!(session_opens(&rig), [2], "no open was refused");
+    assert_eq!(rig.service.sets()[0].error, None);
+}
+
+/// A Runner that died once GitHub had ended its session but before the record went: the next one's delete finds
+/// nothing (404), which is fine, and the record goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_recorded_session_github_has_no_more_forgets_it_and_opens_its_own() {
+    let mut rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    let record = recorded(&rig, &set.name).expect("recorded");
+    let old = recorded_session(&rig, &set.name).expect("recorded");
+    rig.service.shutdown().await;
+    assert!(!rig.github.scale_sets()[0].has_session);
+    rig.restart_after(|rig| {
+        let dir = cf_daemon::sessions::sessions_dir(rig.folder.path());
+        std::fs::write(dir.join(format!("{}.json", set.name)), record.to_string()).expect("the record back");
+    })
+    .await;
+    rig.service.discover().await;
+    until("a session of the new Runner's own", || {
+        recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+    })
+    .await;
+    assert_eq!(
+        session_deletes(&rig, set.id).len(),
+        2,
+        "the stop's, then the start's that found nothing"
+    );
+    assert_eq!(rig.service.sets()[0].error, None);
+}
+
+/// A recorded session the start cannot end does not keep the start from going on: the open is tried as before, and
+/// what the console's page says names both why the open waits and why the end failed. A failure that passes is
+/// tried again within the start's bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_session_the_start_cannot_end_does_not_keep_it_from_going_on() {
+    // Each row: GitHub's answer to the delete, how many times, whether the session ends at the start.
+    let rows: Vec<(&str, u16, usize, bool)> = vec![
+        ("refused (401)", 401, usize::MAX, false),
+        ("refused (403)", 403, usize::MAX, false),
+        ("failing (500)", 500, usize::MAX, false),
+        ("failing once (500), then ended", 500, 1, true),
+    ];
+    for (what, status, times, ends) in rows {
+        let mut rig = Rig::with_session().await;
+        let set = rig.github.scale_sets()[0].clone();
+        let old = recorded_session(&rig, &set.name).expect("recorded");
+        let matcher = format!(
+            "DELETE /svc/_apis/runtime/runnerscalesets/{}/sessions/{old}",
+            set.id
+        );
+        rig.restart_after(|rig| rig.github.fail(&matcher, Reply::text(status, "no"), times))
+            .await;
+        rig.service.discover().await;
+        if ends {
+            until("a session of the new Runner's own", || {
+                recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+            })
+            .await;
+            assert_eq!(rig.service.sets()[0].error, None, "{what}");
+            continue;
+        }
+        until("the page says why the listener waits", || {
+            rig.service.sets()[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still open") && error.contains("could not be ended"))
+        })
+        .await;
+        let error = rig.service.sets()[0].error.clone().expect("error");
+        assert!(error.contains("waited "), "{what}: {error}");
+        // Once GitHub drops the old session, the listener's next try opens a session as before.
+        rig.github.recover(&matcher);
+        rig.github.lose_session(set.id);
+        until("a session of the new Runner's own", || {
+            recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+                && rig.github.scale_sets()[0].has_session
+        })
+        .await;
+        assert_eq!(rig.service.sets()[0].error, None, "{what}");
+    }
+}
+
+/// A record that is no record (cut short, empty, not JSON, of a newer shape) is passed over and left as it is, and the
+/// start goes on as a Runner that found none: it waits for GitHub to drop the old session, then opens its own, whose
+/// record replaces the damaged one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_is_no_record_is_passed_over_and_never_keeps_the_runner_from_starting() {
+    type Damage = Box<dyn Fn(&str) -> Vec<u8>>;
+    let rows: Vec<(&str, Damage)> = vec![
+        ("empty", Box::new(|_| vec![])),
+        (
+            "cut short",
+            Box::new(|whole| whole.as_bytes()[..whole.len() / 2].to_vec()),
+        ),
+        ("not JSON", Box::new(|_| b"\xff\xfe garbage".to_vec())),
+        (
+            "of a newer shape",
+            Box::new(|whole| whole.replace("\"shape\":1", "\"shape\":2").into_bytes()),
+        ),
+    ];
+    for (what, bad) in rows {
+        let mut rig = Rig::with_session().await;
+        let set = rig.github.scale_sets()[0].clone();
+        let old = recorded_session(&rig, &set.name).expect("recorded");
+        let path = cf_daemon::sessions::sessions_dir(rig.folder.path()).join(format!("{}.json", set.name));
+        let damaged = bad(&std::fs::read_to_string(&path).expect("record"));
+        rig.restart_after(|_| std::fs::write(&path, &damaged).expect("damaged"))
+            .await;
+        rig.service.discover().await;
+        until("the page says a session of before is still open", || {
+            rig.service.sets()[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still open"))
+        })
+        .await;
+        assert!(
+            session_deletes(&rig, set.id).is_empty(),
+            "{what}: nothing named a session to end"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("kept"),
+            damaged,
+            "{what}: left as it is for a build that can read it"
+        );
+        rig.github.lose_session(set.id);
+        until("a session of the new Runner's own", || {
+            recorded_session(&rig, &set.name).is_some_and(|now| now != old)
+        })
+        .await;
+    }
+}
+
+/// A Runner that died after GitHub opened its session but before it recorded it leaves nothing to end: the next one
+/// waits for GitHub to drop that session as every Runner did before, says so with how long it has waited, and opens
+/// its own once GitHub did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_no_record_waits_for_the_old_session_as_before_and_says_how_long() {
+    let mut rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    rig.restart_after(|rig| {
+        std::fs::remove_dir_all(cf_daemon::sessions::sessions_dir(rig.folder.path())).expect("no records");
+    })
+    .await;
+    rig.service.discover().await;
+    until("two refusals", || {
+        session_opens(&rig)[0] >= 3
+            && rig.service.sets()[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still open"))
+    })
+    .await;
+    let error = rig.service.sets()[0].error.clone().expect("error");
+    assert!(
+        error.starts_with("a previous session of this machine is still open; it expires shortly (waited "),
+        "{error}"
+    );
+    assert!(!error.contains("could not be ended"), "{error}");
+    until("the console's page says it", || {
+        rig.console.reports().last().is_some_and(|report| {
+            report["status"]["scaleSets"][0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("(waited "))
+        })
+    })
+    .await;
+    assert!(session_deletes(&rig, set.id).is_empty(), "nothing to end");
+    rig.github.lose_session(set.id);
+    until("a session of the new Runner's own", || {
+        rig.github.scale_sets()[0].has_session && recorded_session(&rig, &set.name).is_some()
+    })
+    .await;
+    until("the page clears", || rig.service.sets()[0].error.is_none()).await;
+}
+
+/// A Runner that finds no record starts as every Runner did: it asks GitHub to end nothing before it opens its
+/// session, and opens it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_no_record_asks_github_nothing_more_than_before() {
+    let rig = Rig::with_session().await;
+    let set = rig.github.scale_sets()[0].clone();
+    assert_eq!(session_opens(&rig), [1]);
+    assert!(session_deletes(&rig, set.id).is_empty());
+    assert!(
+        recorded_session(&rig, &set.name).is_some(),
+        "the one thing new: the open session is recorded"
+    );
 }
 
 /// How the Actions runners of their own ended, as the report says it: each one's name, outcome and machine's end.

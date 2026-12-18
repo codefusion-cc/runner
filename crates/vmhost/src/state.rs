@@ -145,6 +145,11 @@ pub struct JobState {
     /// The worst of [`JobState::host_cpu`] over the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu_peak: Option<Psi>,
+    /// The worst wait of the host's tasks for its disks while the job's machine ran
+    /// ([`cf_vmm::Vmm::host_io_pressure`]), read at each publish: a figure of the host, which every job running beside
+    /// this one shares. `None` where the host keeps no such account, and from a vm-host from before it said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_io_peak: Option<Psi>,
     /// What the job's machines read from their disks, in bytes, over the whole job: every boot's machine added up
     /// ([`cf_vmm::Vm::disk_io`]). `None` where the host keeps no such account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
