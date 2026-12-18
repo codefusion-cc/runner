@@ -1,7 +1,7 @@
 //! Scale sets whose jobs go first: those that ask for a label of the Runner's `first_labels` (`cf-ops` unless the
 //! settings say otherwise), short and light jobs such as the plan and apply of a host's infrastructure.
 //!
-//! On a host whose slots other repositories' jobs keep full, such a job waited behind them for hours (the mini,
+//! On a host whose slots other repositories' jobs keep full, such a job waited behind them for hours (the Mac host,
 //! 2026-11-30: one to three hours, every slot taken by jobs GitHub had assigned, which go first). Now its scale set
 //! offers GitHub room through [`First`] while it has jobs queued, and each job that asks for such a label goes before
 //! every other job in line and may take one machine of its size beyond the owner's counts

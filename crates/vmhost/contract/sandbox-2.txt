@@ -1,4 +1,4 @@
-# What a vm-host starts of another build under VMHOST_CONTRACT 1. Written by cf-vmm-ch's tests/contract.rs; never edited by hand.
+# What a vm-host starts of another build under VMHOST_CONTRACT 2. Written by cf-vmm-ch's tests/contract.rs; never edited by hand.
 cloud-hypervisor: /state/programs/cloud-hypervisor
 cloud-hypervisor version: v53.0
 cloud-hypervisor aarch64: cloud-hypervisor-static-aarch64 5468264 f192b510eea1c710cbc439d716bb0573c223fc463dbe3e6523788a2b7ef62850

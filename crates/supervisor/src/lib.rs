@@ -7,6 +7,7 @@
 //!
 //! The program itself (`src/main.rs`, `src/linux`) runs only as PID 1 of the guest.
 
+pub mod cache;
 pub mod confine;
 pub mod dhcp;
 pub mod disks;

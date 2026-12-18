@@ -1162,8 +1162,14 @@ impl Budget {
 
     /// [`Budget::adopt`] for a VM whose kind is known: a macOS machine ([`Turn::macos`]) counts with the macOS vCPUs.
     pub fn adopt_in_turn(&mut self, size: Size, turn: &Turn) -> Grant {
-        let slot = self.next_id();
         let cpus = self.settings.vcpus_as(size, turn.macos);
+        self.adopt_booked(size, cpus)
+    }
+
+    /// [`Budget::adopt`] for a VM that was started with `cpus` vCPUs: it counts with those, whatever its size's vCPUs
+    /// are now.
+    pub fn adopt_booked(&mut self, size: Size, cpus: u32) -> Grant {
+        let slot = self.next_id();
         self.insert(slot, size, cpus, None, Origin::Adopted, None)
     }
 
@@ -1608,7 +1614,7 @@ impl Budget {
     /// when the Mac is closed for every job alike, and when the jobs of ours that run are what keeps it out, since
     /// they end. When it would not fit even with none of ours running, the memory, cap or CPUs it lacks are the
     /// host's, held by its person's apps or its settings: no job of ours ends to give them, and holding the others
-    /// back would leave the host idle for as long as that lasts (the Mac mini, five hours on 2026-11-21). It
+    /// back would leave the host idle for as long as that lasts (a Mac host, five hours on 2026-11-21). It
     /// keeps its place and starts as soon as it fits; once the host gives back enough that only our jobs are in
     /// its way, it holds everyone up again until they end.
     ///

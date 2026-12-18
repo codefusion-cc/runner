@@ -180,6 +180,7 @@ fn run_in(
         host_cpu: None,
         host_cpu_at: None,
         host_cpu_peak: None,
+        host_io_peak: None,
         disk_read_bytes: None,
         disk_written_bytes: None,
         oom: None,

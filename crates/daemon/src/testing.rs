@@ -7,7 +7,9 @@ use std::time::Duration;
 use cf_budget::FakeHost;
 use cf_budget::{GIB, HostFacts, Millis, Mode, Settings, Size};
 use cf_ghapp::Clock;
-use cf_guest_proto::{GuestEnd, OomEvent, Pressure, Process, Psi, StopReason, Summary, Usage};
+use cf_guest_proto::{
+    CacheEnd, CacheFound, GuestEnd, OomEvent, Pressure, Process, Psi, StopReason, Summary, Usage,
+};
 use cf_vmhost::{End, Ended, JobRequest, JobState, Stage};
 
 use crate::machines::{JobReport, MachineConfig, MachineParts, Machines, Reports};
@@ -24,6 +26,8 @@ struct FakeVm {
     silent: bool,
     files: bool,
     unkillable: bool,
+    /// What its guest says of a cache disk at the end, when it has one.
+    cache: Option<CacheEnd>,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +49,9 @@ struct VmState {
     frozen: bool,
     next_pid: u32,
     held: Option<Arc<HeldLooks>>,
+    /// What the guests of machines started from now on say of their cache disk; a fresh one let go cleanly unless a
+    /// test says otherwise.
+    cache_end: Option<CacheEnd>,
     /// What each job's console log says, by job.
     consoles: BTreeMap<String, String>,
 }
@@ -213,6 +220,14 @@ impl FakeVms {
         });
     }
 
+    /// The vm-host read that the host's tasks waited this much for its disks while the job's machine ran; it keeps the
+    /// worst, as the real one does.
+    pub fn host_io(&self, job: &str, share: Psi) {
+        self.with(job, |vm| {
+            vm.state.host_io_peak = Some(vm.state.host_io_peak.map_or(share, |peak| peak.max(share)));
+        });
+    }
+
     /// The job's machine holds this much of the Mac's memory now, as its vm-host read it (`None`: it could not).
     pub fn resident(&self, job: &str, bytes: Option<u64>) {
         self.with(job, |vm| vm.state.resident_bytes = bytes);
@@ -332,6 +347,11 @@ impl FakeVms {
     pub fn files(&self) -> Vec<String> {
         self.jobs()
     }
+
+    /// What the guests of machines started from now on say of their cache disk at the end.
+    pub fn cache_end(&self, end: CacheEnd) {
+        self.lock().cache_end = Some(end);
+    }
 }
 
 fn finish(vm: &mut FakeVm, end: End) {
@@ -357,6 +377,7 @@ fn finish(vm: &mut FakeVm, end: End) {
             disk_peak_bytes: 5 << 20,
             oom: vm.state.oom.clone(),
             wall_ms: 4200,
+            cache: vm.cache,
         }),
         at: 0,
     });
@@ -413,6 +434,7 @@ impl Vms for FakeVms {
                 host_cpu: None,
                 host_cpu_at: None,
                 host_cpu_peak: None,
+                host_io_peak: None,
                 disk_read_bytes: None,
                 disk_written_bytes: None,
                 oom: None,
@@ -422,6 +444,13 @@ impl Vms for FakeVms {
             silent: false,
             files,
             unkillable: false,
+            cache: request.cache.as_ref().map(|_| {
+                state.cache_end.unwrap_or(CacheEnd {
+                    found: CacheFound::Fresh,
+                    clean: true,
+                    docker: request.docker.then_some(true),
+                })
+            }),
         };
         state.vms.insert(request.job.clone(), vm);
         state.started.push(request.clone());
@@ -545,6 +574,8 @@ pub struct TestParts {
     pub bell: Arc<crate::service::Nudge>,
     /// The Mac's boot.
     pub boot: String,
+    /// Where jobs' caches are kept, and their budget; none keeps none.
+    pub cache: Option<(std::path::PathBuf, u64)>,
 }
 
 impl TestParts {
@@ -570,7 +601,10 @@ impl TestParts {
 
     fn restored_with(&self, host: FakeHost, tweak: impl FnOnce(&mut MachineConfig)) -> Arc<TestMachines> {
         let (nudges, bell) = (self.nudges.clone(), self.bell.clone());
-        let mut config = MachineConfig::new("mac-b", "2026.10.1", &self.boot, Duration::from_secs(6 * 3600));
+        let mut config = MachineConfig {
+            cache: self.cache.clone(),
+            ..MachineConfig::new("mac-b", "2026.10.1", &self.boot, Duration::from_secs(6 * 3600))
+        };
         tweak(&mut config);
         let machines = Machines::restore(MachineParts {
             host,
@@ -821,8 +855,8 @@ impl Events for EventLog {
     fn left_unstarted(&self, _at: std::time::SystemTime, _job: cf_console_client::LeftJob) {}
 }
 
-/// A settings file a test changes: what it says now, how often it was looked at, the changes written into it, and
-/// why the next change is refused, when it is.
+/// Settings a test changes: what the files say now, how often they were looked at, the changes taken, how the next
+/// one applies, why it is refused, when it is, and what the report is told of where each setting comes from.
 #[derive(Debug)]
 pub struct FakeSettings(Mutex<FakeFile>);
 
@@ -832,6 +866,8 @@ struct FakeFile {
     looks: usize,
     changes: Vec<crate::update::SettingsChange>,
     refuse: Option<String>,
+    applies: crate::update::Changed,
+    said: crate::update::SettingsSaid,
 }
 
 impl Default for FakeSettings {
@@ -841,29 +877,41 @@ impl Default for FakeSettings {
             looks: 0,
             changes: Vec::new(),
             refuse: None,
+            applies: crate::update::Changed::AtStart,
+            said: crate::update::SettingsSaid::default(),
         }))
     }
 }
 
 impl FakeSettings {
-    /// From now on the file says `look`.
+    /// From now on the files say `look`.
     pub fn says(&self, look: crate::update::SettingsLook) {
         self.0.lock().expect("settings").look = look;
     }
 
-    /// How often the file was looked at.
+    /// How often the files were looked at.
     pub fn looks(&self) -> usize {
         self.0.lock().expect("settings").looks
     }
 
-    /// The changes written into the file, in order.
+    /// The changes taken, in order.
     pub fn changes(&self) -> Vec<crate::update::SettingsChange> {
         self.0.lock().expect("settings").changes.clone()
     }
 
-    /// The next change is refused for `why`, and nothing is written.
+    /// The next change is refused for `why`, and nothing is taken.
     pub fn refuse_next(&self, why: &str) {
         self.0.lock().expect("settings").refuse = Some(why.to_string());
+    }
+
+    /// From now on a change taken applies so: at once with these numbers, or at the next start (the default).
+    pub fn applies(&self, applies: crate::update::Changed) {
+        self.0.lock().expect("settings").applies = applies;
+    }
+
+    /// From now on the report is told this of where each setting comes from.
+    pub fn tells(&self, said: crate::update::SettingsSaid) {
+        self.0.lock().expect("settings").said = said;
     }
 }
 
@@ -874,17 +922,31 @@ impl crate::update::SettingsFile for FakeSettings {
         file.look.clone()
     }
 
-    /// A change written makes the file say other settings, named by how many were written.
-    fn change(&self, change: &crate::update::SettingsChange) -> Result<bool, String> {
+    /// A change that applies at the next start makes the files say other settings, named by how many were taken.
+    fn change(&self, change: &crate::update::SettingsChange) -> Result<crate::update::Changed, String> {
         let mut file = self.0.lock().expect("settings");
         if let Some(why) = file.refuse.take() {
             return Err(why);
         }
         file.changes.push(change.clone());
+        if file.applies == crate::update::Changed::AtStart {
+            file.look = crate::update::SettingsLook::Changed {
+                id: format!("change-{}", file.changes.len()),
+            };
+        }
+        Ok(file.applies.clone())
+    }
+
+    /// The files say other settings, as after a change that applies at the next start.
+    fn not_taken_live(&self) {
+        let mut file = self.0.lock().expect("settings");
         file.look = crate::update::SettingsLook::Changed {
-            id: format!("change-{}", file.changes.len()),
+            id: format!("not-live-{}", file.changes.len()),
         };
-        Ok(true)
+    }
+
+    fn said(&self) -> crate::update::SettingsSaid {
+        self.0.lock().expect("settings").said.clone()
     }
 }
 

@@ -22,6 +22,7 @@ const GUEST: Guest<'static> = Guest {
 
 fn request(job: &str) -> JobRequest {
     JobRequest {
+        cache: None,
         job: job.into(),
         host: "mac-1".into(),
         memory_bytes: 4 << 30,
@@ -103,6 +104,7 @@ fn usage() -> Usage {
 
 fn exited(code: i32) -> Summary {
     Summary {
+        cache: None,
         end: GuestEnd::Exited,
         exit_code: Some(code),
         signal: None,

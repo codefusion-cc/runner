@@ -22,7 +22,7 @@ mod source;
 pub use calls::{CallCount, Counts, Credential, GithubCalls, Group};
 pub use client::{
     API, DEFAULT_RUNNER_GROUP, GitHubApp, Installation, JOBS_PAGE, MAX_RUN_SETS, PlainJit, RUNS_LISTED, Repo,
-    WAITING_RUNS, Waiting, WaitingJob,
+    WAITING_RUNS, Waiting, WaitingJob, WorkflowRun,
 };
 pub use clock::{Clock, SystemClock};
 pub use credentials::{AppCredentials, AppKey, KeyError};

@@ -67,6 +67,9 @@ pub struct Ending {
     /// The worst wait of the machine's vCPUs for the host's CPUs.
     #[serde(default)]
     pub host_cpu_peak: Option<Psi>,
+    /// The worst wait of the host's tasks for its disks while the job's machine ran.
+    #[serde(default)]
+    pub host_io_peak: Option<Psi>,
     /// What the job's machines read from the host's disks, in bytes.
     #[serde(default)]
     pub disk_read_bytes: Option<u64>,
@@ -107,6 +110,9 @@ pub struct Record {
     /// Whether the machine has a Docker daemon (`cf-docker`): it counts against the Mac's Docker cap.
     #[serde(default)]
     pub docker: bool,
+    /// A Docker job's copy of its repository's cache, until the job is over and it was kept or thrown away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_copy: Option<crate::caches::CacheCopy>,
     /// Whether the machine runs macOS (`cf-macos-gpu`): it counts against the Mac's macOS cap.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub macos: bool,
@@ -178,7 +184,7 @@ pub const RULES: u32 = 2;
 /// stays is the claim that the change only adds, which the guard checked when it wrote the file.
 #[cfg(test)]
 pub(crate) const RECORDS_FIXTURE_SHA256: &str =
-    "5c2ebed5a48dcad14d4a029e3e4d8d7ca42ee6d7d82eddb34eb1ec9ace978875";
+    "31ab2ed3904b93a6c2e4c54d1f2c8f7cd6b6eb0065b881b7d9056b6c6f711f14";
 
 /// What [`RULES`] numbers, for the guard: the record, written down under it.
 #[cfg(test)]

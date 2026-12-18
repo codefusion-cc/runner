@@ -20,6 +20,7 @@ use cf_guest_proto::{Pressure, Psi, StopReason, Workload};
 use cf_lifecycle::{BreakerLimits, Effect, End, Event, Limits, Phase, Slot, StartBreaker};
 use cf_vmhost::{JobRequest, JobState, OutOfMemory, Stage};
 
+use crate::caches::{self, CacheStore};
 use crate::docker_check::{self, DockerCheck};
 use crate::ends::{EndKind, machine_end};
 use crate::evidence::Evidence;
@@ -59,6 +60,9 @@ pub struct MachineConfig {
     /// The most Docker jobs (`cf-docker`) at once: a daemon and its builds take the Mac's processors more than
     /// other jobs do.
     pub docker_max_jobs: usize,
+    /// Where jobs' caches are kept and how many bytes they may hold together; none, or a budget of 0, keeps no
+    /// cache.
+    pub cache: Option<(std::path::PathBuf, u64)>,
     /// The macOS settings (`cf-macos-gpu`): the store, its image and the most macOS jobs at once. None: no macOS job
     /// starts here.
     pub macos: Option<cf_vmhost::macos::MacOsSettings>,
@@ -94,6 +98,7 @@ impl MachineConfig {
             boot: boot.to_string(),
             stand_in: None,
             docker_max_jobs: 1,
+            cache: None,
             macos: None,
             trusted: None,
         }
@@ -151,6 +156,12 @@ pub struct MachineFacts {
     pub pressure_peak: Option<Pressure>,
     /// The worst wait of the machine's vCPUs for the host's CPUs.
     pub host_cpu_peak: Option<Psi>,
+    /// The worst wait of the host's tasks for its disks while the machine ran.
+    pub host_io_peak: Option<Psi>,
+    /// What the job's machines read from the host's disks, in bytes.
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them, in bytes.
+    pub disk_written_bytes: Option<u64>,
 }
 
 /// Where job reports go: the console's queue.
@@ -214,6 +225,10 @@ pub struct MachineStatus {
     pub pressure: Option<Pressure>,
     /// How long the machine's vCPUs waited for the host's CPUs over the last 10 s.
     pub host_cpu: Option<Psi>,
+    /// What the job's machines read from the host's disks so far, in bytes.
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them so far, in bytes.
+    pub disk_written_bytes: Option<u64>,
     /// GitHub's job, once it took one.
     pub github: Option<GithubJob>,
 }
@@ -239,6 +254,10 @@ pub struct Snapshot {
     pub line: Vec<InLine>,
     /// What one more machine of each machine size meets, in the order of [`Size::ALL`].
     pub rooms: [SizeRoom; 4],
+    /// Jobs' caches, and what last happened to them.
+    pub caches: Vec<caches::Cache>,
+    /// See `caches`.
+    pub cache_events: Vec<caches::CacheEvent>,
     /// The same of each deploy size, in the order of [`Size::DEPLOY`].
     pub deploy_rooms: [SizeRoom; 2],
 }
@@ -465,6 +484,8 @@ struct Inner<H> {
     making: Making,
     /// The slots of the jobs of a capped kind (Docker, macOS); one given back leaves at the next count.
     capped: BTreeMap<SlotId, Capped>,
+    /// Jobs' caches, on a host that keeps them.
+    caches: Option<CacheStore>,
     /// What the last Docker check found; none before the first ended.
     docker_check: Option<DockerCheck>,
     /// When the last check's machine ended without an answer ([`DockerCheck::of_end`] said none), in seconds since
@@ -585,6 +606,10 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 deploy_sets: BTreeSet::new(),
                 making: Making::default(),
                 capped: BTreeMap::new(),
+                caches: config
+                    .cache
+                    .as_ref()
+                    .and_then(|(dir, budget)| CacheStore::open(dir, *budget)),
                 // A failure the Runner before found holds until a check passes: nothing Docker comes meanwhile. A
                 // pass is not kept, so Docker is unknown until this start's own check ends.
                 docker_check: store.docker_failure(),
@@ -638,6 +663,9 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         let now = inner.host.now();
         let records = self.store.load();
         let known: BTreeSet<String> = records.iter().map(|r| r.job.clone()).collect();
+        if let Some(caches) = inner.caches.as_mut() {
+            caches.sweep(records.iter().filter_map(|record| record.cache_copy.as_ref()));
+        }
         for job in self.vms.jobs() {
             if !known.contains(&job) {
                 tracing::warn!(%job, "a machine without a record was found; it is ended and removed");
@@ -707,7 +735,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             }
             let slot = match (alive, size) {
                 (true, Some(size)) => {
-                    let grant = inner.budget.adopt_in_turn(size, &turn_of_kind(record.capped()));
+                    // With the vCPUs it was started with: the console may have changed its size's since.
+                    let grant = if record.cpus == 0 {
+                        inner.budget.adopt_in_turn(size, &turn_of_kind(record.capped()))
+                    } else {
+                        inner.budget.adopt_booked(size, record.cpus)
+                    };
                     inner.grants.insert(grant.slot, grant);
                     if let Some(kind) = record.capped() {
                         inner.capped.insert(grant.slot, kind);
@@ -896,9 +929,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         self.lock().deaf = true;
     }
 
-    /// New numbers for the budget.
+    /// New numbers for the budget, from its next decision on. Machines that run keep what they were granted and
+    /// nothing is stopped; with less room, nothing new starts until what runs fits. The scalers ask again at once.
     pub fn set_settings(&self, settings: Settings) -> Result<(), cf_budget::SettingsError> {
-        self.lock().budget.set_settings(settings)
+        self.lock().budget.set_settings(settings)?;
+        self.ring();
+        Ok(())
     }
 
     /// Reads the Mac, lets the budget and every machine's lifecycle see the time that passed, and does what they
@@ -1370,10 +1406,14 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             wall_ms: summary.map(|s| s.wall_ms),
             pressure_peak: job.last.as_ref().and_then(|s| s.pressure_peak),
             host_cpu_peak: job.last.as_ref().and_then(|s| s.host_cpu_peak),
+            host_io_peak: job.last.as_ref().and_then(|s| s.host_io_peak),
             disk_read_bytes: job.last.as_ref().and_then(|s| s.disk_read_bytes),
             disk_written_bytes: job.last.as_ref().and_then(|s| s.disk_written_bytes),
             message: vm_end.and_then(|e| e.message.clone()),
         });
+        if let Some(copy) = &mut job.record.cache_copy {
+            copy.end = summary.and_then(|s| s.cache);
+        }
         job.record.slot = Some(job.life.saved().into());
         job.ended_at = Some(now.elapsed);
         if job.record.probe {
@@ -1414,6 +1454,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             ran_job,
             disk_read_bytes = ended.and_then(|e| e.disk_read_bytes),
             disk_written_bytes = ended.and_then(|e| e.disk_written_bytes),
+            host_io_peak = ?ended.and_then(|e| e.host_io_peak),
             "machine gone"
         );
         self.roster.remove(&runner);
@@ -1464,6 +1505,18 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             if !local && job.record.unheard() && !deaf {
                 return false;
             }
+            // A copy that may become the cache waits, as long, for the sweep to read its run: a short job ends
+            // before the sweep after its start.
+            let unread = job.record.cache_copy.as_ref().is_some_and(|copy| {
+                copy.run.is_none()
+                    && job.record.github.as_ref().is_some_and(|github| {
+                        github.run_id > 0
+                            && caches::worth_reading(&job.record.repo, copy.default_branch.as_deref(), github)
+                    })
+            });
+            if unread && !deaf && duration(waited) < RESULT_WAIT {
+                return false;
+            }
             if test_run && !job.record.start_reported {
                 // Its machine never came up: the console still hears of the run that it ended, and a completion
                 // needs a start.
@@ -1499,9 +1552,22 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 });
             }
             job.record.end_reported = true;
+            // The job's copy of its repository's cache: kept or thrown away now, once GitHub's word is in or late.
+            let copy = job.record.cache_copy.take();
             // A record with nothing left to do is removed below, not written first.
             if !job.record.finished() {
                 self.store.save(&job.record);
+            }
+            if let (Some(copy), Some(caches)) = (copy, inner.caches.as_mut()) {
+                let record = &job.record;
+                let why_not = caches::refusal(
+                    &record.repo,
+                    copy.default_branch.as_deref(),
+                    record.github.as_ref(),
+                    copy.run.as_ref(),
+                    copy.end,
+                );
+                caches.settle(&record.repo, &copy, why_not, self.wall());
             }
             opened = true;
         }
@@ -1510,6 +1576,44 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             inner.jobs.remove(name);
         }
         opened
+    }
+
+    /// The workflow runs to read for jobs' copies, as `(job, repository, run, default branch)`: a copy is kept only when GitHub
+    /// says its run checked out the default branch ([`caches::refusal`]). Only a job GitHub has not refused already
+    /// ([`caches::worth_reading`]): a pull request's run is never read. The sweep reads them while the jobs run and
+    /// gives each answer to [`Machines::run_read`].
+    pub fn runs_to_read(&self) -> Vec<(String, String, i64, String)> {
+        let inner = self.lock();
+        inner
+            .jobs
+            .iter()
+            .filter(|(_, job)| {
+                job.record
+                    .cache_copy
+                    .as_ref()
+                    .is_some_and(|copy| copy.run.is_none())
+            })
+            .filter_map(|(name, job)| {
+                let github = job.record.github.as_ref().filter(|github| github.run_id > 0)?;
+                let branch = job.record.cache_copy.as_ref()?.default_branch.as_deref();
+                caches::worth_reading(&job.record.repo, branch, github).then(|| {
+                    let branch = branch.unwrap_or_default().to_string();
+                    (name.clone(), job.record.repo.clone(), github.run_id, branch)
+                })
+            })
+            .collect()
+    }
+
+    /// What GitHub said of a job's run, kept with its copy.
+    pub fn run_read(&self, name: &str, run: caches::WorkflowRun) {
+        let mut inner = self.lock();
+        let Some(job) = inner.jobs.get_mut(name) else {
+            return;
+        };
+        if let Some(copy) = job.record.cache_copy.as_mut().filter(|copy| copy.run.is_none()) {
+            copy.run = Some(run);
+            self.store.save(&job.record);
+        }
     }
 
     /// The registrations at GitHub that have to go: of Actions runners asking for their removal, of machines that
@@ -1707,6 +1811,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             repo: repo.to_string(),
             size: Some(size.label().to_string()),
             docker: request.docker,
+            cache_copy: None,
             macos: request.guest == cf_vmhost::GuestKind::MacOs,
             memory_bytes: grant.vm_bytes,
             limit_bytes: grant.job_limit_bytes,
@@ -1790,6 +1895,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             env: own.env,
             deadline_s: own.deadline.as_secs(),
             docker: own.docker,
+            // The Runner's own machines (a test run, the Docker check) never touch a repository's cache.
+            cache: None,
             trusted: None,
             guest: Default::default(),
             macos_store: None,
@@ -2014,6 +2121,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                         .and_then(|s| Some(s.cpu_load?.min(s.cpus.saturating_mul(100)))),
                     pressure: job.last.as_ref().and_then(|s| s.usage.as_ref()?.pressure),
                     host_cpu: job.last.as_ref().and_then(|s| s.host_cpu),
+                    disk_read_bytes: job.last.as_ref().and_then(|s| s.disk_read_bytes),
+                    disk_written_bytes: job.last.as_ref().and_then(|s| s.disk_written_bytes),
                     github: reported_job(&job.record),
                 })
                 .collect(),
@@ -2042,6 +2151,16 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             rooms,
             deploy_rooms,
             budget,
+            caches: inner
+                .caches
+                .iter()
+                .flat_map(|caches| caches.list().iter().map(|(_, cache)| cache.clone()))
+                .collect(),
+            cache_events: inner
+                .caches
+                .iter()
+                .flat_map(|caches| caches.events().cloned())
+                .collect(),
         }
     }
 
@@ -2169,6 +2288,9 @@ fn facts(record: &Record) -> MachineFacts {
         wall_ms: ended.and_then(|e| e.wall_ms),
         pressure_peak: ended.and_then(|e| e.pressure_peak),
         host_cpu_peak: ended.and_then(|e| e.host_cpu_peak),
+        host_io_peak: ended.and_then(|e| e.host_io_peak),
+        disk_read_bytes: ended.and_then(|e| e.disk_read_bytes),
+        disk_written_bytes: ended.and_then(|e| e.disk_written_bytes),
     }
 }
 
@@ -2641,6 +2763,7 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
             repo: repo.to_string(),
             size: None,
             docker: false,
+            cache_copy: None,
             macos: false,
             memory_bytes: 0,
             limit_bytes: 0,
@@ -2788,6 +2911,21 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
             trusted,
             guest,
             macos_store: macos.map(|macos| macos.store.clone()),
+            cache: None,
+        };
+        let wall = self.wall();
+        let copy = inner
+            .caches
+            .as_mut()
+            .zip(
+                spec.cache
+                    .as_ref()
+                    .filter(|_| macos.is_none() && self.config.trusted.is_none() && !spec.size.is_deploy()),
+            )
+            .and_then(|(caches, terms)| caches.prepare(&name, &spec.repo, terms, wall));
+        let request = JobRequest {
+            cache: copy.as_ref().map(|copy| copy.path.clone()),
+            ..request
         };
         let record = self.record(
             &spec.name,
@@ -2799,11 +2937,15 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
         );
         let record = Record {
             runner_id: Some(spec.runner_id),
+            cache_copy: copy,
             ..record
         };
         if let Err(error) = self.launch(&mut inner, now, spec.ticket, record.clone(), &request) {
             // Back to a registration without a machine, which the caller removes; the slot stays the caller's.
             let mut intent = record;
+            if let (Some(copy), Some(caches)) = (intent.cache_copy.take(), inner.caches.as_mut()) {
+                caches.discard(&copy);
+            }
             intent.slot = None;
             intent.end_reported = true;
             self.store.save(&intent);

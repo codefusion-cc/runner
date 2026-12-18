@@ -213,10 +213,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::Secret;
 
-    /// The registry is one for the process: tests that fill its history or move its clock run one at a time.
+    /// Tests that wrap secrets or change the clock share the process-wide registry.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -274,11 +274,10 @@ pub(crate) mod tests {
     #[test]
     fn an_empty_value_is_not_held() {
         let _serial = serial();
-        let before = held().len();
         let empty = Secret::new(String::new());
-        assert!(held().iter().all(|value| !value.is_empty()));
-        assert!(held().len() <= before + 1);
+        assert!(!has(""), "an empty value was registered");
         drop(empty);
+        assert!(!has(""), "an empty value entered the history");
     }
 
     #[test]

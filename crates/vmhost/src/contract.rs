@@ -41,17 +41,17 @@
 
 /// The number of what a service and a vm-host of another build share. Two builds with the same number (and the same
 /// record rules, `cf_daemon::RULES`) may swap the service while the other's vm-hosts run.
-pub const VMHOST_CONTRACT: u32 = 1;
+pub const VMHOST_CONTRACT: u32 = 2;
 
 /// The SHA-256 of `contract/vm-host-<VMHOST_CONTRACT>.txt`, which the daemon's guard writes. Changing it while
 /// [`VMHOST_CONTRACT`] stays is the claim that the change only adds, which the guard checked when it wrote the file.
 #[cfg(any(test, feature = "guard"))]
-pub const VM_HOST_FIXTURE_SHA256: &str = "ca34075b3629253d38ab3b59d7c220bbf2683acfbd334479105103b1e0ac0642";
+pub const VM_HOST_FIXTURE_SHA256: &str = "327d40e68b3093340cff212b3172d1396555b04541a8587d1c95f23f63bf3bbf";
 
 /// The SHA-256 of `contract/sandbox-<VMHOST_CONTRACT>.txt`, which cf-vmm-ch's guard writes. Changing it while
 /// [`VMHOST_CONTRACT`] stays is the claim that the change only adds, which the guard checked when it wrote the file.
 #[cfg(any(test, feature = "guard"))]
-pub const SANDBOX_FIXTURE_SHA256: &str = "0e322ca7b219fba148be5190d5b4f12c39f3194e7f4d597722729f3a55ed3191";
+pub const SANDBOX_FIXTURE_SHA256: &str = "e842a4cd34a0d68861b12eef4fa228e1222728600da23d9bd2b4246aa4cacd35";
 
 #[cfg(any(test, feature = "guard"))]
 pub use guard::{Numbered, Part, WRITE, guard};

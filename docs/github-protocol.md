@@ -48,15 +48,15 @@ of them GitHub assigned it by itself first, 4 to 102 s after room appeared.
 
 Every count in every probe said `totalAvailableJobs: 0` while a job waited unassigned.
 
-The Mac mini's log of the same day agrees: at 18:39 a slot freed while the other scale sets' newest polls offered 0,
+A Mac host's log of the same day agrees: at 18:39 a slot freed while the other scale sets' newest polls offered 0,
 and nothing was assigned until a job was queued elsewhere at 18:52:50, two seconds before a burst of assignments.
 
 ## The rules the fake keeps
 
 | Rule | Evidence | Seen or inferred |
 |---|---|---|
-| GitHub looks at its queue when a job is queued, ends, is cancelled or taken back | E/F, I2, J2, the mini at 18:52:50 | Seen for a queued job and a take-back; inferred for an end and a cancel |
-| It also looks by itself, at moments nobody can predict: within 30 s of room, or not in 3 minutes, or 13 minutes on the mini. The fake looks only when a test says so (`github_looks`) | A, G, I2, J1, J3, K, the mini 18:39 to 18:52 | Seen; the pattern behind the moments is unknown |
+| GitHub looks at its queue when a job is queued, ends, is cancelled or taken back | E/F, I2, J2, a Mac host at 18:52:50 | Seen for a queued job and a take-back; inferred for an end and a cancel |
+| It also looks by itself, at moments nobody can predict: within 30 s of room, or not in 3 minutes, or 13 minutes on a Mac host. The fake looks only when a test says so (`github_looks`) | A, G, I2, J1, J3, K, the Mac host 18:39 to 18:52 | Seen; the pattern behind the moments is unknown |
 | No call to the scale set service makes it look every time: not a session opened, refreshed or opened again, not a scale set updated, not an Actions runner of a scale set registered | E, F, I1, J1 to J3, L1 to L4 | Seen; the assignments that followed a call came 13 to 45 s later, as GitHub's own looks do, and each call also failed once |
 | An Actions runner registered outside any scale set makes it look as it comes online, and the job may go to a scale set rather than to it. The fake looks when a test says it came online (`runner_online`) | N | Seen five times of five |
 | Such an Actions runner carries exactly the labels it was registered with, and takes a queued job of its repository whose labels it has | M | Seen for the labels; that it takes such a job is GitHub's documented meaning, and in N the scale set got the job first |
@@ -65,11 +65,21 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
 | The counts never name a job GitHub holds | every probe | Seen |
 | A session that ends or is forgotten takes its pending messages with it, and messages queued while there is none are lost | D kept one across a delete | GitHub was kinder in D; one sample is no promise, so the fake drops them |
 | A refresh (`PATCH`) brings no counts | C | Seen |
-| An assignment never acquired is taken back after 5 minutes as `JobCompleted` `canceled`, and queued again | J2, the mini at 18:57:52 | Seen; that it is queued again is inferred from J2, where it was handed out again at once |
+| An assignment never acquired is taken back after 5 minutes as `JobCompleted` `canceled`, and queued again | J2, a Mac host at 18:57:52 | Seen; that it is queued again is inferred from J2, where it was handed out again at once |
 | The REST view of an Actions runner says whether it is busy, and 404 once it is gone | H | Seen for an idle one; `busy: true` for a running job is GitHub's documented meaning, not probed. How fresh it is was not probed: the fake can answer one read behind (`set_rest_stale`), never from before the registration's own answer |
 
 ## What follows for the Runner
 
+- A scale set has one message session at a time, and GitHub refuses another (409, `RunnerScaleSetSessionExistsException`,
+  the console's `session_exists`) until the open one is deleted or dropped, which GitHub does some 25 minutes after its
+  last poll (seen 2026-12-05 on a remade VM). The service names a session only by its id: there is no call that lists a
+  scale set's sessions or replaces one, and the `ownerName` an opening sends lets no owner take its own over (GitHub's
+  client, actions/scaleset `session_client.go`, has only `POST /sessions`, `PATCH` and `DELETE /sessions/{id}`). So the
+  Runner ends its sessions when it stops, all at once and within `SESSIONS_END_WITHIN`, records each open one in the
+  state folder (`crates/daemon/src/sessions.rs`), and at its start ends one a Runner before left recorded before it
+  opens its own. A machine whose state folder is new (a VM remade on a fresh disk) holds no record and waits as
+  before. Deleting the scale set would end its session too, but what that does to jobs GitHub assigned to it was never
+  probed, so the Runner does not.
 - No call to the scale set service makes GitHub hand over a job it holds. A Mac whose room comes back gets the job
   at GitHub's next look: the next job queued or ended in the repository, or GitHub's own, which can take many
   minutes (K2). So a job that waited two minutes while its scale set's polls showed room for as long, or found it offered by
@@ -146,7 +156,30 @@ and nothing was assigned until a job was queued elsewhere at 18:52:50, two secon
   repositories were not read and when they will be. A rate-limited 403 is never read as a missing permission:
   variables refused so keep the sets they made, and a repository is never served with empty ones. A Runner started
   again while the limit holds serves the scale sets GitHub still has under its name for the repositories it could
-  not read, until a look reads them.
+  not read, until a look reads them. When the first call, the installation's list of repositories, is the one refused
+  for the rate limit, with GitHub's signature (403 or 429, a message naming a rate limit, `x-ratelimit-remaining: 0`
+  or `Retry-After`, and no word of a refused access; a 401, a 403 that refuses access even on the last unit, a 404, a
+  5xx or no answer stay as they were), the Runner takes the list it kept in `<state>/github-cache.json` from its last
+  read, if that was at most 90 minutes ago by GitHub's clock (the `Date` of the list's answer and of the
+  refusal): the limit resets hourly, and 90 minutes covers one reset missed. The list goes through the host's rules
+  as a list read from GitHub does, and only the scale sets GitHub still has under the host's name are served. Every
+  repository the list says is private and the host serves is asked again with no token (`GET /repos/{repo}`, on the
+  address's own limit for strangers), ten a look at most, the oldest answer first, each answer standing 30 minutes
+  and a failed question held for the wait GitHub named, else 5 minutes: one GitHub shows to anyone is not served and
+  the sets it has close at once; one GitHub does not answer about starts nothing, and a set it already has runs on
+  while the list is at most 90 minutes old. Once a look served an installation from the kept list, any later refusal
+  of its list (a fault, no answer, a refused token or access) or of the App's installations keeps that list in force
+  for the sets it serves, and starts nothing. Past 90 minutes the list starts nothing, and a set it keeps closes
+  unless GitHub said within 30 minutes that its repository is as the list says; one the ten-a-look bound kept from
+  being asked closes once GitHub's last answer about it is 35 minutes old (30, and one look). A job already running
+  ends as usual. Ages are on GitHub's clock: a refusal with no `Date` (a dropped connection, the console out of
+  reach) moves this host's clock by the offset of the last answer that had one, and a list dated after GitHub's now
+  once sets were served from it counts as past its age. So a set served from the kept list closes at most 130
+  minutes after the list was read by GitHub's clock, plus the length of the look that closes it, whatever GitHub
+  answers, unless GitHub keeps saying its repository is private: confirmed at 89, the answer stands to 119, the set
+  stays unasked to 124, and the next look comes within 5. A set
+  served from a list read in this run of the host keeps the rule before kept lists and runs on until a list is read. The console's `discoveryError` and
+  `codefusion-runner status` say `serving from a list read at 17:02Z; GitHub's limit resets at 17:25Z`.
 - Every REST answer names the installation's rate limit (`x-ratelimit-remaining`, `-limit`, `-reset`); the Runner
   keeps what the answer to the latest call of each installation said (`GitHubApp::rate_budgets`, a refusal for the
   limit as none left until its wait is over, never undone by an answer to a call sent before it) and reports it as

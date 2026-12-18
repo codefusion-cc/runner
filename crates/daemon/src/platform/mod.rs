@@ -279,6 +279,10 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
     let mut config = MachineConfig::new(&setup.machine, &setup.image, &boot, setup.deadline);
     config.stand_in = setup.stand_in;
     config.docker_max_jobs = setup.policy.docker_max_jobs;
+    // A budget of 0 keeps no cache, and deletes what the folder held.
+    if matches!(setup.sandbox, (Sandbox::Vm, _)) && setup.policy.trusted.is_none() {
+        config.cache = Some((state.join("job-cache"), setup.policy.cache_bytes));
+    }
     config.macos = setup.policy.macos.clone();
     config.trusted = setup.policy.trusted.clone();
     let rings = bell.clone();
@@ -324,6 +328,8 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
         status: Some(crate::holds::status_file(state)),
         settings: setup.settings,
         held_key: setup.held_key,
+        github_cache: Some(state.join(crate::github_cache::FILE)),
+        sessions: Some(crate::sessions::sessions_dir(state)),
         log: Some(crate::log_tail::log_file(state)),
     });
     Ok((machines, service))

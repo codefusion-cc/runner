@@ -17,7 +17,7 @@ mod fields;
 use std::path::{Path, PathBuf};
 
 use cf_budget::Origin;
-use cf_guest_proto::{GuestEnd, StopReason, Workload};
+use cf_guest_proto::{CacheFound, GuestEnd, StopReason, Workload};
 use cf_lifecycle::{End as SlotEnd, Phase};
 use cf_vmhost::contract::VMHOST_NUMBERED;
 use cf_vmhost::control::Request;
@@ -274,6 +274,17 @@ fn every_stop_reason() -> [StopReason; 5] {
     ]
 }
 
+fn every_cache_found() -> [CacheFound; 3] {
+    match CacheFound::Fresh {
+        CacheFound::Fresh | CacheFound::Reused | CacheFound::Replaced => {}
+    }
+    [CacheFound::Fresh, CacheFound::Reused, CacheFound::Replaced]
+}
+
+fn cache_end() -> Value {
+    json!({"found": "reused", "clean": true, "docker": true})
+}
+
 fn every_guest_end() -> Vec<GuestEnd> {
     match GuestEnd::Exited {
         GuestEnd::Exited | GuestEnd::Stopped(_) => {}
@@ -434,13 +445,14 @@ fn job_state_full() -> Value {
         "limit_bytes": 1u64 << 30, "cpus": 2, "image": "1.2.3", "boots": 2, "boot_ms": 900, "usage": usage(),
         "resident_bytes": 13, "scratch_bytes": 14, "cpu_load": 150,
         "pressure_peak": {"memory": psi(1, 2), "cpu": psi(3, 4), "io": psi(5, 6)}, "host_cpu": psi(7, 8),
-        "host_cpu_at": 15, "host_cpu_peak": psi(9, 10), "disk_read_bytes": 16, "disk_written_bytes": 17,
+        "host_cpu_at": 15, "host_cpu_peak": psi(9, 10), "host_io_peak": psi(11, 12),
+        "disk_read_bytes": 16, "disk_written_bytes": 17,
         "oom": oom(),
         "end": {
             "end": "failed", "message": "it failed", "at": 1_700_000_100u64,
             "summary": {
                 "end": {"kind": "stopped", "reason": "timeout"}, "exit_code": 1, "signal": 9, "usage": usage(),
-                "disk_peak_bytes": 18, "oom": oom(), "wall_ms": 19,
+                "disk_peak_bytes": 18, "oom": oom(), "wall_ms": 19, "cache": cache_end(),
             },
         },
     })
@@ -451,7 +463,7 @@ fn job_request_full() -> Value {
         "job": JOB, "host": "host-a", "memory_bytes": 2u64 << 30, "cpus": 2, "scratch_bytes": 8u64 << 30,
         "image": "1.2.3", "workload": {"kind": "actions-runner", "jit_config": "jit"},
         "env": [["NAME", "value"]], "deadline_s": 3600, "docker": true, "trusted": {"allow": {}},
-        "guest": "macos", "macos_store": "/store",
+        "guest": "macos", "macos_store": "/store", "cache": "/cache/job.img",
     })
 }
 
@@ -462,6 +474,7 @@ fn vm_host_contract() -> String {
          the daemon's contract_guard; never edited by hand.\n"
     );
     text += &shape::<JobState>("job-state", &[("", job_state_full())]);
+    text += &values("CacheFound", &every_cache_found());
     text += &values("Stage", &every_stage());
     text += &values("End", &every_end());
     text += &values("GuestEnd", &every_guest_end());
@@ -555,6 +568,14 @@ fn record_full() -> Value {
         "job": JOB, "runner": "host-a-j0000001", "runner_id": 1, "scale_set_id": 7, "repo": "org/app",
         "size": "cf-2g", "docker": true, "macos": true, "memory_bytes": 2u64 << 30, "limit_bytes": 1u64 << 30,
         "cpus": 2, "origin": "claimed", "slot": saved_slot(), "created_at": 1, "boot": "boot-1",
+        "cache_copy": {
+            "key": "repo-7", "repo_id": 7, "path": "/cache/job.img", "from": 1,
+            "default_branch": "main", "end": cache_end(),
+            "run": {
+                "head_branch": "main", "head_repository": "org/app", "event": "push",
+                "head_sha": "a".repeat(40), "on_default_branch": true,
+            },
+        },
         "unregistered": true,
         "github": {
             "repo": "org/app", "job": "build", "workflow": "ci.yml", "run_id": 42, "event": "push",
@@ -565,7 +586,7 @@ fn record_full() -> Value {
             "kind": "success", "at": 5, "boot_ms": 6, "memory_peak_bytes": 7, "memory_peak_no_cache_bytes": 8,
             "disk_peak_bytes": 9, "cpu_usec": 10, "wall_ms": 11,
             "pressure_peak": {"memory": psi(1, 2), "cpu": psi(3, 4), "io": psi(5, 6)}, "host_cpu_peak": psi(7, 8),
-            "disk_read_bytes": 12, "disk_written_bytes": 13, "message": "done",
+            "host_io_peak": psi(9, 10), "disk_read_bytes": 12, "disk_written_bytes": 13, "message": "done",
         },
         "end_reported": true, "oom": true, "rules": RULES,
         "test_run": {"label": "cf-2g", "started_at": 14}, "probe": true,
@@ -579,6 +600,7 @@ fn records_contract() -> String {
          hand.\n"
     );
     text += &shape::<Record>("record", &[("", record_full())]);
+    text += &values("CacheFound", &every_cache_found());
     // A record keeps its slot's phase and end by their place in these lists.
     let places = |names: Vec<String>| names.join(" ");
     text += &format!(

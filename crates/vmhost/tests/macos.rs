@@ -278,6 +278,7 @@ fn a_store_off_the_volumes_is_ready_once_installed_private_and_no_newer_than_the
 
 fn request(job: &str, store: &Path) -> JobRequest {
     JobRequest {
+        cache: None,
         job: job.into(),
         host: "mac-1".into(),
         memory_bytes: 8 << 30,

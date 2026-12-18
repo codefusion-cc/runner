@@ -34,6 +34,11 @@ pub struct JobRequest {
     /// Whether the job gets a Docker daemon of its own beside its container (`cf-docker`).
     #[serde(default)]
     pub docker: bool,
+    /// The job's cache disk: the daemon's copy of its repository's cache, or an empty file for a first one, which
+    /// the machine gets beside its scratch disk. It is the job's to write; the daemon decides afterwards whether it
+    /// becomes the repository's cache.
+    #[serde(default)]
+    pub cache: Option<PathBuf>,
     /// The trusted class's rules on a host of that class: the guest's gate runs the job only when they let it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<cf_trusted::Policy>,
@@ -110,6 +115,11 @@ impl JobRequest {
         {
             return refuse("the command is empty");
         }
+        if let Some(cache) = &self.cache
+            && !cache.is_absolute()
+        {
+            return refuse("the cache disk's path is not absolute");
+        }
         match (self.guest, &self.macos_store) {
             (GuestKind::Linux, None) => {}
             (GuestKind::Linux, Some(_)) => return refuse("a Linux job names no macOS store"),
@@ -122,12 +132,18 @@ impl JobRequest {
                 if !matches!(self.workload, Workload::ActionsRunner { .. }) {
                     return refuse("a macOS job runs GitHub's Actions runner only");
                 }
+                if self.cache.is_some() {
+                    return refuse("a macOS job gets no cache disk");
+                }
                 if self.docker || self.trusted.is_some() || !self.env.is_empty() {
                     return refuse("a macOS job gets no Docker, no trusted rules and no variables");
                 }
             }
         }
         if self.trusted.is_some() {
+            if self.cache.is_some() {
+                return refuse("a trusted job gets no cache disk");
+            }
             // The gate stands in front of the Actions runner's Worker: a command has none, and Docker is a daemon
             // beside the job that runs before any gate.
             if !matches!(self.workload, Workload::ActionsRunner { .. }) {

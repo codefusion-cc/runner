@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cf_console_client::{
-    Client, Enroll, Error, MAX_BODY_BYTES, MAX_JOB_EVENTS, MAX_RESULTS, MAX_RUNNERS, MAX_SCALE_SETS, Os,
-    Outbox, Report, enroll, is_machine_name,
+    Client, Enroll, Error, MAX_BODY_BYTES, MAX_JOB_CACHE_EVENTS, MAX_JOB_CACHES, MAX_JOB_EVENTS, MAX_RESULTS,
+    MAX_RUNNERS, MAX_SCALE_SETS, Os, Outbox, Report, enroll, is_machine_name,
 };
 use cf_fake_console::FakeConsole;
 use cf_fake_github::httpd::{Handler, Reply, Server};
@@ -295,6 +295,8 @@ async fn a_report_gets_the_answer_and_arrives_as_the_contract_has_it() {
                 io: cf_console_client::Share { some: 20, full: 10 },
             }),
             host_cpu: Some(cf_console_client::Share { some: 730, full: 0 }),
+            disk_read_bytes: Some(0),
+            disk_written_bytes: Some(12 << 30),
         }),
         size: Some("cf-4g".into()),
         counted_bytes: Some(4 << 30),
@@ -325,6 +327,22 @@ async fn a_report_gets_the_answer_and_arrives_as_the_contract_has_it() {
     assert_eq!(sent["status"]["runners"][0]["scaleSet"], 4);
     assert_eq!(sent["status"]["runners"][0]["job"]["runId"], 7);
     assert_eq!(sent["status"]["runners"][0]["usage"]["memoryBytes"], 1 << 30);
+    // The disk figures a console from before them drops, and this one took.
+    assert_eq!(sent["status"]["runners"][0]["usage"]["diskReadBytes"], 0);
+    assert_eq!(
+        sent["status"]["runners"][0]["usage"]["diskWrittenBytes"],
+        12u64 << 30
+    );
+    assert_eq!(
+        sent["status"]["host"]["ioPressure"],
+        json!({"some": 6025, "full": 4210})
+    );
+    assert_eq!(
+        sent["jobs"][0]["machine"]["hostIoPeak"],
+        json!({"some": 9900, "full": 6150})
+    );
+    assert_eq!(sent["jobs"][0]["machine"]["diskReadBytes"], 3u64 << 30);
+    assert_eq!(sent["jobs"][0]["machine"]["diskWrittenBytes"], 41u64 << 30);
     assert_eq!(sent["activity"]["cpuPercent"], 25.0);
     assert_eq!(sent["results"][0]["id"], "old");
     // The Runner's own fields travel with the event; `outOfMemory` is left out when false, as the contract says.
@@ -392,6 +410,12 @@ async fn a_report_the_console_would_refuse_is_not_sent() {
     let mut r = report("mac-a");
     r.status.scale_sets = (0..=MAX_SCALE_SETS).map(scale_set).collect();
     cases.push(("501 scale sets", r));
+    let mut r = report("mac-a");
+    r.status.job_caches = (0..=MAX_JOB_CACHES).map(cache).collect();
+    cases.push(("65 job caches", r));
+    let mut r = report("mac-a");
+    r.status.job_cache_events = (0..=MAX_JOB_CACHE_EVENTS).map(job_cache_event).collect();
+    cases.push(("33 job cache events", r));
     let mut r = report("mac-a");
     r.jobs = vec![cf_console_client::JobEvent {
         runner: String::new(),
@@ -473,6 +497,8 @@ async fn every_bound_at_its_maximum_is_sent_and_accepted() {
             error_at: None,
         })
         .collect();
+    r.status.job_caches = (0..MAX_JOB_CACHES).map(cache).collect();
+    r.status.job_cache_events = (0..MAX_JOB_CACHE_EVENTS).map(job_cache_event).collect();
     w.client.report(&r).await.expect("everything at its maximum");
     assert_eq!(w.fake.job_events().len(), 500);
 }
@@ -482,11 +508,6 @@ async fn a_body_of_exactly_512_kib_is_sent_and_one_byte_more_is_not() {
     let w = world().await;
     // The body is the report with `"protocol":1` added. Events with every text as long as the console takes it
     // (four times its bound) fill most of it, and one more event takes up the rest, a byte at a time.
-    let body_len = |r: &cf_console_client::Report| {
-        let mut value = serde_json::to_value(r).expect("json");
-        value["protocol"] = json!(1);
-        serde_json::to_vec(&value).expect("json").len()
-    };
     let full = |n: usize| cf_console_client::JobEvent {
         repo: Some("r".repeat(800)),
         job: Some("j".repeat(1200)),
@@ -895,6 +916,53 @@ async fn events_with_empty_very_long_and_unicode_names_reach_the_console_as_the_
     assert_eq!(seen[5]["workflow"].as_str().map(|s| s.chars().count()), Some(400));
 }
 
+fn cache(i: usize) -> cf_console_client::JobCache {
+    cf_console_client::JobCache {
+        repo: format!("org/app{i}"),
+        bytes: 1 << 30,
+        written_at: "2026-10-14T10:00:00Z".into(),
+        used_at: "2026-10-14T11:00:00Z".into(),
+    }
+}
+
+fn job_cache_event(i: usize) -> cf_console_client::JobCacheEvent {
+    cf_console_client::JobCacheEvent {
+        at: "2026-10-14T10:00:00Z".into(),
+        repo: format!("org/app{i}"),
+        kind: "evicted".into(),
+        why: None,
+    }
+}
+
+#[test]
+fn job_caches_go_by_their_wire_names_and_a_report_before_them_has_none() {
+    let mut status = support::status("mac-a");
+    status.job_caches = vec![cf_console_client::JobCache {
+        repo: "org/app".into(),
+        bytes: 3 << 30,
+        written_at: "2026-10-14T10:00:00Z".into(),
+        used_at: "2026-10-14T11:00:00Z".into(),
+    }];
+    status.job_cache_events = vec![cf_console_client::JobCacheEvent {
+        at: "2026-10-14T10:00:00Z".into(),
+        repo: "org/app".into(),
+        kind: "discarded".into(),
+        why: Some("only a push, a schedule or a dispatch writes the cache".into()),
+    }];
+    let value = serde_json::to_value(&status).unwrap();
+    assert_eq!(value["jobCaches"][0]["writtenAt"], "2026-10-14T10:00:00Z");
+    assert_eq!(value["jobCaches"][0]["bytes"], 3u64 << 30);
+    assert_eq!(value["jobCacheEvents"][0]["kind"], "discarded");
+    let back: cf_console_client::Status = serde_json::from_value(value).unwrap();
+    assert_eq!(back, status);
+
+    let mut old = serde_json::to_value(support::status("mac-a")).unwrap();
+    assert!(old.get("jobCaches").is_none(), "left out while there are none");
+    old.as_object_mut().unwrap().remove("jobCacheEvents");
+    let read: cf_console_client::Status = serde_json::from_value(old).unwrap();
+    assert!(read.job_caches.is_empty() && read.job_cache_events.is_empty());
+}
+
 #[tokio::test]
 async fn the_peak_without_cache_goes_as_memory_peak_no_cache_bytes_and_is_left_out_when_unknown() {
     let w = world().await;
@@ -1058,6 +1126,116 @@ fn the_cpu_wait_travels_with_the_host_and_a_report_without_it_is_what_it_was() {
         .remove("cpuWait");
     let read: cf_console_client::Status = serde_json::from_value(older).expect("read");
     assert_eq!(read, without);
+}
+
+#[test]
+fn the_disk_figures_are_left_out_when_unknown_and_a_report_without_them_reads_as_none() {
+    let mut without = status("host-g");
+    without.host.as_mut().expect("a host").io_pressure = None;
+    let sent = serde_json::to_value(&without).expect("json");
+    assert!(sent["host"].get("ioPressure").is_none(), "{sent}");
+    let read: cf_console_client::Status = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, without);
+
+    let mut machine = event(1).machine.expect("a machine");
+    let with = machine.clone();
+    machine.host_io_peak = None;
+    machine.disk_read_bytes = None;
+    machine.disk_written_bytes = None;
+    let sent = serde_json::to_value(&machine).expect("json");
+    for key in ["hostIoPeak", "diskReadBytes", "diskWrittenBytes"] {
+        assert!(sent.get(key).is_none(), "{key}: {sent}");
+    }
+    let read: cf_console_client::MachineInfo = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, machine);
+    // The most a counter holds travels as it is.
+    let full = cf_console_client::MachineInfo {
+        disk_written_bytes: Some(u64::MAX),
+        ..with
+    };
+    let sent = serde_json::to_value(&full).expect("json");
+    assert_eq!(sent["diskWrittenBytes"], json!(u64::MAX));
+    let read: cf_console_client::MachineInfo = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, full);
+
+    // A runner's job on a host that keeps no such account.
+    let usage = cf_console_client::RunnerUsage {
+        cpu_percent: 3.0,
+        memory_bytes: 1 << 30,
+        file_bytes: None,
+        stalls: None,
+        host_cpu: None,
+        disk_read_bytes: None,
+        disk_written_bytes: None,
+    };
+    let sent = serde_json::to_value(&usage).expect("json");
+    for key in ["diskReadBytes", "diskWrittenBytes"] {
+        assert!(sent.get(key).is_none(), "{key}: {sent}");
+    }
+    let read: cf_console_client::RunnerUsage = serde_json::from_value(sent).expect("read");
+    assert_eq!(read, usage);
+}
+
+// The disk figures at the most their types hold reach the console, which takes them: it reads none of them yet and
+// drops them, so no bound of its own applies. Once it reads one, its bound for bytes (2^53) does, and this test is
+// where to say so.
+#[tokio::test]
+async fn the_disk_figures_at_the_most_they_hold_are_taken() {
+    let w = world().await;
+    let most = cf_console_client::Share {
+        some: u32::MAX,
+        full: u32::MAX,
+    };
+    let mut report = report("mac-a");
+    report.status.host.as_mut().expect("a host").io_pressure = Some(most);
+    report.status.runners.push(cf_console_client::RunnerStatus {
+        name: "mac-a-j1".into(),
+        scale_set: 4,
+        state: "busy".into(),
+        started: "2026-10-10T08:00:00Z".into(),
+        job: None,
+        usage: Some(cf_console_client::RunnerUsage {
+            cpu_percent: 1.0,
+            memory_bytes: 1 << 30,
+            file_bytes: None,
+            stalls: None,
+            host_cpu: None,
+            disk_read_bytes: Some(u64::MAX),
+            disk_written_bytes: Some(u64::MAX),
+        }),
+        size: None,
+        counted_bytes: None,
+    });
+    let mut job = event(1);
+    let machine = job.machine.as_mut().expect("a machine");
+    machine.host_io_peak = Some(most);
+    machine.disk_read_bytes = Some(u64::MAX);
+    machine.disk_written_bytes = Some(u64::MAX);
+    report.jobs.push(job);
+    w.client.report(&report).await.expect("the console took it");
+    let sent = &w.fake.reports()[0];
+    assert_eq!(
+        sent["status"]["host"]["ioPressure"],
+        json!({"some": u32::MAX, "full": u32::MAX})
+    );
+    let usage = &sent["status"]["runners"][0]["usage"];
+    assert_eq!(
+        (&usage["diskReadBytes"], &usage["diskWrittenBytes"]),
+        (&json!(u64::MAX), &json!(u64::MAX))
+    );
+    let machine = &sent["jobs"][0]["machine"];
+    assert_eq!(
+        (
+            &machine["hostIoPeak"],
+            &machine["diskReadBytes"],
+            &machine["diskWrittenBytes"]
+        ),
+        (
+            &json!({"some": u32::MAX, "full": u32::MAX}),
+            &json!(u64::MAX),
+            &json!(u64::MAX)
+        )
+    );
 }
 
 // added: the hold in force travels as whole seconds at the top of the status, 0 included, and a report without it, a

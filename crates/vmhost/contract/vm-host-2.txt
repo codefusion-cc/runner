@@ -1,4 +1,4 @@
-# What a service and a vm-host of another build share under VMHOST_CONTRACT 1. Written by the daemon's contract_guard; never edited by hand.
+# What a service and a vm-host of another build share under VMHOST_CONTRACT 2. Written by the daemon's contract_guard; never edited by hand.
 job-state field .: struct JobState
 job-state field .job: str, required
 job-state field .pid: u32, required
@@ -48,6 +48,9 @@ job-state field .host_cpu_at: optional u64, may be left out
 job-state field .host_cpu_peak: optional struct Psi, may be left out
 job-state field .host_cpu_peak.some: u32, required
 job-state field .host_cpu_peak.full: u32, required
+job-state field .host_io_peak: optional struct Psi, may be left out
+job-state field .host_io_peak.some: u32, required
+job-state field .host_io_peak.full: u32, required
 job-state field .disk_read_bytes: optional u64, may be left out
 job-state field .disk_written_bytes: optional u64, may be left out
 job-state field .oom: optional struct OomEvent, may be left out
@@ -101,8 +104,13 @@ job-state field .end.summary.oom.largest[].pid: u32, required
 job-state field .end.summary.oom.largest[].name: str, required
 job-state field .end.summary.oom.largest[].memory_bytes: u64, required
 job-state field .end.summary.wall_ms: u64, required
+job-state field .end.summary.cache: optional struct CacheEnd, may be left out
+job-state field .end.summary.cache.found: CacheFound::reused, required
+job-state field .end.summary.cache.clean: bool, required
+job-state field .end.summary.cache.docker: optional bool, may be left out
 job-state field .end.at: u64, required
 job-state least: {"job":"j0000001","pid":4242,"started_at":1700000000,"stage":"running","vm_bytes":2147483648,"limit_bytes":1073741824,"cpus":2,"image":"1.2.3","boots":2}
+values CacheFound: ["fresh","reused","replaced"]
 values Stage: ["booting","running","stopping","done","killing","ended"]
 values End: ["ok","oom","evicted-memory","evicted-disk","timeout","guest-lost","host-slept","failed","cancelled","boot-failed"]
 values GuestEnd: [{"kind":"exited"},{"kind":"stopped","reason":"cancelled"},{"kind":"stopped","reason":"timeout"},{"kind":"stopped","reason":"evicted-memory"},{"kind":"stopped","reason":"evicted-disk"},{"kind":"stopped","reason":"host-slept"}]
@@ -133,12 +141,13 @@ job-request field .env[].0: str
 job-request field .env[].1: str
 job-request field .deadline_s: u64, required
 job-request field .docker: bool, may be left out
+job-request field .cache: optional str, may be left out
 job-request field .trusted: optional map, may be left out
 job-request field .trusted{key}: str
 job-request field .trusted{}: map
 job-request field .guest: GuestKind::macos, may be left out
 job-request field .macos_store: optional str, may be left out
-job-request least: {"job":"j0000001","host":"host-a","memory_bytes":2147483648,"cpus":2,"scratch_bytes":8589934592,"image":"1.2.3","workload":{"kind":"actions-runner","jit_config":"jit"},"env":[],"deadline_s":3600,"docker":false}
+job-request least: {"job":"j0000001","host":"host-a","memory_bytes":2147483648,"cpus":2,"scratch_bytes":8589934592,"image":"1.2.3","workload":{"kind":"actions-runner","jit_config":"jit"},"env":[],"deadline_s":3600,"docker":false,"cache":null}
 workload field .: struct Workload
 workload field .kind: str, required
 workload field .jit_config: str, required

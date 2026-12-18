@@ -638,6 +638,7 @@ async fn the_token_shows_in_no_debug_print_of_the_machines_request() {
         end_by_ms: None,
         blocked: Vec::new(),
         docker: false,
+        cache: false,
         trusted: None,
     };
     assert!(!format!("{message:?}").contains(run.token.expose().as_str()));

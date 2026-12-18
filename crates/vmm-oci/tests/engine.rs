@@ -89,6 +89,7 @@ fn initramfs() -> Vec<u8> {
 
 fn request(job: &str, script: &str, deadline_s: u64) -> JobRequest {
     JobRequest {
+        cache: None,
         job: job.into(),
         host: "it".into(),
         memory_bytes: 512 << 20,

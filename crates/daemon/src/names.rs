@@ -83,6 +83,8 @@ pub struct ServePolicy {
     pub docker_repos: Vec<String>,
     /// The most Docker jobs at once ([`crate::machines::MachineConfig::docker_max_jobs`]).
     pub docker_max_jobs: usize,
+    /// How many bytes jobs' caches may hold together; 0 keeps none.
+    pub cache_bytes: u64,
     /// The host labels this host has ([`cf_workflows::is_host_label`]): a set that asks for others is left to
     /// the hosts that have them.
     pub host_labels: Vec<String>,
@@ -114,6 +116,7 @@ impl Default for ServePolicy {
             public_repos: Vec::new(),
             docker_repos: Vec::new(),
             docker_max_jobs: 1,
+            cache_bytes: 0,
             host_labels: Vec::new(),
             only_labels: Vec::new(),
             first_labels: Vec::new(),
@@ -198,12 +201,14 @@ mod tests {
 
     fn repo(name: &str, private: bool) -> Repo {
         Repo {
+            id: 1,
             full_name: name.into(),
             pushed_at: None,
             html_url: String::new(),
             private,
             archived: false,
             disabled: false,
+            default_branch: Some("main".into()),
         }
     }
 
@@ -406,7 +411,7 @@ mod tests {
         for labels in [
             &["cf-8g", "cf-linux"][..],
             &["cf-8g", "cf-macos", "cf-linux"],
-            &["cf-8g", "cf-mini"],
+            &["cf-8g", "cf-spare"],
         ] {
             assert!(!mac.serves_labels(&set(labels)), "{labels:?}");
         }
