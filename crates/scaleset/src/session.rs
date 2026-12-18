@@ -125,6 +125,11 @@ impl MessageSession {
         self.inner.scale_set_id
     }
 
+    /// GitHub's id of the session.
+    pub fn session_id(&self) -> String {
+        self.state().session_id.clone()
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
     }

@@ -324,6 +324,7 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
         status: Some(crate::holds::status_file(state)),
         settings: setup.settings,
         held_key: setup.held_key,
+        sessions: Some(crate::sessions::sessions_dir(state)),
         log: Some(crate::log_tail::log_file(state)),
     });
     Ok((machines, service))
