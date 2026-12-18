@@ -1,7 +1,7 @@
 //! Jobs' caches: one disk per repository with npm's cache, pnpm's store and a Docker job's daemon data (images,
 //! build cache), which spares a job the downloads, pulls and builds the one before it made.
 //!
-//! Every job gets a copy of its repository's cache that shares every block until written (APFS's clonefile, Linux's
+//! Each eligible job gets a copy of its repository's cache that shares every block until written (APFS's clonefile, Linux's
 //! reflink; a host without either keeps no cache), and writes only that copy, so jobs that run at once never write
 //! the same file. Once the job is over the copy becomes the repository's cache only when everything says it may
 //! ([`refusal`]): GitHub's word that the job succeeded, on a push, a schedule or a dispatch, of a workflow of the

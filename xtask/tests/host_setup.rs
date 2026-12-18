@@ -499,7 +499,7 @@ fn merged(now: &str, last: &str, owned: &str, settings: &str) -> Result<serde_js
     }
 }
 
-const OWNED: &str = r#"{"machine": "lon1", "class": null, "sandbox": null, "engine": null, "state_dir": "/s", "build_folder": null, "image": "i1",
+const OWNED: &str = r#"{"machine": "linux-1", "class": null, "sandbox": null, "engine": null, "state_dir": "/s", "build_folder": null, "image": "i1",
     "console": "https://c", "github_api": null, "use": "dedicated"}"#;
 
 #[test]
@@ -507,7 +507,7 @@ fn a_first_configuration_is_the_owned_keys_without_nulls_and_the_settings() {
     assert_eq!(
         merged("{}", "{}", OWNED, r#"{"ci_memory_gb": 10.6, "ci_cpus": 6}"#),
         Ok(serde_json::json!({
-            "machine": "lon1", "state_dir": "/s", "image": "i1", "console": "https://c", "use": "dedicated",
+            "machine": "linux-1", "state_dir": "/s", "image": "i1", "console": "https://c", "use": "dedicated",
             "ci_memory_gb": 10.6, "ci_cpus": 6
         }))
     );
@@ -515,14 +515,14 @@ fn a_first_configuration_is_the_owned_keys_without_nulls_and_the_settings() {
 
 #[test]
 fn keys_the_runner_or_the_console_set_stay_and_settings_left_out_go() {
-    let now = r#"{"machine": "lon1", "state_dir": "/s", "image": "i0", "console": "https://c", "use": "dedicated",
+    let now = r#"{"machine": "linux-1", "state_dir": "/s", "image": "i0", "console": "https://c", "use": "dedicated",
         "build_folder": "/home/r/runner", "github_api": "http://127.0.0.1:1", "class": "trusted",
         "max_jobs": 2, "ci_memory_gb": 10, "ci_cpus": 6, "vcpus": {"cf-4g": 2}}"#;
     let last = r#"{"ci_memory_gb": 10, "ci_cpus": 6, "vcpus": {"cf-4g": 2}}"#;
     assert_eq!(
         merged(now, last, OWNED, r#"{"ci_memory_gb": 10.6}"#),
         Ok(serde_json::json!({
-            "machine": "lon1", "state_dir": "/s", "image": "i1", "console": "https://c", "use": "dedicated",
+            "machine": "linux-1", "state_dir": "/s", "image": "i1", "console": "https://c", "use": "dedicated",
             "max_jobs": 2, "ci_memory_gb": 10.6
         })),
         "the console's max_jobs stays; ci_cpus and vcpus, set by the last run alone, go; an owned key now null goes"
@@ -701,14 +701,14 @@ const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc
 #[test]
 fn each_step_takes_only_its_own_options() {
     let this = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-    let base = ["--machine", "lon1", "--console", "https://console.example"];
+    let base = ["--machine", "linux-1", "--console", "https://console.example"];
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
             vec!["install", "--code-file", "/root/code"],
             "install takes no code; enroll does",
         ),
         (
-            vec!["enroll", "--machine", "lon1"],
+            vec!["enroll", "--machine", "linux-1"],
             "enroll takes --machine from the configuration",
         ),
         (
@@ -832,7 +832,7 @@ fn right_options_get_as_far_as_asking_for_root() {
         return;
     }
     let this = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-    let base = ["--machine", "lon1", "--console", "https://console.example"];
+    let base = ["--machine", "linux-1", "--console", "https://console.example"];
     for args in [
         [
             &["install"][..],
@@ -1117,6 +1117,87 @@ fn the_gate_takes_only_a_whole_commit() {
         assert_eq!(said, "", "{commit:?}");
     }
     assert_eq!(api.requests().len(), 0);
+}
+
+/// `console_overrides` of the script, sourced: the host's configuration and the console's settings; its lines.
+fn console_overrides(host: &str, console: &str) -> Vec<String> {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/host-setup.sh");
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            "source \"$1\" && console_overrides \"$2\" \"$3\"",
+            "bash",
+            script,
+            host,
+            console,
+        ])
+        .output()
+        .expect("bash runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("text")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A host's run says each setting the console holds over the host's, with the host's value that applies once the
+/// console clears it, or its default.
+#[test]
+fn each_setting_the_console_holds_over_the_hosts_is_said() {
+    assert_eq!(
+        console_overrides(
+            r#"{"machine": "mac-host", "ci_memory_gb": 30, "repos": ["org/app"]}"#,
+            r#"{"ci_memory_gb": 24, "max_jobs": 2, "vcpus": {"cf-4g": 2}, "repos": ["org/app", "org/ops"]}"#,
+        ),
+        [
+            "ci_memory_gb: the console set 24; the host's 30 applies once the console clears it",
+            "max_jobs: the console set 2; the host's default applies once the console clears it",
+            r#"vcpus: the console set {"cf-4g":2}; the host's default applies once the console clears it"#,
+            r#"repos: the console set ["org/app","org/ops"]; the host's ["org/app"] applies once the console clears it"#,
+        ]
+    );
+    assert_eq!(
+        console_overrides("{}", "{}"),
+        Vec::<String>::new(),
+        "a console that sets nothing"
+    );
+    assert_eq!(
+        console_overrides("{}", r#"{"x\u001b]0;t\u0007\nhost-setup: fake": 1}"#),
+        [
+            r#""x\u001b]0;t\u0007\nhost-setup: fake": the console set 1; the host's default applies once the console clears it"#
+        ],
+        "a key no Runner knows never reaches the terminal raw"
+    );
+    assert_eq!(
+        console_overrides("{}", "[1]"),
+        ["the console's settings are no JSON object; the Runner keeps them aside when it starts"]
+    );
+}
+
+/// The script reads the console's file and never writes, moves or removes it: the console's settings are the
+/// console's to change.
+#[test]
+fn the_script_never_writes_the_consoles_settings() {
+    let script = include_str!("../../scripts/host-setup.sh");
+    let lines: Vec<&str> = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| line.contains("console-settings") || line.contains("console_file"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "  local console_file=$state/console-settings.json overrides line",
+            "  if [[ -f $console_file ]]; then",
+            "      console_overrides \"$wanted\" \"$(user_file \"$console_file\" 2>/dev/null | head -c 65537 | jq -c . 2>/dev/null || echo null)\" 2>/dev/null",
+        ],
+        "read through user_file alone"
+    );
 }
 
 /// What a release's download server does with one request for a file.

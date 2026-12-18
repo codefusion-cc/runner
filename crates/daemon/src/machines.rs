@@ -156,6 +156,12 @@ pub struct MachineFacts {
     pub pressure_peak: Option<Pressure>,
     /// The worst wait of the machine's vCPUs for the host's CPUs.
     pub host_cpu_peak: Option<Psi>,
+    /// The worst wait of the host's tasks for its disks while the machine ran.
+    pub host_io_peak: Option<Psi>,
+    /// What the job's machines read from the host's disks, in bytes.
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them, in bytes.
+    pub disk_written_bytes: Option<u64>,
 }
 
 /// Where job reports go: the console's queue.
@@ -219,6 +225,10 @@ pub struct MachineStatus {
     pub pressure: Option<Pressure>,
     /// How long the machine's vCPUs waited for the host's CPUs over the last 10 s.
     pub host_cpu: Option<Psi>,
+    /// What the job's machines read from the host's disks so far, in bytes.
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them so far, in bytes.
+    pub disk_written_bytes: Option<u64>,
     /// GitHub's job, once it took one.
     pub github: Option<GithubJob>,
 }
@@ -725,7 +735,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             }
             let slot = match (alive, size) {
                 (true, Some(size)) => {
-                    let grant = inner.budget.adopt_in_turn(size, &turn_of_kind(record.capped()));
+                    // With the vCPUs it was started with: the console may have changed its size's since.
+                    let grant = if record.cpus == 0 {
+                        inner.budget.adopt_in_turn(size, &turn_of_kind(record.capped()))
+                    } else {
+                        inner.budget.adopt_booked(size, record.cpus)
+                    };
                     inner.grants.insert(grant.slot, grant);
                     if let Some(kind) = record.capped() {
                         inner.capped.insert(grant.slot, kind);
@@ -914,9 +929,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         self.lock().deaf = true;
     }
 
-    /// New numbers for the budget.
+    /// New numbers for the budget, from its next decision on. Machines that run keep what they were granted and
+    /// nothing is stopped; with less room, nothing new starts until what runs fits. The scalers ask again at once.
     pub fn set_settings(&self, settings: Settings) -> Result<(), cf_budget::SettingsError> {
-        self.lock().budget.set_settings(settings)
+        self.lock().budget.set_settings(settings)?;
+        self.ring();
+        Ok(())
     }
 
     /// Reads the Mac, lets the budget and every machine's lifecycle see the time that passed, and does what they
@@ -1388,6 +1406,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             wall_ms: summary.map(|s| s.wall_ms),
             pressure_peak: job.last.as_ref().and_then(|s| s.pressure_peak),
             host_cpu_peak: job.last.as_ref().and_then(|s| s.host_cpu_peak),
+            host_io_peak: job.last.as_ref().and_then(|s| s.host_io_peak),
             disk_read_bytes: job.last.as_ref().and_then(|s| s.disk_read_bytes),
             disk_written_bytes: job.last.as_ref().and_then(|s| s.disk_written_bytes),
             message: vm_end.and_then(|e| e.message.clone()),
@@ -1435,6 +1454,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             ran_job,
             disk_read_bytes = ended.and_then(|e| e.disk_read_bytes),
             disk_written_bytes = ended.and_then(|e| e.disk_written_bytes),
+            host_io_peak = ?ended.and_then(|e| e.host_io_peak),
             "machine gone"
         );
         self.roster.remove(&runner);
@@ -2101,6 +2121,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                         .and_then(|s| Some(s.cpu_load?.min(s.cpus.saturating_mul(100)))),
                     pressure: job.last.as_ref().and_then(|s| s.usage.as_ref()?.pressure),
                     host_cpu: job.last.as_ref().and_then(|s| s.host_cpu),
+                    disk_read_bytes: job.last.as_ref().and_then(|s| s.disk_read_bytes),
+                    disk_written_bytes: job.last.as_ref().and_then(|s| s.disk_written_bytes),
                     github: reported_job(&job.record),
                 })
                 .collect(),
@@ -2266,6 +2288,9 @@ fn facts(record: &Record) -> MachineFacts {
         wall_ms: ended.and_then(|e| e.wall_ms),
         pressure_peak: ended.and_then(|e| e.pressure_peak),
         host_cpu_peak: ended.and_then(|e| e.host_cpu_peak),
+        host_io_peak: ended.and_then(|e| e.host_io_peak),
+        disk_read_bytes: ended.and_then(|e| e.disk_read_bytes),
+        disk_written_bytes: ended.and_then(|e| e.disk_written_bytes),
     }
 }
 
@@ -2895,7 +2920,7 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
             .zip(
                 spec.cache
                     .as_ref()
-                    .filter(|_| macos.is_none() && self.config.trusted.is_none()),
+                    .filter(|_| macos.is_none() && self.config.trusted.is_none() && !spec.size.is_deploy()),
             )
             .and_then(|(caches, terms)| caches.prepare(&name, &spec.repo, terms, wall));
         let request = JobRequest {

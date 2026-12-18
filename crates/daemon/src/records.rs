@@ -67,6 +67,9 @@ pub struct Ending {
     /// The worst wait of the machine's vCPUs for the host's CPUs.
     #[serde(default)]
     pub host_cpu_peak: Option<Psi>,
+    /// The worst wait of the host's tasks for its disks while the job's machine ran.
+    #[serde(default)]
+    pub host_io_peak: Option<Psi>,
     /// What the job's machines read from the host's disks, in bytes.
     #[serde(default)]
     pub disk_read_bytes: Option<u64>,

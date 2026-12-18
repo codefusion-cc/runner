@@ -1078,7 +1078,7 @@ async fn the_log_names_a_jobs_start_by_githubs_time_and_says_how_late_its_word_c
 // --- two repositories whose scale sets have the same number --------------------------------------------------------
 
 /// An Actions runner this Mac has for another repository's scale set, which GitHub gave the number this one has:
-/// GitHub counts scale sets within a repository. The Air and the mini, 2026-10-12: four repositories' scale sets
+/// GitHub counts scale sets within a repository. Two Mac hosts, 2026-10-12: four repositories' scale sets
 /// were number 6 on one and number 7 on the other.
 fn of_another_repository(h: &Harness, name: &str, ticket: Option<Ticket>, age: Duration) -> Runner {
     Runner {
@@ -1703,13 +1703,13 @@ struct Offer {
     offered: usize,
 }
 
-/// The mini under a steady cf-2g load of another scale set, three 10-minute jobs a third apart, and a cf-6g job its
+/// The Mac host under a steady cf-2g load of another scale set, three 10-minute jobs a third apart, and a cf-6g job its
 /// own scale set is assigned once the load is steady: smaller jobs pass it until room is made again, past
 /// [`cf_daemon::PLACE_LIMIT`]. The scale set polls every 5 s. With `take_back`, GitHub takes the job back after 5
 /// minutes in line, and hands it here again at the first poll that offers room for it. Says what each poll offered
 /// while room was made again, and after how many seconds the cf-6g's machine started.
 async fn a_cf6g_passed_by_cf2g_jobs(take_back: bool) -> (Vec<Offer>, Option<u64>) {
-    let h = harness_on(support::world::mini(), Options::default()).await;
+    let h = harness_on(support::world::mac16(), Options::default()).await;
     let mut cf6g = h.scaler_of_size(cf_budget::Size::G6);
     let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
     let load = support::world::Load::thirds(cf_budget::Size::G2, LOAD_JOB_S);
@@ -1789,17 +1789,17 @@ async fn a_cf6g_taken_back_past_the_place_limit_is_offered_room_again_and_starts
     );
 }
 
-/// What a cf-6g scale set with `places` jobs in line offers GitHub on the mini beside a cf-4g, whose job holds the
+/// What a cf-6g scale set with `places` jobs in line offers GitHub on the Mac host beside a cf-4g, whose job holds the
 /// memory a cf-6g needs: at 9:59, at 10:00 when they are past the place limit, at 11:59, at 12:00 when room is made again for the
 /// size, at 41:59, and at 42:00 when that room ends.
 async fn offers_past_the_place_limit(places: i64) -> Vec<usize> {
-    let h = harness_on(support::world::mini(), Options::default()).await;
+    let h = harness_on(support::world::mac16(), Options::default()).await;
     let mut cf6g = h.scaler_of_size(cf_budget::Size::G6);
     let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
     let runner = w.running_sized(cf_budget::Size::G4).await;
     let job = cf_daemon::names::job_name(&runner);
-    w.parts.vms.usage(job, support::world::MINI_PEAK, 0);
-    w.parts.vms.resident(job, Some(support::world::MINI_HELD));
+    w.parts.vms.usage(job, support::world::MAC16_PEAK, 0);
+    w.parts.vms.resident(job, Some(support::world::MAC16_HELD));
     h.machines
         .with_host(|host| host.set(|r| r.available_bytes = 5 * cf_budget::GIB));
     pass(&h.machines, 1);
@@ -1831,7 +1831,7 @@ async fn offers_past_the_place_limit(places: i64) -> Vec<usize> {
     offers
 }
 
-// added: the place is spared only while room is made again. A cf-6g that never fits beside a cf-4g on the mini is past
+// added: the place is spared only while room is made again. A cf-6g that never fits beside a cf-4g on the Mac host is past
 // the place limit at 10:00 and offered nothing, as on main; room is made again at 12:00 and its place is offered for
 // the 30 minutes of it; at 42:00 that room ends and the place is past the limit again.
 #[tokio::test]
@@ -1991,22 +1991,22 @@ async fn a_job_assigned_and_started_here_never_reads_as_left() {
     assert_eq!(left_jobs(&h), []);
 }
 
-/// The mini with a cf-4g machine of 2 vCPUs of another scale set running, holding 4109 MiB, and a cf-6g scale set of
+/// The Mac host with a cf-4g machine of 2 vCPUs of another scale set running, holding 4109 MiB, and a cf-6g scale set of
 /// `reach` that polls every 5 s for 15 minutes. Its first poll finds room, GitHub assigns it its job, and the Mac's
 /// other programs take the memory before the job starts; GitHub takes the job back a minute later. Says what each
 /// poll offered after that, and whether the host held the other sizes back for the job while it was here and after.
 async fn a_cf6g_job_taken_back(reach: Reach) -> (Vec<usize>, bool, bool) {
-    let mut settings = support::world::mini();
+    let mut settings = support::world::mac16();
     settings.vcpus[cf_budget::Size::G4.index()] = 2;
     let h = harness_on(settings, Options::default()).await;
     let mut w = support::world::World::beside(h.parts.clone(), h.clock.clone(), h.machines.clone());
     let runner = w.running_sized(cf_budget::Size::G4).await;
     w.parts
         .vms
-        .usage(cf_daemon::names::job_name(&runner), support::world::MINI_PEAK, 0);
+        .usage(cf_daemon::names::job_name(&runner), support::world::MAC16_PEAK, 0);
     w.parts.vms.resident(
         cf_daemon::names::job_name(&runner),
-        Some(support::world::MINI_HELD),
+        Some(support::world::MAC16_HELD),
     );
     h.machines
         .with_host(|host| host.set(|r| r.available_bytes = 14 * cf_budget::GIB));

@@ -28,11 +28,11 @@ pub struct Options {
     /// seen at GitHub (the probes ran 2026-10-12 against a throwaway repository, `docs/github-protocol.md`):
     ///
     /// - It looks at its queue when a job is queued, ends, is cancelled or is taken elsewhere. Seen: probes E, I and
-    ///   J2 (a job queued, or one GitHub took back, and waiting jobs were assigned within a second); the Mac mini's
+    ///   J2 (a job queued, or one GitHub took back, and waiting jobs were assigned within a second); a Mac host's
     ///   log at 18:52:50 (a job queued, a burst of assignments). That an end makes it look is inferred from the log.
     /// - It looks at no other time unless a test says so ([`FakeGithub::github_looks`]). Seen: GitHub also looks by
     ///   itself, sometimes within 30 s of room (probes J1, I2), sometimes after 2.5 minutes (A, G), sometimes not in
-    ///   3 minutes (J2, J3), and not for 13 minutes on the mini (18:39 to 18:52). Nothing the Runner does makes it
+    ///   3 minutes (J2, J3), and not for 13 minutes on a Mac host (18:39 to 18:52). Nothing the Runner does makes it
     ///   look: not a session opened (probes E, F), not a scale set updated (I1, L), not an Actions runner registered
     ///   (J1 to J3, L), but for one registered outside any scale set that comes online (N,
     ///   [`FakeGithub::runner_online`]).
@@ -308,8 +308,8 @@ fn rfc3339(epoch: i64) -> String {
         .expect("format")
 }
 
-/// IMF-fixdate, the form of an HTTP `Date` header.
-fn http_date(epoch: i64) -> String {
+/// IMF-fixdate, the form of an HTTP `Date` header: what GitHub's `Date` says at `epoch`.
+pub fn http_date(epoch: i64) -> String {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -644,6 +644,11 @@ impl FakeGithub {
         if let Some(repo) = self.lock().repos.get_mut(full_name) {
             repo.private = private;
         }
+    }
+
+    /// Takes a repository out of the App's installation, as its owner can at any time.
+    pub fn remove_repo(&self, full_name: &str) {
+        self.lock().repos.remove(full_name);
     }
 
     /// Sets a workflow file of a repository.
@@ -1358,6 +1363,17 @@ impl FakeGithub {
                     .collect();
                 Reply::json(&json!({"total_count": repos.len(), "repositories": repos}))
             }),
+            // Asked with no token, as anyone may: a public repository is shown, a private one is not there (404),
+            // as GitHub answers a stranger.
+            ("GET", ["repos", owner, repo]) => {
+                let st = self.lock();
+                match st.repos.get(&format!("{owner}/{repo}")) {
+                    Some(found) if !found.private => {
+                        Reply::json(&json!({"full_name": format!("{owner}/{repo}"), "private": false, "visibility": "public"}))
+                    }
+                    _ => Reply::status_json(404, &json!({"message": "Not Found"})),
+                }
+            }
             ("GET", ["repos", owner, repo, "contents", ".github", "workflows"]) => {
                 let name = format!("{owner}/{repo}");
                 // With an ETag, and 304 to a request that names it, as GitHub does.
@@ -1815,8 +1831,8 @@ impl FakeGithub {
     }
 }
 
-/// How long GitHub leaves a job with a scale set whose Actions runner does not take it. Seen: probe J2 and the Mac
-/// mini at 18:57:52 (`docs/github-protocol.md`).
+/// How long GitHub leaves a job with a scale set whose Actions runner does not take it. Seen: probe J2 and a Mac
+/// host at 18:57:52 (`docs/github-protocol.md`).
 pub const TAKE_BACK_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Takes back every assignment no Actions runner took within [`TAKE_BACK_AFTER`]: the scale set hears a

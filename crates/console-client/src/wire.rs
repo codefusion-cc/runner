@@ -2,6 +2,8 @@
 //!
 //! Times are RFC 3339 strings. A field the console treats as optional is left out when it is `None`.
 
+use std::collections::BTreeMap;
+
 use cf_secret::Secret;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -111,6 +113,11 @@ pub struct HostStatus {
     /// from before it said it; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_wait: Option<CpuWait>,
+    /// How long the host's tasks waited for its disks over the last 10 s, all its machines together (Linux's
+    /// `/proc/pressure/io`). Left out on a Mac, on a kernel without it, and by a Runner from before it said it; a
+    /// console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_pressure: Option<Share>,
 }
 
 /// How long a host's machines waited for its CPUs. `Status::overcommit_wait_percent` is the owner's limit: over it,
@@ -455,6 +462,13 @@ pub struct RunnerUsage {
     /// How long the machine's CPUs waited for the host's, which the job cannot see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu: Option<Share>,
+    /// What the job's machines read from the host's disks so far, in bytes: every boot's machine added up. Left out
+    /// where the host keeps no such account (a Mac, a container) and by a Runner from before it said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them so far, in bytes, the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_written_bytes: Option<u64>,
 }
 
 /// A share of the last 10 s a resource stalled work, from the kernel's pressure stall information, in hundredths of a
@@ -553,8 +567,8 @@ pub struct Status {
     pub memory_for_jobs_bytes: Option<u64>,
     /// What the vCPUs of all machines may add up to, in percent of the CPUs CI may use, as the host runs with it:
     /// 100 (no overcommit) to 200. 100 on a host that may not overcommit, a trusted one or a Mac, whatever
-    /// its file says. Read from the host's settings file at start; the console's `settings` command does not change
-    /// it. Left out by a Runner from before it said it; a console from before ignores it.
+    /// its file says. On a headless host that may overcommit, this includes the console's live changes.
+    /// Left out by a Runner from before it said it; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_overcommit_percent: Option<u32>,
     /// How long a job GitHub assigned that cannot start yet holds the host, in whole seconds, as the host runs with
@@ -567,7 +581,7 @@ pub struct Status {
     /// The most the running machines' vCPUs may wait for the host's CPUs, in percent of the time, under which a
     /// machine still starts past the CPUs: 10 to 100, as the host runs with it. 100 stops nothing, and is what a
     /// host whose vCPUs add up to no more than its CPUs says, `cpu_overcommit_percent` rounded down included. Read
-    /// from the host's settings file at start, like `cpu_overcommit_percent`. Left out by a Runner from before it
+    /// from the host's settings file at start. Left out by a Runner from before it
     /// said it; a console from before ignores it. Deploys and jobs put first are not held to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overcommit_wait_percent: Option<u32>,
@@ -811,6 +825,30 @@ pub struct JobLimits {
     /// The `owner/name` repositories it serves; empty for every private one the Runners App sees.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// How far all machines' vCPUs may add up past the CPUs, in percent, 100 for not at all. Experimental, and left
+    /// out on a host that never overcommits: a Mac, or a trusted host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_overcommit_percent: Option<u32>,
+    /// The memory CI's machines may hold at once, in GB of 2^30 bytes with each machine's overhead; left out when the
+    /// budget's defaults bound it, and by a Runner before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_memory_gb: Option<f64>,
+    /// The CPUs CI's machines may take together. Left out by a Runner before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_cpus: Option<u32>,
+    /// The vCPUs of a machine of each size, by its label. Empty from a Runner before it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vcpus: BTreeMap<String, u32>,
+    /// Where each setting the console can set comes from, by its name: `console`, `host` (the host's settings file)
+    /// or `default`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, String>,
+    /// What the host's settings file says of each setting the console sets, `null` for the default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_values: BTreeMap<String, serde_json::Value>,
+    /// Why the console's settings are not applied: the Runner runs on the host's file alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_settings_not_applied: Option<String>,
 }
 
 /// The settings of the cf-runners manager, which the console can change with a `settings` command. The Runner
@@ -865,8 +903,8 @@ pub enum JobKind {
     Completed,
 }
 
-/// How a job's machine was sized and what it used. The console reads `limitBytes`, `memoryPeakBytes`, `stallsPeak`
-/// and `hostCpuPeak` and drops the fields it does not know; a malformed `machine` is read as not sent, never refused.
+/// How a job's machine was sized and what it used. The console drops the fields it does not know; a malformed
+/// `machine` is read as not sent, never refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineInfo {
@@ -907,6 +945,21 @@ pub struct MachineInfo {
     /// The worst wait of the machine's CPUs for the host's, over 10 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu_peak: Option<Share>,
+    /// The worst wait of the host's tasks for its disks while the job's machine ran, each share's worst on its own:
+    /// the kernel's `avg10`, the share of the 10 s before a reading, read while the machine was up, the last reading
+    /// the one before it ended. A figure of the host that the jobs beside this one share
+    /// ([`HostStatus::io_pressure`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_io_peak: Option<Share>,
+    /// What the job's machines read from the host's disks, in bytes, over the whole job: the reads that reached
+    /// storage. A read the host's page cache served, as of the shared read-only root image another machine read
+    /// first, is not counted; the machine that missed the cache is charged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them, in bytes, over the whole job: what their processes wrote, writes cancelled before
+    /// they reached the disk not taken off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_written_bytes: Option<u64>,
 }
 
 /// One thing that happened to a job, kept until the console has it.
@@ -1009,6 +1062,62 @@ pub struct Report {
     pub jobs: Vec<JobEvent>,
     /// What came of commands, at most 50.
     pub results: Vec<CommandResult>,
+    /// What came of the outside looks at game servers the console asked for ([`Answer::probes`]), at most
+    /// [`MAX_PROBE_RESULTS`], each kept until a report that carried it was answered. Left out while there are none;
+    /// a console from before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_results: Vec<ProbeResult>,
+}
+
+/// The most targets the Runner looks at: those past it in an answer are left out.
+pub const MAX_PROBE_TARGETS: usize = 8;
+/// The most probe results in one report.
+pub const MAX_PROBE_RESULTS: usize = 16;
+/// The most characters of a target's name.
+pub const PROBE_NAME_MAX: usize = 64;
+/// How often the Runner looks at its targets when the console does not say: `probeEverySeconds`.
+pub const PROBE_EVERY_DEFAULT_S: u64 = 120;
+/// The least and most of `probeEverySeconds`: anything else is held to these.
+pub const PROBE_EVERY_BOUNDS_S: (u64, u64) = (30, 3600);
+
+/// A game server the console asks this host to look at from outside, as a player would: `{name, host, port, kind}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeTarget {
+    /// The console's name for it, which the result names, 1 to [`PROBE_NAME_MAX`] characters.
+    pub name: String,
+    /// Its host name or address.
+    pub host: String,
+    /// Its query port.
+    pub port: u16,
+    /// How to ask it: `a2s` (one `A2S_INFO` query, `cf-a2s`) is the one kind there is. Another is not asked.
+    pub kind: String,
+}
+
+/// What one look at a [`ProbeTarget`] found. Of the server's answer only its name and player counts: never a player.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    /// The target's name.
+    pub target: String,
+    /// Whether it answered.
+    pub ok: bool,
+    /// When the look began, RFC 3339.
+    pub at: String,
+    /// Milliseconds from the query to its answer, challenge included; left out when it did not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// The name the server answered with, at most `cf_a2s::NAME_CHARS` characters, no control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_name: Option<String>,
+    /// Players on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub players: Option<u32>,
+    /// The most players it takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    /// Why it did not answer, at most 200 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A command the console wants the host to run.
@@ -1079,6 +1188,39 @@ pub struct Answer {
         skip_serializing_if = "Option::is_none"
     )]
     pub chase: Option<Chase>,
+    /// Game servers to look at from outside, each every [`Answer::probe_every_seconds`]; left out (and so none) when
+    /// the console asks for none. A Runner from before ignores it. Read loosely: an entry this does not read (a
+    /// field missing or of another type) is left out, and a value that is no list is none, so a probe never makes
+    /// the rest of the answer unread.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "loose_probes"
+    )]
+    pub probes: Vec<ProbeTarget>,
+    /// Seconds between looks at the probes; [`PROBE_EVERY_DEFAULT_S`] when left out or not a whole number of them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "loose_seconds"
+    )]
+    pub probe_every_seconds: Option<u64>,
+}
+
+/// [`Answer::probes`]: the entries read as [`ProbeTarget`]s, the others left out; none for a value that is no list.
+fn loose_probes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ProbeTarget>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// [`Answer::probe_every_seconds`]: a whole number of seconds, or none.
+fn loose_seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_u64())
 }
 
 /// What the console's answer says in `chase` ([`Answer::chase`]), once the key is there.

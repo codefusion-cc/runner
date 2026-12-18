@@ -69,6 +69,13 @@ pub(crate) fn memory_pressure(root: &Path) -> Result<Option<Psi>, HostError> {
     }
 }
 
+/// `/proc/pressure/io`: how long tasks waited for the host's disks. `None` on a kernel without the file, and for one
+/// that cannot be read or says something else: nothing the budget decides reads it, so a file it cannot make sense of
+/// fails no reading.
+pub fn io_pressure(root: &Path) -> Option<Psi> {
+    parse::psi(&text(root, "/proc/pressure/io").ok()?).ok()
+}
+
 /// The names in a folder that start with `prefix`, sorted; none when the folder is not there.
 fn entries(root: &Path, folder: &str, prefix: &str) -> Vec<String> {
     let Ok(listing) = std::fs::read_dir(under(root, folder)) else {

@@ -16,7 +16,7 @@ not yet to be reused.
 
 The Runner takes jobs from GitHub and runs each in a machine of its own, as a service of the Mac. It has run so
 against a fake GitHub and a fake console with real machines (`cargo xtask it --only service`), and on 2026-10-11
-its first jobs from the real GitHub on a MacBook Air: one that passed, one that failed and one cancelled while it
+its first jobs from the real GitHub on a Mac laptop: one that passed, one that failed and one cancelled while it
 ran, each in a machine that was gone when the job ended. What is there:
 
 - the service (`codefusion-runner daemon`, kept running by launchd on a Mac and by systemd on Linux): it reads which repositories and `runs-on`
@@ -156,7 +156,28 @@ A configuration file says what the Mac is:
 - `scripts/settings-mac.sh key=<json> ...` changes settings this way on a Mac, such as
   `scripts/settings-mac.sh disk_stop_gb=10 job_disk_gb=24` (`key=` removes one): it changes a copy, has `check` accept
   it, swaps it in and waits for the Runner to start again on it. A file the Runner would not start on goes back, unless
-  the console changed it again meanwhile. Settings the file already holds change nothing.
+  it changed again meanwhile. Settings the file already holds change nothing. Each key given that the console's own
+  settings hold is said, as `host-setup.sh` says them: the file's value applies once the console clears its own.
+- The console's `settings` command never writes this file. Its changes go into `console-settings.json` in `state_dir`
+  (this user's alone, written whole), which the Runner reads over this file when it starts: a key there wins, and
+  taking it out there (`null` from the console) brings this file's value back. A change is taken only when a Runner
+  could start on the two together, else it is refused with the reason and nothing is written. `maxJobs`,
+  `idleMinutes`, `minFreeMemoryPercent`, `ciMemoryGb`, `ciCpus`, `vcpus` (`{"cf-4g": 2}`) and `cpuOvercommitPercent`
+  apply at the next start of a job, with no restart: a machine that runs keeps the memory and vCPUs it was given, a
+  lower number starts nothing new until the running machines fit it, and a higher one starts more at once. `labels`,
+  `onlyLabels`, `repos` and `maxJobHours` are kept the same way, and the Runner starts again on them once no machine
+  stands. An empty `repos` from the console is refused, as in this file it serves every private repository: `null`
+  gives this file's list back. The report's `limits` say each setting's value, whether it comes from the console,
+  this file or the default (`sources`), and this file's value under each the console set (`hostValues`). Values the
+  console wrote into this file before there was `console-settings.json` stay and count as this file's.
+- The Runner always starts. When it cannot use `console-settings.json` (cut short, no JSON, a key or value it does not
+  take, larger than 64 KiB, or a value this file no longer allows), it starts on this file alone, keeps the console's
+  as `console-settings.set-aside.json` beside it (in place of one kept aside before) and says why in the log and in the report
+  (`consoleSettingsNotApplied`), until the console's next change writes a fresh one. A file it cannot read at all
+  stays where it is, and the Runner runs without it until it starts again.
+- Optional: `console_limits` (`{"ci_memory_gb": 30, "ci_cpus": 8}`), the most CI memory and CPUs the console may set.
+  The console may always lower them. Without it, the most is this file's `ci_memory_gb` and `ci_cpus`, and without
+  those, what the Runner gives CI by default. The CPU overcommit is not bounded by it.
 
 The Mac needs Rust to build the Runner (below) and nothing else. Images are public, so a Mac without `gh` fetches a
 release with `curl -fLO https://github.com/codefusion-cc/runner/releases/download/<v>/<file>` for `Image`,
@@ -179,12 +200,12 @@ launchd itself says is in `launchd.log` there.
 What the log says between a start and a job, each once and again when it changes:
 
 ```
-the Runner starts version="0.1.0+446125c0a1b2" machine=air-vm
-a scale set at GitHub set=air-vm--cf-4g-177a1a95 id=10 repo=org/app labels=cf-4g size="cf-4g"
-a session is open: the Runner listens for this scale set's jobs set=air-vm--cf-4g-177a1a95
+the Runner starts version="0.1.0+446125c0a1b2" machine=mac-host
+a scale set at GitHub set=mac-host--cf-4g-177a1a95 id=10 repo=org/app labels=cf-4g size="cf-4g"
+a session is open: the Runner listens for this scale set's jobs set=mac-host--cf-4g-177a1a95
 the host is closed: a new job waits why="calming" opens_in_s=60
 the host is open: a new job gets a machine
-job started runner=air-vm-j1766ef2 job=build at=2026-10-11T09:54:18Z heard_after_s=41
+job started runner=mac-host-j1766ef2 job=build at=2026-10-11T09:54:18Z heard_after_s=41
 ```
 
 A Mac opens after a minute in which nothing was wrong with it, and a job that comes sooner waits for that. `why`
@@ -359,7 +380,7 @@ could not remove; `--leave` also tells the console the Mac is gone, `--purge` de
 ### Deploy jobs
 
 Two size labels are for deploys: `cf-deploy` (a `cf-2g` machine) and `cf-deploy-4g` (a `cf-4g` machine, with a
-host's `vcpus` for `cf-4g`). A deploy job runs in a machine of its own, as any job does, and it goes first: before
+host's `vcpus` for `cf-4g`). A deploy job has its own machine and never receives the repository cache disk. It goes first: before
 every job in line but those of `first_labels`, and a job of another size that waits never holds the host against a
 deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host until
 it fits, on every host: `hold_seconds` does not apply to it. On a host that overcommits its CPUs, while all it lacks is
@@ -411,6 +432,9 @@ console, so no App key goes on it; run again (a reboot's startup script), it onl
 ```sh
 sudo scripts/host-setup.sh --machine <name> --console <url> --code-file <file>
 ```
+
+A run leaves the console's settings (`console-settings.json`) as they are and prints one line for each it holds over
+the host's file, such as `ci_memory_gb: the console set 24; the host's 30 applies once the console clears it`.
 
 The script's head lists its options (`--home`, `--image`, `--ref`, `--version`, `--check`). It reads GitHub's API for
 the image with `GITHUB_TOKEN` when that is set, and waits out GitHub's rate limit as the answer says. A `--version` is
@@ -507,7 +531,7 @@ Each is off unless the configuration file sets it, and with it off the Runner do
   on a fuller host run slower, and timing-sensitive tests may fail; setting 100 brings back the behavior before the
   overcommit. A Linux host nobody works at only: a Mac (its slow cores break job timeouts, and a person may need the cores)
   and a trusted host refuse it. The report carries the value in force as `cpuOvercommitPercent` (100 where it is off).
-  Still missing: the console's `settings` command does not set it and its pages show
+  A `settings` command with `cpuOvercommitPercent` changes the limit for new jobs. The console's pages still show
   `cpus-busy` as "not free now", heimforge's host inventory does not carry it, and it has not been measured on a real
   host, which comes before any host turns it on. An older Runner refuses a file that names it, so take it out before
   going back to one.

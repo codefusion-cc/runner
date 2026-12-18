@@ -8,13 +8,16 @@ can, ext4 cannot) keeps none either.
 
 ## What a job gets
 
-- Only Linux virtual machines on untrusted hosts can attach cache disks. Trusted jobs, macOS guests and containers
-  get none.
+- Only Linux virtual machines on untrusted hosts can attach cache disks. Trusted jobs, macOS guests, containers and
+  deploy sizes (`cf-deploy` and `cf-deploy-4g`) get none. A deploy must never share storage with pull requests.
 - Only a private repository's jobs get a cache, and only when GitHub named its number and default branch
   (`cf_daemon::caches::CacheRepo::of`). A public repository's get none: anyone may open a pull request there, and
   the Runner gives a machine its disk at boot, before GitHub says which job it runs, so it cannot tell a pull request
   from a push then. A repository GitHub's listing did not say is private counts as public; a set made public since
-  gives its next machine no disk.
+  gives its next machine no disk. If GitHub cannot confirm the installation, repository or workflows, the
+  existing listener can still accept jobs without a cache. A list restored from disk never grants access.
+  A fresh read restores access for eligible private repositories. The Runner checks again after registration
+  in case access changed while it waited for GitHub.
 - Every other job of a scale set gets a copy of its repository's cache that shares every block until it is written
   (APFS's clonefile, Linux's reflink), or an empty one the guest makes a file system on, writing no zeros, so a new
   cache holds of the host's disk what the job wrote. It writes only its copy: jobs of one repository that run at

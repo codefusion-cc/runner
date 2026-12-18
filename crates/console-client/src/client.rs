@@ -153,6 +153,15 @@ fn without_logs(report: &Report) -> Report {
     fitted
 }
 
+/// A report's wire body, dropping log lines only when needed to fit the console's limit.
+fn report_body(report: &Report) -> Result<Vec<u8>, Error> {
+    let body = body_of(report)?;
+    if body.len() > MAX_BODY_BYTES && report.results.iter().any(|r| r.log.is_some()) {
+        return body_of(&without_logs(report));
+    }
+    Ok(body)
+}
+
 /// Checks a report against what the console refuses outright, so that nothing is sent that cannot be accepted.
 fn check(report: &Report, body: &[u8]) -> Result<(), Error> {
     let refuse = |why: &str| Err(Error::Protocol(why.to_string()));
@@ -261,14 +270,10 @@ impl Client {
     /// A report over 512 KiB with a `log-tail`'s lines in it goes without them: each such result is sent as failed,
     /// so the console stops asking, and every report after it still arrives.
     pub async fn report(&self, report: &Report) -> Result<Answer, Error> {
-        let mut body = body_of(report)?;
-        let fitted;
-        let mut report = report;
-        if body.len() > MAX_BODY_BYTES && report.results.iter().any(|r| r.log.is_some()) {
-            fitted = without_logs(report);
-            body = body_of(&fitted)?;
-            report = &fitted;
-        }
+        self.send_report(report, report_body(report)?).await
+    }
+
+    async fn send_report(&self, report: &Report, body: Vec<u8>) -> Result<Answer, Error> {
         check(report, &body)?;
         let response = self.post("report", body).await?;
         let answer: Answer = read("the report's answer", &response)?;
@@ -285,11 +290,18 @@ impl Client {
     /// a refusal, a lost connection and a 200 that is not the console's mark nothing. An event whose report the
     /// console took but whose answer was lost goes again with the same id.
     ///
+    /// If the batch would exceed the body limit, halve it until it fits. The oldest event always goes first.
+    /// If even that event cannot fit, return a protocol error and leave it queued.
     /// Calls on one outbox run one after the other, so no event is in two reports at once.
     pub async fn deliver(&self, outbox: &Outbox, mut report: Report) -> Result<Answer, Error> {
         let _one_at_a_time = outbox.delivering().await;
         report.jobs = outbox.batch(REPORT_BATCH);
-        let answer = self.report(&report).await?;
+        let mut body = report_body(&report)?;
+        while body.len() > MAX_BODY_BYTES && report.jobs.len() > 1 {
+            report.jobs.truncate(report.jobs.len() / 2);
+            body = report_body(&report)?;
+        }
+        let answer = self.send_report(&report, body).await?;
         outbox.sent(report.jobs.iter().map(|e| e.id.as_str()));
         Ok(answer)
     }

@@ -1,4 +1,4 @@
-//! Jobs' caches: every job runs with a copy of its repository's cache, which becomes the cache only after a
+//! Jobs' caches: each eligible job runs with a copy of its repository's cache, which becomes the cache only after a
 //! successful run of the repository's own workflow on its default branch whose disk the guest let go cleanly. Jobs
 //! that run at once each write a copy of their own.
 
@@ -130,6 +130,26 @@ fn caching() -> Option<(tempfile::TempDir, World)> {
     let dir = cache_folder()?;
     let w = World::with_cache(3, dir.path(), 100 << 30);
     Some((dir, w))
+}
+
+/// Deploy jobs carry credentials even on a shared host. They must never share storage with pull requests.
+#[tokio::test]
+async fn deploy_sizes_never_receive_the_repository_disk() {
+    let Some((_dir, mut w)) = caching() else { return };
+    let first = job(&mut w).await;
+    std::fs::write(copy_of_last_start(&w), b"main").unwrap();
+    ends(&mut w, &first, "succeeded", "push", ON_MAIN);
+    for size in cf_budget::Size::DEPLOY {
+        let runner = w.start_sized(size).await;
+        assert_eq!(w.parts.vms.started().last().unwrap().cache, None, "{size:?}");
+        w.github(EventKind::Started, &runner, "");
+        w.parts.vms.end(job_name(&runner), End::Ok);
+        w.github(EventKind::Completed, &runner, "succeeded");
+        pass(&w.m, 2);
+    }
+    let next = job(&mut w).await;
+    assert_eq!(head(&copy_of_last_start(&w)), b"main");
+    ends(&mut w, &next, "failed", "push", ON_MAIN);
 }
 
 #[tokio::test]

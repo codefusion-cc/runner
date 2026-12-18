@@ -71,6 +71,79 @@ async fn a_console_that_is_away_for_700_events_gets_the_newest_500_oldest_first_
 }
 
 #[tokio::test]
+async fn disk_figures_that_push_a_batch_past_the_body_limit_leave_the_rest_queued() {
+    use cf_console_client::{MAX_BODY_BYTES, MAX_SCALE_SETS, Report};
+
+    let w = world().await;
+    let dir = tempfile::tempdir().expect("dir");
+    let outbox = outbox(&dir);
+    for n in 0..REPORT_BATCH {
+        assert!(outbox.push(event(n)));
+    }
+
+    // Fill the report with scale set errors until the batch just fits without the disk figures.
+    let mut r = report("mac-a");
+    r.jobs = outbox.batch(REPORT_BATCH);
+    for job in &mut r.jobs {
+        let machine = job.machine.as_mut().expect("machine");
+        machine.host_io_peak = None;
+        machine.disk_read_bytes = None;
+        machine.disk_written_bytes = None;
+    }
+    let fill = |r: &mut Report| {
+        let mut set = r.status.scale_sets[0].clone();
+        set.error = Some(String::new());
+        r.status.scale_sets = vec![set; MAX_SCALE_SETS];
+        let padding = (MAX_BODY_BYTES - body_len(r)) / MAX_SCALE_SETS;
+        assert!(padding <= 1000);
+        for set in &mut r.status.scale_sets {
+            set.error = Some("x".repeat(padding));
+        }
+        assert!(body_len(r) <= MAX_BODY_BYTES);
+    };
+    fill(&mut r);
+    r.jobs = outbox.batch(REPORT_BATCH);
+    assert!(body_len(&r) > MAX_BODY_BYTES);
+
+    // Even the oldest event cannot fit. Nothing may be acknowledged or sent out of order.
+    let mut full = report("mac-a");
+    fill(&mut full);
+    full.jobs = outbox.batch(1);
+    assert!(body_len(&full) > MAX_BODY_BYTES);
+    let calls = w.fake.calls();
+    assert!(matches!(
+        w.client.deliver(&outbox, full).await,
+        Err(Error::Protocol(_))
+    ));
+    assert_eq!(w.fake.calls(), calls);
+    assert_eq!(outbox.len(), REPORT_BATCH);
+
+    w.fake.fail_next(1, 503);
+    assert!(matches!(
+        w.client.deliver(&outbox, r.clone()).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert_eq!(outbox.len(), REPORT_BATCH);
+    w.client.deliver(&outbox, r).await.expect("first batch");
+    let half = REPORT_BATCH / 2;
+    assert_eq!(report_sizes(&w), [half]);
+    assert_eq!(outbox.len(), REPORT_BATCH - half);
+    w.client.deliver(&outbox, report("mac-a")).await.expect("rest");
+    assert_eq!(report_sizes(&w), [half, REPORT_BATCH - half]);
+    assert!(outbox.is_empty());
+    assert_eq!(
+        w.fake.job_event_ids(),
+        (0..REPORT_BATCH).map(|n| event(n).id).collect::<Vec<_>>()
+    );
+    assert!(
+        w.fake
+            .job_events()
+            .iter()
+            .all(|e| e["machine"]["diskReadBytes"] == json!(3_u64 << 30))
+    );
+}
+
+#[tokio::test]
 async fn a_report_the_console_took_whose_answer_was_lost_is_sent_again_with_the_same_ids() {
     let w = world().await;
     let dir = tempfile::tempdir().expect("dir");
