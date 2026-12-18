@@ -17,6 +17,7 @@ fn target(name: &str) -> ProbeTarget {
 
 fn answer(targets: Vec<ProbeTarget>, every: Option<u64>) -> Answer {
     Answer {
+        queue: false,
         paused: false,
         report_every: 60,
         commands: vec![],

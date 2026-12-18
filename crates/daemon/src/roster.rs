@@ -107,6 +107,15 @@ impl Roster {
         self.lock().entry(runner.name.clone()).or_insert(runner);
     }
 
+    /// Idle registrations of one kind across all repositories, including repositories no longer served.
+    pub(crate) fn by_set(&self, id: i64) -> Vec<String> {
+        self.lock()
+            .values()
+            .filter(|r| r.scale_set_id == id && r.waits())
+            .map(|r| r.name.clone())
+            .collect()
+    }
+
     /// An Actions runner by name.
     pub fn get(&self, name: &str) -> Option<Runner> {
         self.lock().get(name).cloned()

@@ -35,6 +35,12 @@
 | `image/Dockerfile` | The root filesystem a job runs in: GitHub's Actions runner image plus tools, for arm64 and amd64 (`TARGETARCH`, each download pinned for each). For Docker jobs: iptables, pasta and the Compose plugin (the engine, CLI and buildx come with the Actions runner image). Packed by `.github/workflows/image.yml`. |
 | `.github/workflows` | `ci.yml` (macos-15: fmt, guest, clippy, tests, release build; ubuntu-24.04-arm and ubuntu-24.04: clippy and tests of the crates in `LINUX_CRATES`, clippy for the guest's musl target of that architecture, and the Linux probe; ubuntu: cargo deny; ubuntu-24.04 `machine`: KVM opened to the runner's user, `cargo xtask build`, the newest amd64 image, and `cargo xtask it --only firewall,disk-io` on real machines in a scope of the user's systemd, failing when there is no `/dev/kvm`), `image.yml` (the image of each architecture, and its container-image release beside it: built and verified on every change to it, signed and published from main, weekly), `pins.yml` (`cargo xtask kernel check` and `cargo xtask cloud-hypervisor check`, weekly and on every change to a pin), `runner-build.yml` (the Runner's Linux program of each architecture, built in Debian 12 from nothing on every push to main, kept as artifacts for a week), `release.yml` (on each of CI, Image and Runner build ending for a push to main, `scripts/release-gate.sh`; once all are green, the build's programs released as `runner-<version>` with the `host-setup.sh` of its commit and their SHA256SUMS, never replaced; by hand with `workflow_dispatch` and a commit). Labelled pull requests are merged by CodeFusion Console. |
 
+## Jobs through the console
+
+- `crates/console-client/src/queue.rs` sends the authenticated poll and validates its answer. The report's `queue` switch is in `wire.rs`.
+- `crates/daemon/src/service/central.rs` handles admission, idle revocation and fallback. The normal machine records keep the console's registrations under scale set id -1. Both paths start jobs through `scaler::start_registered`.
+- `crates/daemon/tests/central_queue/mod.rs` exercises the service with `cf-fake-console` and `cf-fake-github`.
+
 ## Run
 
 - Build and boot proof: `cargo xtask build && target/release/codefusion-runner boot-proof`. The binary needs

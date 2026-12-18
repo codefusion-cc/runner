@@ -105,6 +105,9 @@ struct State {
     probes: Option<(Value, u64)>,
     /// What the answers to a Mac say in `chase`, by the Mac's name: a Mac not named gets no `chase` key.
     chase: HashMap<String, Value>,
+    central: HashSet<String>,
+    polls: Vec<Value>,
+    offers: std::collections::VecDeque<Reply>,
     watched: bool,
     faults: Faults,
     /// The Runners App's installations, as the console reaches them with its key; none until a test attaches one.
@@ -224,6 +227,27 @@ impl State {
             Some("enroll") => self.enroll(request),
             Some("report") => self.report(request),
             Some("leave") => self.leave(request),
+            Some("queue/next") => {
+                let id = match self.machine_of(request) {
+                    Ok(id) => id,
+                    Err(reply) => return reply,
+                };
+                if !self
+                    .machines
+                    .iter()
+                    .any(|m| m.id == id && self.central.contains(&m.name))
+                {
+                    return error(403, "queue off");
+                }
+                let body = match json_body(request) {
+                    Ok(body) => body,
+                    Err(reply) => return reply,
+                };
+                self.polls.push(body);
+                self.offers
+                    .pop_front()
+                    .unwrap_or_else(|| Reply::json(&json!({"offers": [], "revoke": [], "pollAfterS": 0})))
+            }
             Some(route @ ("github/read" | "github/registration" | "github/jit")) => {
                 self.github(&route["github/".len()..], request)
             }
@@ -355,6 +379,9 @@ impl State {
         if let Some((targets, every)) = &self.probes {
             answer["probes"] = targets.clone();
             answer["probeEverySeconds"] = json!(every);
+        }
+        if self.central.contains(&name) {
+            answer["queue"] = json!(true);
         }
         if let Some(chase) = self.chase.get(&name) {
             answer["chase"] = chase.clone();
@@ -649,6 +676,26 @@ impl FakeConsole {
     /// console reads a report's `probeResults` loosely and never refuses one for them, and so does this.
     pub fn probes(&self, targets: Option<(Value, u64)>) {
         self.lock().probes = targets;
+    }
+
+    /// Switches one machine to or from the console queue on its next report.
+    pub fn central(&self, machine: &str, on: bool) {
+        let mut state = self.lock();
+        if on {
+            state.central.insert(machine.to_string());
+        } else {
+            state.central.remove(machine);
+        }
+    }
+
+    /// The next reply to a queue poll.
+    pub fn queue_reply(&self, reply: Reply) {
+        self.lock().offers.push_back(reply);
+    }
+
+    /// The bodies received at queue/next.
+    pub fn polls(&self) -> Vec<Value> {
+        self.lock().polls.clone()
     }
 
     /// What the answers to the Mac named `machine` say in `chase`, as it is written here: `None` leaves the key out,

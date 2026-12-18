@@ -602,6 +602,9 @@ pub struct Status {
     /// Why the host serves no repository, when it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_serving: Option<String>,
+    /// The console supplies jobs directly, so a host can serve without scale sets.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub queue: bool,
     /// A GitHub App key file this host still holds (an absolute path, at most [`KEY_FILE_PATH_MAX`] bytes): the console
     /// holds the key, and the owner deletes the file. Left out when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1169,6 +1172,9 @@ pub struct MacOsStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Answer {
+    /// Only an explicit true switches a shared host to the console queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue: bool,
     /// Whether the console has paused the host.
     pub paused: bool,
     /// Seconds until the next report: 5 while someone watches the console or a command waits, 60 otherwise.

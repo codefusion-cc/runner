@@ -4,6 +4,8 @@
 //! Every round is a method of its own ([`Service::discover`], [`Service::sweep`], [`Service::report`]) so that a
 //! test drives them one at a time; [`Service::run`] is the loop that calls them until it is told to stop.
 
+mod central;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -480,6 +482,8 @@ struct Shared<H, V> {
     /// Jobs that wait while the Mac could run them, since the first look that saw them.
     stall: Mutex<Option<Stall>>,
     held: Mutex<Held>,
+    central: Mutex<central::Queue>,
+    polling: AsyncMutex<()>,
     updates: Option<Arc<dyn SelfUpdate>>,
     results_file: Option<PathBuf>,
     pause_file: Option<PathBuf>,
@@ -1016,6 +1020,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 unanswered: AtomicUsize::new(0),
                 stall: Mutex::new(None),
                 held: Mutex::new(Held::default()),
+                central: Mutex::default(),
+                polling: AsyncMutex::default(),
                 updates: parts.updates,
                 update: Mutex::new(Updating::default()),
                 settings: parts.settings,
@@ -1308,6 +1314,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// scale sets it has; a scale set no workflow asks for any more is closed and, once no Actions runner of it
     /// is left, deleted.
     pub async fn discover(&self) {
+        self.select_queue().await;
         self.look(true).await;
         self.ask_for_the_key().await;
     }
@@ -1398,7 +1405,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// those sets reaches GitHub: one more to serve, one that expired. While the host could act on nothing it found
     /// ([`Service::could_act`]) the queue is not read, and the sets served stay as they are.
     pub async fn look_at_queue(&self) {
-        self.look_at_queue_as(self.could_act()).await;
+        self.poll_console().await;
+        if !self.through_console() {
+            self.look_at_queue_as(self.could_act()).await;
+        }
     }
 
     /// [`Service::look_at_queue`], with [`Service::could_act`] as it was found.
@@ -1453,6 +1463,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// the host could act on what it finds, at once when it can again unless a read came less than that before, and
     /// every as long while it cannot. The service asks every [`ServiceConfig::tick_every`].
     pub async fn look_at_queue_if_due(&self) {
+        self.retire_unused_queue();
+        self.poll_console().await;
+        if self.through_console() {
+            return;
+        }
         let shared = &self.shared;
         if shared.config.policy.trusted.is_some() {
             return;
@@ -1560,10 +1575,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// Says which scale sets of this Mac it could not delete.
     async fn look(&self, wants: bool) -> Vec<String> {
         let shared = &self.shared;
-        let read = match self.read(wants).await {
+        let central = wants && self.through_console();
+        let read = match self.read(wants, central).await {
             Ok(read) => read,
             Err(error) => {
                 // Keep the listeners, but no cache access until GitHub confirms the repositories again.
+                if central {
+                    *shared.main.lock().expect("main") = None;
+                }
                 self.refresh_cache_repos(None);
                 tracing::warn!(%error, "the App's installations could not be read");
                 *shared.discovery_error.lock().expect("discovery") =
@@ -1573,6 +1592,11 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             }
         };
         self.refresh_cache_repos(wants.then_some(&read));
+        if central {
+            let problems = self.say(read.problems.clone(), read.repos.len(), true);
+            *shared.main.lock().expect("main") = Some(Arc::new(read));
+            return problems;
+        }
         let mut wanted = read.wanted.clone();
         if wants {
             wanted.extend(self.standing(&read).await);
@@ -2297,7 +2321,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// What GitHub shows of the repositories this Mac serves: the scale sets their workflows ask for (none when
     /// the Mac wants none), the repositories that could not be read, and what went wrong. It only reads. An
     /// error: GitHub did not even list the App's installations.
-    async fn read(&self, wants: bool) -> Result<Read, cf_ghapp::Error> {
+    async fn read(&self, wants: bool, central: bool) -> Result<Read, cf_ghapp::Error> {
         let shared = &self.shared;
         let machine = &shared.config.machine;
         let settings = shared.machines.settings();
@@ -2514,7 +2538,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     ));
                     continue;
                 };
-                if shared.config.policy.trusted.is_some() {
+                if central || shared.config.policy.trusted.is_some() {
                     // What its workflows ask for does not matter: its jobs come to Actions runners of its own.
                     continue;
                 }
@@ -2617,7 +2641,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
     /// second list is what could not be read. For a check before the service is installed: a missing permission
     /// of the App (its variables, its workflows) shows here.
     pub async fn survey(&self) -> (Vec<String>, Vec<String>) {
-        let read = match self.read(true).await {
+        let read = match self.read(true, false).await {
             Ok(read) => read,
             Err(error) => return (Vec::new(), vec![format!("GitHub: {error}")]),
         };
@@ -3297,6 +3321,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 discovery_error: self.discovery_error().map(|error| cut(error, STATUS_TEXT_MAX)),
                 update,
                 not_serving,
+                queue: self.through_console(),
                 starting: !shared.looked.load(Ordering::SeqCst),
                 app_key_file: held_key_file(
                     shared
@@ -3656,6 +3681,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             wanted.store(false, Ordering::SeqCst);
         }
         self.apply_pause();
+        self.request_queue(answer.queue);
         shared
             .machines
             .make_room_for(answer.make_room_for.as_deref().and_then(Size::from_label));
@@ -4447,7 +4473,17 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         self.look_at_macos();
         self.look_at_job_disks();
         let (looks_stop, looking) = cf_scaleset::shutdown();
-        let looks = tokio::spawn(self.handle().look_now_and_then(looking));
+        let (initial, first_report) = tokio::sync::oneshot::channel();
+        let mut initial = Some(initial);
+        let service = self.handle();
+        let looks = tokio::spawn(async move {
+            // Let the first report select the source of jobs before discovery opens any listeners.
+            // A console that does not answer cannot hold up the direct path indefinitely.
+            if service.shared.console.is_some() && service.shared.config.policy.trusted.is_none() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), first_report).await;
+            }
+            service.look_now_and_then(looking).await;
+        });
         let mut sweep = tokio::time::interval(config.sweep_every);
         let mut settings = tokio::time::interval(config.settings_every);
         settings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4465,6 +4501,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 _ = settings.tick() => self.look_at_settings(),
                 () = &mut report => {
                     let next = self.report().await;
+                    if let Some(sent) = initial.take() { let _ = sent.send(()); }
                     report.as_mut().reset(tokio::time::Instant::now() + next);
                 }
                 // A job that was queued, started or ended is on the console's page within a moment, not with
@@ -4515,7 +4552,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                     }
                     // A discovery reads the queue too, when it reads it: the next read is a whole interval away.
                     _ = discover.tick() => self.discover().await,
-                    () = self.shared.rediscover.notified() => self.discover().await,
+                    () = self.shared.rediscover.notified() => {
+                        self.discover().await;
+                        discover.reset();
+                    }
                     _ = queue.tick() => self.look_at_queue_if_due().await,
                     _ = ask.tick(), if trusted => self.ask_trusted().await,
                 }
