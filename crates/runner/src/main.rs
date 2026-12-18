@@ -9,6 +9,8 @@ mod commands;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod config;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod console_settings;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod hidden;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod holds;
