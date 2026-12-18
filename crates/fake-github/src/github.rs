@@ -301,8 +301,8 @@ fn rfc3339(epoch: i64) -> String {
         .expect("format")
 }
 
-/// IMF-fixdate, the form of an HTTP `Date` header.
-fn http_date(epoch: i64) -> String {
+/// IMF-fixdate, the form of an HTTP `Date` header: what GitHub's `Date` says at `epoch`.
+pub fn http_date(epoch: i64) -> String {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -629,6 +629,11 @@ impl FakeGithub {
         if let Some(repo) = self.lock().repos.get_mut(full_name) {
             repo.private = private;
         }
+    }
+
+    /// Takes a repository out of the App's installation, as its owner can at any time.
+    pub fn remove_repo(&self, full_name: &str) {
+        self.lock().repos.remove(full_name);
     }
 
     /// Sets a workflow file of a repository.
@@ -1306,6 +1311,17 @@ impl FakeGithub {
                     .collect();
                 Reply::json(&json!({"total_count": repos.len(), "repositories": repos}))
             }),
+            // Asked with no token, as anyone may: a public repository is shown, a private one is not there (404),
+            // as GitHub answers a stranger.
+            ("GET", ["repos", owner, repo]) => {
+                let st = self.lock();
+                match st.repos.get(&format!("{owner}/{repo}")) {
+                    Some(found) if !found.private => {
+                        Reply::json(&json!({"full_name": format!("{owner}/{repo}"), "private": false, "visibility": "public"}))
+                    }
+                    _ => Reply::status_json(404, &json!({"message": "Not Found"})),
+                }
+            }
             ("GET", ["repos", owner, repo, "contents", ".github", "workflows"]) => {
                 let name = format!("{owner}/{repo}");
                 // With an ETag, and 304 to a request that names it, as GitHub does.

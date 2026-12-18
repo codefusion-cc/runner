@@ -45,6 +45,8 @@ pub(crate) struct Limit {
     pub(crate) until: SystemTime,
     /// GitHub's refusal, which every call held back says.
     pub(crate) error: cf_ghapp::Error,
+    /// When it came, by this host's clock: with the refusal's `Date`, how far GitHub's clock is from this host's.
+    pub(crate) at: SystemTime,
 }
 
 impl Limits {
@@ -77,7 +79,14 @@ impl Limits {
             return None;
         }
         let error = error.clone();
-        self.0.insert(of, Limit { until, error });
+        self.0.insert(
+            of,
+            Limit {
+                until,
+                error,
+                at: now,
+            },
+        );
         Some(until)
     }
 

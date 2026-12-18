@@ -248,7 +248,7 @@ fn watched_with_free(settings: Settings, free: u64) -> cf_budget::Budget {
 
 #[test]
 fn a_small_disk_takes_a_job_once_its_hold_is_lowered_and_holds_under_it() {
-    // linux_host's home: about 12 GiB, 4 GiB of it free.
+    // The Linux host has about 12 GiB in its home volume, with 4 GiB free.
     let free = 4 * GIB;
     let mut defaults = watched_with_free(linux_host(), free);
     assert_eq!(

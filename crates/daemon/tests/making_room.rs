@@ -2014,7 +2014,7 @@ async fn a_mac_named_a_deploy_size_does_as_a_headless_host_and_holds_nothing_onc
 
 /// A host of one kind, full for a deploy of `size`: with no deploy named, so many cf-4g machines that no more fits,
 /// then machines of the deploy's size until it fits no more. Kind 0 is a headless host of the Google hosts' size, 1
-/// the same at 200% CPU overcommit with its cores idle, both full by memory; 2 the Mac mac16, full by its vCPUs; 3 a
+/// the same at 200% CPU overcommit with its cores idle, both full by memory; 2 the 16 GB Mac, full by its vCPUs; 3 a
 /// headless host at 200% with few cores, idle, and its memory free, full by booked vCPUs. Says the host and its
 /// machines.
 async fn full_for_a_deploy(kind: usize, size: Size) -> (World, Vec<(String, Size)>) {

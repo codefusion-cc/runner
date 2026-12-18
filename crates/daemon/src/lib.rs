@@ -12,6 +12,7 @@ pub mod docker_check;
 mod ends;
 pub mod evidence;
 pub mod first;
+pub mod github_cache;
 pub mod held;
 pub mod holds;
 mod log;
@@ -21,12 +22,14 @@ mod making;
 pub mod names;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod platform;
+pub mod probes;
 mod queued;
 mod rate_limit;
 mod records;
 mod roster;
 mod scaler;
 mod service;
+pub mod sessions;
 pub mod test_run;
 #[doc(hidden)]
 pub mod testing;
@@ -59,7 +62,8 @@ pub use scaler::{
 };
 pub use service::{
     Console, HeldKey, HostExtras, KEY_NOT_ASKED, LoggedReports, NAME_KEPT_UNANSWERED, Nudge, OutboxReports,
-    STALL_WARN_AFTER, Service, ServiceConfig, ServiceParts, SetState, iso, job_event,
+    RECORDED_END_WITHIN, SESSIONS_END_WITHIN, STALL_WARN_AFTER, Service, ServiceConfig, ServiceParts,
+    SetState, iso, job_event,
 };
 pub use traits::{
     Capped, Claim, EventKind, Events, HostError, Hosts, JobEvent, Jobs, Reach, Refusal, Registry, RunnerSpec,

@@ -805,7 +805,7 @@ async fn the_machine_name_is_a_pattern_and_at_most_24_characters() {
         ("mäc", false),
         ("mac-a\n", false),
         ("../etc", false),
-        ("air'; DROP TABLE runner_machines; --", false),
+        ("mac'; DROP TABLE runner_machines; --", false),
     ]
     .into_iter()
     .enumerate()

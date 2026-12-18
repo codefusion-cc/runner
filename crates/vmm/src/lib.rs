@@ -110,6 +110,13 @@ pub trait Vmm: Send + Sync {
     fn containers(&self) -> bool {
         false
     }
+
+    /// How long the host's tasks waited for its disks over the last 10 s, all of its machines and its own work
+    /// together: `/proc/pressure/io` on Linux. `None` where the host keeps no such account, as on a Mac, and where
+    /// this monitor does not read it.
+    fn host_io_pressure(&self) -> Option<Psi> {
+        None
+    }
 }
 
 /// One running (or ended) virtual machine. Dropping it ends the machine.
@@ -156,8 +163,8 @@ pub trait Vm: Send + Sync {
     }
 
     /// What the machine read from and wrote to the host's disks since it started: its disk images, through the
-    /// page cache, the sum of `/proc/<pid>/io` over its cgroup on Linux. `None` once it ended, and where the host
-    /// keeps no such account, as on a Mac.
+    /// page cache, the sum of `/proc/<pid>/io` over its cgroup on Linux. `None` once it ended, when its monitor's
+    /// own cannot be read, and where the host keeps no such account, as on a Mac.
     fn disk_io(&self) -> Option<DiskIo> {
         None
     }

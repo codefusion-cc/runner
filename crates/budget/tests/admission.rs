@@ -441,7 +441,7 @@ fn a_mac_whose_cores_differ_gives_ci_its_performance_cores_alone() {
         };
         Settings::for_host(facts, mode).on_fast_cores(performance)
     };
-    // An M1 Mac m1: 4 performance cores of 8. All but two gave CI 6 and a cf-4g 3, and two jobs side by side ran
+    // An M1 Mac has 4 performance cores out of 8. All but two gave CI 6 and a cf-4g 3, and two jobs side by side ran
     // on the efficiency cores too.
     let m1 = mac(8, 4, Mode::Dedicated);
     assert_eq!(m1.check(), Ok(()));
