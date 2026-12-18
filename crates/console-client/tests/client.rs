@@ -500,11 +500,6 @@ async fn a_body_of_exactly_512_kib_is_sent_and_one_byte_more_is_not() {
     let w = world().await;
     // The body is the report with `"protocol":1` added. Events with every text as long as the console takes it
     // (four times its bound) fill most of it, and one more event takes up the rest, a byte at a time.
-    let body_len = |r: &cf_console_client::Report| {
-        let mut value = serde_json::to_value(r).expect("json");
-        value["protocol"] = json!(1);
-        serde_json::to_vec(&value).expect("json").len()
-    };
     let full = |n: usize| cf_console_client::JobEvent {
         repo: Some("r".repeat(800)),
         job: Some("j".repeat(1200)),

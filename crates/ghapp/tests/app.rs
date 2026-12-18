@@ -1450,3 +1450,40 @@ async fn an_answer_to_an_earlier_call_does_not_undo_a_refusal_for_the_rate_limit
     h.app.repositories(1).await.unwrap();
     assert_eq!(h.app.rate_budgets()[&1].remaining, 4000);
 }
+
+// added: whether a repository is public, asked with no token, so on no installation's rate limit. Only GitHub's
+// own answer about the repository says yes or no; a refusal or a fault says neither.
+#[tokio::test]
+async fn whether_a_repository_is_public_is_asked_with_no_token_and_only_an_answer_decides() {
+    let h = harness().await;
+    let public = |repo: &str| {
+        cf_ghapp::Releases::new(&h.fake.url(), repo, RetryPolicy { retries: 0, ..fast() })
+            .expect("a repository")
+    };
+    let reads = h.reads();
+    assert_eq!(public("org/other").is_public().await, Ok(true));
+    assert_eq!(
+        public("org/app").is_public().await,
+        Ok(false),
+        "private: not shown"
+    );
+    assert_eq!(public("org/gone").is_public().await, Ok(false), "gone: not shown");
+    assert_eq!(h.reads(), reads, "no token was asked for");
+    h.fake.set_private("org/app", false);
+    assert_eq!(public("org/app").is_public().await, Ok(true), "made public");
+
+    for reply in [
+        Reply::text(500, "boom"),
+        Reply::status_json(
+            403,
+            &serde_json::json!({"message": "API rate limit exceeded for 1.2.3.4."}),
+        )
+        .with_header("x-ratelimit-remaining", "0"),
+        Reply::status_json(401, &serde_json::json!({"message": "Bad credentials"})),
+        Reply::json(&serde_json::json!({"full_name": "org/app"})),
+    ] {
+        h.fake.fail_until_recovered("GET /repos/org/app", reply);
+        assert!(public("org/app").is_public().await.is_err());
+        h.fake.recover("GET /repos/org/app");
+    }
+}

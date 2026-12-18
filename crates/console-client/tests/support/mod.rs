@@ -149,6 +149,13 @@ pub fn status(machine: &str) -> Status {
     }
 }
 
+/// The report's size on the wire, including the protocol version.
+pub fn body_len(report: &Report) -> usize {
+    let mut body = json!(report);
+    body["protocol"] = json!(1);
+    serde_json::to_vec(&body).expect("json").len()
+}
+
 pub fn report(machine: &str) -> Report {
     Report {
         class: None,
