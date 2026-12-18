@@ -213,6 +213,14 @@ impl FakeVms {
         });
     }
 
+    /// The vm-host read that the host's tasks waited this much for its disks while the job's machine ran; it keeps the
+    /// worst, as the real one does.
+    pub fn host_io(&self, job: &str, share: Psi) {
+        self.with(job, |vm| {
+            vm.state.host_io_peak = Some(vm.state.host_io_peak.map_or(share, |peak| peak.max(share)));
+        });
+    }
+
     /// The job's machine holds this much of the Mac's memory now, as its vm-host read it (`None`: it could not).
     pub fn resident(&self, job: &str, bytes: Option<u64>) {
         self.with(job, |vm| vm.state.resident_bytes = bytes);
@@ -413,6 +421,7 @@ impl Vms for FakeVms {
                 host_cpu: None,
                 host_cpu_at: None,
                 host_cpu_peak: None,
+                host_io_peak: None,
                 disk_read_bytes: None,
                 disk_written_bytes: None,
                 oom: None,

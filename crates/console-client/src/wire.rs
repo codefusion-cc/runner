@@ -111,6 +111,11 @@ pub struct HostStatus {
     /// from before it said it; a console from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_wait: Option<CpuWait>,
+    /// How long the host's tasks waited for its disks over the last 10 s, all its machines together (Linux's
+    /// `/proc/pressure/io`). Left out on a Mac, on a kernel without it, and by a Runner from before it said it; a
+    /// console from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_pressure: Option<Share>,
 }
 
 /// How long a host's machines waited for its CPUs. `Status::overcommit_wait_percent` is the owner's limit: over it,
@@ -455,6 +460,13 @@ pub struct RunnerUsage {
     /// How long the machine's CPUs waited for the host's, which the job cannot see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu: Option<Share>,
+    /// What the job's machines read from the host's disks so far, in bytes: every boot's machine added up. Left out
+    /// where the host keeps no such account (a Mac, a container) and by a Runner from before it said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them so far, in bytes, the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_written_bytes: Option<u64>,
 }
 
 /// A share of the last 10 s a resource stalled work, from the kernel's pressure stall information, in hundredths of a
@@ -829,8 +841,8 @@ pub enum JobKind {
     Completed,
 }
 
-/// How a job's machine was sized and what it used. The console reads `limitBytes`, `memoryPeakBytes`, `stallsPeak`
-/// and `hostCpuPeak` and drops the fields it does not know; a malformed `machine` is read as not sent, never refused.
+/// How a job's machine was sized and what it used. The console drops the fields it does not know; a malformed
+/// `machine` is read as not sent, never refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineInfo {
@@ -871,6 +883,21 @@ pub struct MachineInfo {
     /// The worst wait of the machine's CPUs for the host's, over 10 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_cpu_peak: Option<Share>,
+    /// The worst wait of the host's tasks for its disks while the job's machine ran, each share's worst on its own:
+    /// the kernel's `avg10`, the share of the 10 s before a reading, read while the machine was up, the last reading
+    /// the one before it ended. A figure of the host that the jobs beside this one share
+    /// ([`HostStatus::io_pressure`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_io_peak: Option<Share>,
+    /// What the job's machines read from the host's disks, in bytes, over the whole job: the reads that reached
+    /// storage. A read the host's page cache served, as of the shared read-only root image another machine read
+    /// first, is not counted; the machine that missed the cache is charged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
+    /// What they wrote to them, in bytes, over the whole job: what their processes wrote, writes cancelled before
+    /// they reached the disk not taken off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_written_bytes: Option<u64>,
 }
 
 /// One thing that happened to a job, kept until the console has it.

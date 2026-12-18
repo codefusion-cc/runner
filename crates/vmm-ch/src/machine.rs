@@ -131,6 +131,10 @@ fn resolved(spec: &VmSpec) -> Result<VmSpec, VmmError> {
 }
 
 impl Vmm for ChVmm {
+    fn host_io_pressure(&self) -> Option<Psi> {
+        cf_host_linux::io_pressure(Path::new("/"))
+    }
+
     fn start(&self, spec: &VmSpec) -> Result<Box<dyn Vm>, VmmError> {
         spec.validate()?;
         // The monitor is shown its console, which must be there to be shown.
@@ -210,6 +214,7 @@ impl Vmm for ChVmm {
             exit: ExitCell::default(),
             stop_asked: AtomicBool::new(false),
             group,
+            monitor: crate::cgroup::comm_of(&self.config.cloud_hypervisor),
             dir,
             vsock,
             memory_max: limits.memory_max,
@@ -270,6 +275,9 @@ struct Shared {
     exit: ExitCell,
     stop_asked: AtomicBool,
     group: MachineGroup,
+    /// What the kernel calls the monitor's process ([`crate::cgroup::comm_of`]), to tell it from the others in its
+    /// cgroup.
+    monitor: Vec<u8>,
     dir: PathBuf,
     vsock: PathBuf,
     memory_max: u64,
@@ -566,7 +574,7 @@ impl Vm for ChVm {
         if self.shared.ended() {
             return None;
         }
-        self.shared.group.disk_io()
+        self.shared.group.disk_io(&self.shared.monitor)
     }
 }
 
