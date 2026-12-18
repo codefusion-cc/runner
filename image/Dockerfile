@@ -9,9 +9,14 @@
 FROM ghcr.io/actions/actions-runner:latest
 
 ARG TARGETARCH
-ARG NODE_VERSION=24.21.0
-ARG NODE_SHA256_arm64=6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2
-ARG NODE_SHA256_amd64=fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6
+ARG NODE_VERSION=24.24.0
+ARG NODE_SHA256_arm64=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31
+ARG NODE_SHA256_amd64=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+# pnpm standalone release matching codefusion's packageManager, so jobs whose packageManager names the same version
+# skip pnpm/action-setup's download; any other version falls back to installing its own.
+ARG PNPM_VERSION=12.14.0
+ARG PNPM_SHA256_arm64=cfc780b9e690549e6633e1045fb1fb6ef84e390711e2099e6ccbae91c32456ea
+ARG PNPM_SHA256_amd64=3910c3852136bed5bc1511b9137a45fd4357ed6b3970d9d08893641e9005867e
 # Only for the system libraries browsers need; each repository still installs its own Playwright and browsers. Kept
 # at the version codefusion uses: a job whose browsers load a library this image lacks runs apt for it, which a slow
 # archive.ubuntu.com once stretched past the job's step.
@@ -28,8 +33,8 @@ USER root
 
 # The names each project gives the architecture, and a build for any other ends here.
 RUN case "${TARGETARCH}" in \
-      arm64) printf 'NODE_ARCH=arm64\nNODE_SHA256=%s\nCOMPOSE_ARCH=aarch64\nCOMPOSE_SHA256=%s\n' "${NODE_SHA256_arm64}" "${COMPOSE_SHA256_arm64}" ;; \
-      amd64) printf 'NODE_ARCH=x64\nNODE_SHA256=%s\nCOMPOSE_ARCH=x86_64\nCOMPOSE_SHA256=%s\n' "${NODE_SHA256_amd64}" "${COMPOSE_SHA256_amd64}" ;; \
+      arm64) printf 'NODE_ARCH=arm64\nNODE_SHA256=%s\nPNPM_SHA256=%s\nCOMPOSE_ARCH=aarch64\nCOMPOSE_SHA256=%s\n' "${NODE_SHA256_arm64}" "${PNPM_SHA256_arm64}" "${COMPOSE_SHA256_arm64}" ;; \
+      amd64) printf 'NODE_ARCH=x64\nNODE_SHA256=%s\nPNPM_SHA256=%s\nCOMPOSE_ARCH=x86_64\nCOMPOSE_SHA256=%s\n' "${NODE_SHA256_amd64}" "${PNPM_SHA256_amd64}" "${COMPOSE_SHA256_amd64}" ;; \
       *) echo "no image is pinned for '${TARGETARCH}'" >&2; exit 1 ;; \
     esac > /tmp/arch.env
 
@@ -67,7 +72,22 @@ RUN . /tmp/arch.env \
  && touch "$node.complete" \
  && ln -s "$node"/bin/node "$node"/bin/npm "$node"/bin/npx "$node"/bin/corepack /usr/local/bin/ \
  && rm /tmp/node.tar.xz \
- && node --version
+ && test "$(node --version)" = "v${NODE_VERSION}"
+
+# pnpm in the tool cache and on the PATH, verified by SHA-256 for each architecture.
+RUN . /tmp/arch.env \
+ && pnpm=/opt/hostedtoolcache/pnpm/${PNPM_VERSION}/${NODE_ARCH} \
+ && $CURL -fsSLo /tmp/pnpm.tar.gz "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/pnpm-linux-${NODE_ARCH}.tar.gz" \
+ && echo "${PNPM_SHA256}  /tmp/pnpm.tar.gz" | sha256sum -c - \
+ && mkdir -p "$pnpm" \
+ && tar -xzf /tmp/pnpm.tar.gz -C "$pnpm" --no-same-owner \
+ && chmod 755 "$pnpm/pnpm" \
+ && touch "$pnpm.complete" \
+ && ln -s "$pnpm/pnpm" /usr/local/bin/pnpm \
+ && rm /tmp/pnpm.tar.gz \
+ && tmp_home=$(mktemp -d) \
+ && test "$(HOME="$tmp_home" pnpm --version)" = "${PNPM_VERSION}" \
+ && rm -rf "$tmp_home"
 
 # The libraries Chromium, Firefox and WebKit load. A job's browser install checks them with ldd and runs apt only
 # for one that is missing (codefusion's .github/actions/playwright-browsers).
