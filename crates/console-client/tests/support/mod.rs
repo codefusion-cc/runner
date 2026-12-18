@@ -113,6 +113,7 @@ pub fn status(machine: &str) -> Status {
         discovery_error: None,
         update: None,
         not_serving: None,
+        queue: false,
         starting: false,
         app_key_file: None,
         app_key_kept: None,

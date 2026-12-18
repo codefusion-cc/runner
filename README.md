@@ -514,6 +514,23 @@ jobs, with no Docker.
 sudo scripts/host-setup.sh --machine <name> --console <url> --code-file <file> --sandbox container
 ```
 
+## Jobs through the console (experimental)
+
+The owner can opt a shared host into the console queue. GitHub through the console must be on first.
+The switch is per machine and off by default. A trusted host ignores it. The machine needs a console
+that understands the poll's repository and deployment limits before enabling this in a mixed pool.
+
+On a report with `queue: true`, the Runner closes scale set listeners and polls `/agent/runners/queue/next`.
+GitHub still chooses the job for each one-job registration. The host checks its repository list,
+labels, job size, local holds and budget before starting it. It reports held and declined registrations
+on the next poll. The console can revoke idle registrations. A job that has already started keeps running.
+Discovery still verifies repository access, skipping workflow, variable and queued job listings.
+
+After two minutes of queue failures the host serves scale sets and probes the queue with no room.
+Five minutes of successful probes bring it back. Turning the switch off brings scale sets back on
+the next report. Both paths need the console for GitHub credentials. A total console outage can
+stop new jobs. Start with one shared host and check wait times and registration cleanup before expanding.
+
 ## Experimental settings
 
 Each is off unless the configuration file sets it, and with it off the Runner does what it did before it.

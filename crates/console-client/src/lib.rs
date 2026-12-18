@@ -15,6 +15,8 @@ mod client;
 mod error;
 mod github;
 mod outbox;
+mod queue;
+pub use queue::{QueueAnswer, QueueOffer, QueuePoll, QueueRoom, QueueScope};
 mod scaleset;
 mod tokens;
 mod wire;

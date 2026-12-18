@@ -868,6 +868,31 @@ pub async fn start_runner<R: Registry, H: Hosts>(
             }
         }
     };
+    let id = jit.runner.id;
+    match start_registered(hosts, roster, clock, at, ticket, name.clone(), jit).await {
+        Ok(()) => Ok(name),
+        Err(error) => {
+            match registry.remove_runner(id).await {
+                Ok(_) => hosts.not_registered(&name),
+                Err(remove) => {
+                    tracing::warn!(runner = %name, error = %remove, "could not unregister an Actions runner that failed to start")
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Starts a registration made here or by the console. The caller owns cleanup on failure.
+pub(crate) async fn start_registered<H: Hosts>(
+    hosts: &H,
+    roster: &Roster,
+    clock: &dyn Clock,
+    at: Start<'_>,
+    ticket: Ticket,
+    name: String,
+    jit: cf_scaleset::JitConfig,
+) -> Result<(), Error> {
     let runner_id = jit.runner.id;
     let spec = RunnerSpec {
         name: name.clone(),
@@ -880,21 +905,10 @@ pub async fn start_runner<R: Registry, H: Hosts>(
         ticket,
         jit_config: jit.encoded,
     };
-    let handle = match hosts.start(spec).await {
-        Ok(handle) => handle,
-        Err(e) => {
-            match registry.remove_runner(runner_id).await {
-                Ok(_) => hosts.not_registered(&name),
-                // The host keeps the name as a registration to remove.
-                Err(remove) => {
-                    tracing::warn!(runner = %name, error = %remove, "could not unregister an Actions runner that failed to start");
-                }
-            }
-            return Err(Error::Scaler(format!(
-                "start the machine of Actions runner {name}: {e}"
-            )));
-        }
-    };
+    let handle = hosts
+        .start(spec)
+        .await
+        .map_err(|e| Error::Scaler(format!("start the machine of Actions runner {name}: {e}")))?;
     roster.add(Runner {
         name: name.clone(),
         handle,
@@ -909,7 +923,7 @@ pub async fn start_runner<R: Registry, H: Hosts>(
         job: None,
     });
     tracing::info!(runner = %name, "Actions runner started");
-    Ok(name)
+    Ok(())
 }
 
 /// A job GitHub assigned here, for [`PLACE_LIMIT`].

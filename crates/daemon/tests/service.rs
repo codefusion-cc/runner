@@ -13662,3 +13662,5 @@ async fn on_a_host_short_only_of_busy_cores_the_named_deploy_stays_at_github() {
     full.rig.github.github_looks();
     assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
 }
+
+mod central_queue;
