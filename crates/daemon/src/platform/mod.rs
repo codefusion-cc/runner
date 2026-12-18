@@ -279,6 +279,10 @@ pub fn host_service<P: Platform>(setup: HostSetup) -> Result<(Arc<MachinesOf<P>>
     let mut config = MachineConfig::new(&setup.machine, &setup.image, &boot, setup.deadline);
     config.stand_in = setup.stand_in;
     config.docker_max_jobs = setup.policy.docker_max_jobs;
+    // A budget of 0 keeps no cache, and deletes what the folder held.
+    if matches!(setup.sandbox, (Sandbox::Vm, _)) && setup.policy.trusted.is_none() {
+        config.cache = Some((state.join("job-cache"), setup.policy.cache_bytes));
+    }
     config.macos = setup.policy.macos.clone();
     config.trusted = setup.policy.trusted.clone();
     let rings = bell.clone();

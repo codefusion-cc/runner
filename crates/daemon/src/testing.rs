@@ -7,7 +7,9 @@ use std::time::Duration;
 use cf_budget::FakeHost;
 use cf_budget::{GIB, HostFacts, Millis, Mode, Settings, Size};
 use cf_ghapp::Clock;
-use cf_guest_proto::{GuestEnd, OomEvent, Pressure, Process, Psi, StopReason, Summary, Usage};
+use cf_guest_proto::{
+    CacheEnd, CacheFound, GuestEnd, OomEvent, Pressure, Process, Psi, StopReason, Summary, Usage,
+};
 use cf_vmhost::{End, Ended, JobRequest, JobState, Stage};
 
 use crate::machines::{JobReport, MachineConfig, MachineParts, Machines, Reports};
@@ -24,6 +26,8 @@ struct FakeVm {
     silent: bool,
     files: bool,
     unkillable: bool,
+    /// What its guest says of a cache disk at the end, when it has one.
+    cache: Option<CacheEnd>,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +49,9 @@ struct VmState {
     frozen: bool,
     next_pid: u32,
     held: Option<Arc<HeldLooks>>,
+    /// What the guests of machines started from now on say of their cache disk; a fresh one let go cleanly unless a
+    /// test says otherwise.
+    cache_end: Option<CacheEnd>,
     /// What each job's console log says, by job.
     consoles: BTreeMap<String, String>,
 }
@@ -340,6 +347,11 @@ impl FakeVms {
     pub fn files(&self) -> Vec<String> {
         self.jobs()
     }
+
+    /// What the guests of machines started from now on say of their cache disk at the end.
+    pub fn cache_end(&self, end: CacheEnd) {
+        self.lock().cache_end = Some(end);
+    }
 }
 
 fn finish(vm: &mut FakeVm, end: End) {
@@ -365,6 +377,7 @@ fn finish(vm: &mut FakeVm, end: End) {
             disk_peak_bytes: 5 << 20,
             oom: vm.state.oom.clone(),
             wall_ms: 4200,
+            cache: vm.cache,
         }),
         at: 0,
     });
@@ -431,6 +444,13 @@ impl Vms for FakeVms {
             silent: false,
             files,
             unkillable: false,
+            cache: request.cache.as_ref().map(|_| {
+                state.cache_end.unwrap_or(CacheEnd {
+                    found: CacheFound::Fresh,
+                    clean: true,
+                    docker: request.docker.then_some(true),
+                })
+            }),
         };
         state.vms.insert(request.job.clone(), vm);
         state.started.push(request.clone());
@@ -554,6 +574,8 @@ pub struct TestParts {
     pub bell: Arc<crate::service::Nudge>,
     /// The Mac's boot.
     pub boot: String,
+    /// Where jobs' caches are kept, and their budget; none keeps none.
+    pub cache: Option<(std::path::PathBuf, u64)>,
 }
 
 impl TestParts {
@@ -579,7 +601,10 @@ impl TestParts {
 
     fn restored_with(&self, host: FakeHost, tweak: impl FnOnce(&mut MachineConfig)) -> Arc<TestMachines> {
         let (nudges, bell) = (self.nudges.clone(), self.bell.clone());
-        let mut config = MachineConfig::new("mac-b", "2026.10.1", &self.boot, Duration::from_secs(6 * 3600));
+        let mut config = MachineConfig {
+            cache: self.cache.clone(),
+            ..MachineConfig::new("mac-b", "2026.10.1", &self.boot, Duration::from_secs(6 * 3600))
+        };
         tweak(&mut config);
         let machines = Machines::restore(MachineParts {
             host,

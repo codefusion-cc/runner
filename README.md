@@ -50,6 +50,8 @@ ran, each in a machine that was gone when the job ended. What is there:
   `docker compose` work as on GitHub's runners. Its containers, privileged ones too, reach what the job reaches and
   nothing more, and are root of the sandbox, not of the machine. One Docker job at a time per Mac
   (`docker_max_jobs`); `docs/docker.md` says how and why,
+- a cache per repository for private Linux VM jobs, npm's cache, pnpm's store and Docker's data, that only its default branch
+  writes; jobs at once each write a copy of their own (`docs/cache.md`),
 - macOS for a job that asks for it with `cf-macos-gpu`, on a Mac with `macos` settings: a macOS machine with a GPU
   (Apple's paravirtualized one, 1920x1080), from an image in a store of its own. Apple lets a Mac run two macOS
   machines at once, so a Mac runs one or two such jobs (`macos.max_jobs`). See "macOS jobs" below,
@@ -98,7 +100,7 @@ A configuration file says what the Mac is:
 - `use` is `dedicated` for a Mac nobody works on and `workstation` for someone's own.
 - Optional: `repos` (serve only these), `public_repos` (public ones, on purpose), `deadline_minutes` (360),
   `github_api`, `build_folder` (see the update below), `docker_repos` (the private repositories whose `cf-docker`
-  jobs get Docker), `docker_max_jobs` (1), `labels` (the host labels this host has, 8 at most; `["cf-macos"]`
+  jobs get Docker), `docker_max_jobs` (1), `cache_gb` (30; 0 for no cache), `labels` (the host labels this host has, 8 at most; `["cf-macos"]`
   on a Mac, `["cf-linux"]` on Linux) and `only_labels` (labels of `labels` the host is kept for: it then serves only
   the jobs that ask for one of them, so a host with `"labels": ["cf-linux", "cf-ops"], "only_labels": ["cf-ops"]`
   is always free for `runs-on: [cf-2g, cf-ops]`, and the tests go elsewhere).
@@ -378,7 +380,7 @@ could not remove; `--leave` also tells the console the Mac is gone, `--purge` de
 ### Deploy jobs
 
 Two size labels are for deploys: `cf-deploy` (a `cf-2g` machine) and `cf-deploy-4g` (a `cf-4g` machine, with a
-host's `vcpus` for `cf-4g`). A deploy job runs in a machine of its own, as any job does, and it goes first: before
+host's `vcpus` for `cf-4g`). A deploy job has its own machine and never receives the repository cache disk. It goes first: before
 every job in line but those of `first_labels`, and a job of another size that waits never holds the host against a
 deploy that fits, nor does a job behind it that waits for CPUs alone. A deploy that does not fit holds the host until
 it fits, on every host: `hold_seconds` does not apply to it. On a host that overcommits its CPUs, while all it lacks is

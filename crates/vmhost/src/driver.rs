@@ -155,6 +155,9 @@ pub fn run(
     if vmm.containers() {
         // The engine holds the image, and a container has none of a machine's walls: no Docker beside the job, which
         // would need a privileged container, and no trusted job, whose gate stands on a kernel of its own.
+        if request.cache.is_some() {
+            return Err(RequestError::Refused("a job in a container gets no cache disk").into());
+        }
         if request.docker {
             return Err(RequestError::Refused("a job in a container gets no Docker").into());
         }
@@ -240,6 +243,7 @@ fn run_in(
         end_by_ms: containers.then(|| (limits.longest_life() + GUEST_GRACE).as_millis() as u64),
         blocked: crate::host_net::host_networks(),
         docker: request.docker,
+        cache: request.cache.is_some(),
         trusted: request.trusted.clone(),
     });
 
@@ -339,6 +343,12 @@ fn run_in(
         let _ = fs::remove_file(&state_path);
         return Err(RunError::Scratch(error));
     }
+    // The job's copy of its repository's cache, which the guest finds by its id.
+    let cache = request.cache.iter().map(|path| cf_vmm::Disk {
+        path: path.clone(),
+        id: cf_guest_proto::CACHE_DISK.into(),
+        read_only: false,
+    });
     let spec = if containers {
         files.container(
             request.memory_bytes,
@@ -350,6 +360,7 @@ fn run_in(
     } else {
         files.machine(
             &scratch_disk,
+            cache.collect(),
             request.memory_bytes,
             request.cpus as usize,
             Network::Nat,

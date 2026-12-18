@@ -217,6 +217,7 @@ fn run_job(
         )));
     }
     let facts = JobFacts {
+        cache: false,
         host: job.host.clone(),
         limits: job.limits,
         disk_bytes: 0,
@@ -289,6 +290,7 @@ fn run_job(
     let usage = watch.at_the_end(usage_of(CGROUP, None));
     kill_all();
     Ok(Summary {
+        cache: None,
         end: watch
             .stop
             .map_or(GuestEnd::Exited, |(reason, _)| GuestEnd::Stopped(reason)),

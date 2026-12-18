@@ -459,6 +459,7 @@ pub(crate) fn serve_policy(config: &Config) -> ServePolicy {
         public_repos: config.public_repos.clone(),
         docker_repos: config.docker_repos.clone(),
         docker_max_jobs: config.docker_max_jobs,
+        cache_bytes: config.cache_gb << 30,
         host_labels: config.labels.clone(),
         only_labels: config.only_labels.clone(),
         first_labels: config.first_labels.clone(),

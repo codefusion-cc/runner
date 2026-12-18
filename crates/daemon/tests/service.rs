@@ -163,6 +163,26 @@ impl Rig {
     /// [`Rig::with`], whose GitHub's tokens and sessions last `tokens` of GitHub's clock, or as long as GitHub's
     /// own defaults say.
     async fn with_tokens(settings: Settings, update_limit: Duration, tokens: Option<Duration>) -> Rig {
+        Rig::keeping(settings, update_limit, tokens, None).await
+    }
+
+    /// [`Rig::new`] whose jobs' caches are kept in `dir`.
+    async fn caching(machines: u32, dir: &std::path::Path) -> Rig {
+        Rig::keeping(
+            settings_for(machines),
+            default_update_limit(),
+            None,
+            Some((dir.to_path_buf(), 100 << 30)),
+        )
+        .await
+    }
+
+    async fn keeping(
+        settings: Settings,
+        update_limit: Duration,
+        tokens: Option<Duration>,
+        cache: Option<(std::path::PathBuf, u64)>,
+    ) -> Rig {
         let defaults = Options::default();
         let github = FakeGithub::start(Options {
             poll_timeout: POLL_TIMEOUT,
@@ -212,6 +232,7 @@ impl Rig {
             settings,
             nudges: Arc::new(AtomicUsize::new(0)),
             boot: "start-1".into(),
+            cache,
             bell: Arc::new(Nudge::default()),
         };
         parts
@@ -481,14 +502,18 @@ impl Rig {
 
     /// Queues a job once the Mac's last two polls offered room, so GitHub hands it over at once.
     async fn queue(&self) -> i64 {
+        self.queue_on(REPO).await
+    }
+
+    async fn queue_on(&self, repo: &str) -> i64 {
         // GitHub hands a job out when it is queued, and then only at its own looks: the set it may go to must offer
         // room first, not only another set of the repository, such as its deploy sets.
         let labels = ["self-hosted", "cf-2g"];
         self.settles("the Mac to offer room", || {
-            self.github.offers_room_to(REPO, &labels)
+            self.github.offers_room_to(repo, &labels)
         })
         .await;
-        self.github.queue_job(REPO, &labels, "build")
+        self.github.queue_job(repo, &labels, "build")
     }
 
     /// The Actions runners whose machine stands.
@@ -513,8 +538,18 @@ impl Rig {
 
     /// A queued job gets a machine and GitHub hands it over. Says which Actions runner has it.
     async fn job_running(&self) -> String {
+        self.job_running_then(|_| {}).await
+    }
+
+    /// [`Rig::job_running`], with what the test says of the queued job (by its request) before it starts.
+    async fn job_running_then(&self, queued: impl FnOnce(i64)) -> String {
+        self.job_running_on(REPO, queued).await
+    }
+
+    /// [`Rig::job_running_then`] for a job of `repo`.
+    async fn job_running_on(&self, repo: &str, queued: impl FnOnce(i64)) -> String {
         let before = self.standing();
-        self.queue().await;
+        queued(self.queue_on(repo).await);
         self.settles("a machine for the job", || self.standing().len() > before.len())
             .await;
         let runner = self
@@ -1362,6 +1397,67 @@ async fn a_rate_limited_list_of_repositories_keeps_what_the_host_serves() {
     assert_eq!(rig.service.sets().len(), 1, "kept");
     let error = rig.service.discovery_error().expect("said");
     assert!(error.contains("installation 1: not read until"), "{error}");
+}
+
+/// A listener can outlive the private repository information that allowed it to attach a cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_listing_revokes_cache_access_until_a_fresh_read() {
+    let rig = Rig::new(2).await;
+    rig.service.discover().await;
+    let sets = rig.service.sets();
+    assert_eq!(sets.len(), 1);
+    let terms = &sets[0].cache;
+    let original = terms.get().expect("private repository");
+    rig.github
+        .fail_until_recovered(LISTING, Reply::text(502, "unavailable"));
+    rig.service.discover().await;
+    rig.service.look_at_queue().await;
+    assert_eq!(rig.service.sets().len(), 1, "the listener stays");
+    assert_eq!(terms.get(), None, "no repository list");
+    rig.github.recover(LISTING);
+    rig.service.discover().await;
+    assert_eq!(terms.get().as_ref(), Some(&original));
+
+    // The console supplies the App installations with the tokens. Let those tokens expire.
+    rig.console.down(true);
+    rig.later(Duration::from_secs(90 * 60));
+    rig.service.discover().await;
+    assert!(
+        rig.service
+            .discovery_error()
+            .is_some_and(|s| s.contains("GitHub:"))
+    );
+    assert_eq!(rig.service.sets().len(), 1, "the listener stays");
+    assert_eq!(terms.get(), None, "no installation list");
+    rig.console.down(false);
+    rig.later(cf_console_client::FAILED_WAIT);
+    rig.service.discover().await;
+    assert_eq!(
+        terms.get().as_ref(),
+        Some(&original),
+        "{:?}",
+        rig.service.discovery_error()
+    );
+}
+
+/// A change to public is authoritative even when the new workflow list cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_workflow_read_cannot_keep_a_now_public_repositorys_cache() {
+    let rig = Rig::new(2).await;
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    let sets = rig.service.sets();
+    let set = sets.iter().find(|set| set.repo == OPEN).expect("private");
+    assert!(set.cache.get().is_some());
+    rig.github.set_private(OPEN, false);
+    rig.github
+        .fail_until_recovered("GET /repos/org/open/contents", Reply::text(500, "unavailable"));
+    rig.service.discover().await;
+    assert!(rig.service.discovery_error().is_some_and(|s| s.contains(OPEN)));
+    assert!(rig.service.sets().iter().any(|s| s.name == set.name));
+    assert_eq!(set.cache.get(), None);
+    assert!(sets.iter().any(|s| s.repo == REPO && s.cache.get().is_some()));
 }
 
 /// GitHub's list of the installation's repositories, the first call of every look.
@@ -9877,6 +9973,141 @@ async fn a_failed_docker_check_holds_across_a_restart() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_run_whose_commit_is_on_the_default_branch_writes_the_jobs_cache() {
+    let Some(dir) = support::cache_folder() else {
+        return;
+    };
+    let rig = Rig::caching(2, dir.path()).await;
+    rig.service.discover().await;
+    until("the scale set", || {
+        rig.github.scale_sets().iter().any(|s| s.has_session)
+    })
+    .await;
+    let run_read = |runner: &str| {
+        rig.parts.store.load().iter().any(|record| {
+            record.runner == runner && record.cache_copy.as_ref().is_some_and(|copy| copy.run.is_some())
+        })
+    };
+    let events = || {
+        rig.machines
+            .snapshot()
+            .cache_events
+            .iter()
+            .map(|event| (event.kind.name().to_string(), event.why.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    // A push of a tag named `main` calling main's workflow: GitHub names the tag as the run's branch.
+    let tag = rig
+        .job_running_then(|request| rig.github.set_run_off_branch(request))
+        .await;
+    rig.settles("the tag's run read", || run_read(&tag)).await;
+    rig.finish(&tag, "succeeded");
+    rig.settles("the tag's copy settled", || !events().is_empty())
+        .await;
+    assert_eq!(
+        events(),
+        [(
+            "discarded".to_string(),
+            Some("the run's commit is not on the default branch".to_string())
+        )]
+    );
+    assert!(rig.machines.snapshot().caches.is_empty(), "nothing kept");
+
+    // A push to main: its commit is behind main's tip, and its copy becomes the cache.
+    let main = rig.job_running().await;
+    rig.settles("main's run read", || run_read(&main)).await;
+    rig.finish(&main, "succeeded");
+    rig.settles("main's copy settled", || events().len() == 2).await;
+    assert_eq!(events()[1], ("kept".to_string(), None));
+    assert_eq!(rig.machines.snapshot().caches.len(), 1);
+    rig.nothing_left().await;
+}
+
+// added: a public repository's jobs get no cache disk at all: anyone may open a pull request there, and the Runner
+// gives a machine its disk before GitHub says which job it runs. A private repository's job on the same host does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_repositorys_job_gets_no_cache_and_a_private_ones_does() {
+    let Some(dir) = support::cache_folder() else {
+        return;
+    };
+    let rig = Rig::caching(2, dir.path()).await;
+    rig.github.add_repo(OPEN, false);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    until("both scale sets", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 2
+    })
+    .await;
+    let copy_of = |runner: &str| {
+        rig.parts
+            .store
+            .load()
+            .into_iter()
+            .find(|record| record.runner == runner)
+            .map(|record| record.cache_copy.is_some())
+    };
+
+    let public = rig.job_running_on(OPEN, |_| {}).await;
+    assert_eq!(copy_of(&public), Some(false), "no cache disk");
+
+    let private = rig.job_running().await;
+    assert_eq!(
+        copy_of(&private),
+        Some(true),
+        "the private repository's job has one"
+    );
+
+    rig.finish(&public, "succeeded");
+    rig.finish(&private, "succeeded");
+    rig.nothing_left().await;
+    assert!(
+        rig.machines
+            .snapshot()
+            .cache_events
+            .iter()
+            .all(|event| event.repo == REPO),
+        "nothing of the public repository's"
+    );
+}
+
+// added: a repository made public while its scale set listens gives the next machine no cache once the Runner looked
+// at GitHub again, without a new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_made_public_gives_its_next_job_no_cache() {
+    let Some(dir) = support::cache_folder() else {
+        return;
+    };
+    let rig = Rig::caching(2, dir.path()).await;
+    // Served while public too, as the policy lists it.
+    rig.github.add_repo(OPEN, true);
+    rig.github.set_workflow(OPEN, "ci.yml", WORKFLOW);
+    rig.service.discover().await;
+    until("both scale sets", || {
+        rig.github.scale_sets().iter().filter(|s| s.has_session).count() == 2
+    })
+    .await;
+    let copy_of = |runner: &str| {
+        rig.parts
+            .store
+            .load()
+            .into_iter()
+            .find(|record| record.runner == runner)
+            .map(|record| record.cache_copy.is_some())
+    };
+    let private = rig.job_running_on(OPEN, |_| {}).await;
+    assert_eq!(copy_of(&private), Some(true));
+    rig.finish(&private, "succeeded");
+
+    rig.github.set_private(OPEN, false);
+    rig.service.discover().await;
+    let public = rig.job_running_on(OPEN, |_| {}).await;
+    assert_eq!(copy_of(&public), Some(false), "no cache disk");
+    rig.finish(&public, "succeeded");
+    rig.nothing_left().await;
+}
+
 /// Lets the Mac's time pass, a second at a time, until `done`.
 async fn passes_until(machines: &TestMachines, what: &str, done: impl Fn() -> bool) {
     for _ in 0..300 {
@@ -12931,6 +13162,7 @@ impl Beside {
         .expect("enrolled");
         assert!(rig.console.set_broker(machine, true));
         let parts = TestParts {
+            cache: None,
             vms: FakeVms::default(),
             store: Arc::new(CrashingStore::default()),
             roster: Arc::new(Roster::new()),

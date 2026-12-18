@@ -39,6 +39,7 @@ fn request(job: &str) -> JobRequest {
         env: vec![("CI".into(), String::from("true").into())],
         deadline_s: 3600,
         docker: false,
+        cache: None,
         trusted: None,
         guest: Default::default(),
         macos_store: None,
@@ -81,6 +82,7 @@ fn summary(end: GuestEnd, exit_code: Option<i32>) -> Summary {
         disk_peak_bytes: 3,
         oom: None,
         wall_ms: 4,
+        cache: None,
     }
 }
 
@@ -1681,6 +1683,61 @@ fn a_containers_disk_peak_is_the_most_its_layer_held() {
         5 << 20,
         "what the layer holds now"
     );
+}
+
+#[test]
+fn a_trusted_job_refuses_a_cache_disk() {
+    let asked = JobRequest {
+        trusted: Some(cf_trusted::Policy::defaults()),
+        cache: Some("/cache/job".into()),
+        ..request("job-1")
+    };
+    assert!(
+        asked
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("a trusted job gets no cache disk")
+    );
+}
+
+#[test]
+fn a_macos_job_refuses_a_cache_disk() {
+    let asked = JobRequest {
+        guest: cf_vmhost::GuestKind::MacOs,
+        macos_store: Some("/store".into()),
+        env: vec![],
+        cache: Some("/cache/job".into()),
+        ..request("job-1")
+    };
+    assert!(
+        asked
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("a macOS job gets no cache disk")
+    );
+}
+
+#[test]
+fn a_container_refuses_a_cache_disk_before_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let vmm = FakeVmm::new([]).of_containers();
+    let asked = JobRequest {
+        cache: Some(dir.path().join("cache")),
+        ..request("job-1")
+    };
+    let error = go(&vmm, &layout, asked, quick()).unwrap_err();
+    assert!(
+        matches!(error, RunError::Request(_))
+            && error
+                .to_string()
+                .contains("a job in a container gets no cache disk"),
+        "{error}"
+    );
+    assert!(vmm.started().is_empty());
+    assert!(!layout.state("job-1").exists());
 }
 
 /// A container is no place for a Docker daemon or a trusted job's gate: both are refused before anything starts.

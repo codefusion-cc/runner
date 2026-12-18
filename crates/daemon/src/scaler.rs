@@ -6,6 +6,7 @@ use cf_ghapp::Clock;
 use cf_scaleset::{Error, JobBase, Message, Statistics};
 use time::OffsetDateTime;
 
+use crate::caches::CacheTerms;
 use crate::evidence::{Left, left_why};
 use crate::first::goes_first;
 use crate::machines::Answer;
@@ -68,6 +69,8 @@ pub struct ScalerConfig {
     pub reach: Reach,
     /// The labels whose jobs go first ([`crate::first`]): a job that asks for one of them is put first in line.
     pub first_labels: Vec<String>,
+    /// What its jobs need to get its cache now; none when they get none ([`crate::caches::CacheRepo::of`]).
+    pub cache: CacheTerms,
 }
 
 /// A slot promised to a job this scaler acquired.
@@ -567,6 +570,7 @@ impl<J: Jobs, R: Registry, H: Hosts> Scaler<J, R, H> {
             repo: &self.config.repo,
             scale_set_id: self.config.scale_set_id,
             size: self.config.size,
+            cache: Some(&self.config.cache),
         };
         start_runner(
             &self.registry,
@@ -809,6 +813,8 @@ pub struct Start<'a> {
     pub scale_set_id: i64,
     /// The machine's size.
     pub size: Size,
+    /// What its jobs need to get its cache; none when they get none ([`crate::caches::CacheRepo::of`]).
+    pub cache: Option<&'a CacheTerms>,
 }
 
 /// Registers an Actions runner with `registry` and starts its machine in the slot `ticket`, which is the machine's
@@ -869,6 +875,8 @@ pub async fn start_runner<R: Registry, H: Hosts>(
         scale_set_id: at.scale_set_id,
         runner_id,
         size: at.size,
+        // Registration can span a discovery that revoked the repository's cache.
+        cache: at.cache.and_then(CacheTerms::get),
         ticket,
         jit_config: jit.encoded,
     };

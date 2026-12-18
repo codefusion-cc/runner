@@ -13,10 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 use cf_budget::{Battery, Host, Pressure, Size};
 use cf_console_client::{
     Activity, Answer, Client, Command, CommandResult, CpuWait, DeployReserve, DockerStatus, GithubCallTotals,
-    GithubRateLimit, HeldJobs, HostStatus, JobKind, JobLimits, JobRef, MAX_HOLDS, MAX_RATE_LIMITS,
-    MAX_RUNNERS, MAX_SCALE_SETS, MAX_WAITING_JOBS, MachineHold, MachineInfo, Os, Outbox, Power, Report,
-    RunnerJob, RunnerStatus, RunnerUsage, ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update,
-    WaitingJob,
+    GithubRateLimit, HeldJobs, HostStatus, JobCache, JobCacheEvent, JobKind, JobLimits, JobRef, MAX_HOLDS,
+    MAX_JOB_CACHE_EVENTS, MAX_JOB_CACHES, MAX_RATE_LIMITS, MAX_RUNNERS, MAX_SCALE_SETS, MAX_WAITING_JOBS,
+    MachineHold, MachineInfo, Os, Outbox, Power, Report, RunnerJob, RunnerStatus, RunnerUsage,
+    ScaleSetStatus, Share, SizeStatus, Stalls, Status, Update, WaitingJob,
 };
 use cf_ghapp::{Clock, GitHubApp, KeyTokens, Repo};
 use cf_scaleset::{
@@ -29,6 +29,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::adapters::SetRegistry;
+use crate::caches::{CacheRepo, CacheTerms};
 use crate::first::{self, First};
 use crate::github_cache::Kept;
 use crate::held::{self, ChaseWord, Chasing, HeldSet, OwnRunners, QueueLooks, SetView};
@@ -263,6 +264,8 @@ pub struct SetState {
     /// The kind its jobs are of when the host runs only so many of them at once: Docker (`cf-docker`) or macOS
     /// (`cf-macos-gpu`).
     pub capped: Option<Capped>,
+    /// What its jobs need to get the repository's cache now; none when they get none ([`CacheRepo::of`]).
+    pub cache: CacheTerms,
     /// Why its listener is not listening, when it is not.
     pub error: Option<String>,
     /// Since when, in seconds since 1970.
@@ -435,6 +438,8 @@ struct Shared<H, V> {
     /// The last look at the default branches, which a look at the queue alone builds on; none before the first
     /// and once the Mac wants no scale sets.
     main: Mutex<Option<Arc<Read>>>,
+    /// Only freshly confirmed private repositories may supply disks, even when older sets stay open.
+    cache_repos: Mutex<BTreeMap<String, CacheRepo>>,
     /// The label sets of queued jobs that are served beside main's.
     queued: Mutex<Queued>,
     /// Where the next look at the queues starts among the repositories: the first one the last look had no time
@@ -991,6 +996,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 discovery_error: Mutex::new(None),
                 not_serving: Mutex::new(None),
                 main: Mutex::new(None),
+                cache_repos: Mutex::new(BTreeMap::new()),
                 queued: Mutex::new(Queued::default()),
                 queue_cursor: AtomicUsize::new(0),
                 queue_looks: Mutex::new(QueueLooks::default()),
@@ -1529,6 +1535,27 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         could_act
     }
 
+    /// Refresh cache access before waiting on any scale set. A failed look can keep listeners and queue
+    /// entries alive, but cannot keep their previous permissions or grant them to new listeners.
+    fn refresh_cache_repos(&self, read: Option<&Read>) {
+        let mut confirmed = BTreeMap::new();
+        if let Some(read) = read {
+            for (repo, _) in &read.repos {
+                if !read.unread.contains(&repo.full_name)
+                    && let Some(cache) = CacheRepo::of(repo)
+                {
+                    confirmed.insert(repo.full_name.clone(), cache);
+                }
+            }
+        }
+        let serving = self.shared.serving.lock().expect("serving");
+        for set in serving.values() {
+            let state = set.state.lock().expect("set");
+            state.cache.set(confirmed.get(&state.repo).cloned());
+        }
+        *self.shared.cache_repos.lock().expect("cache repos") = confirmed;
+    }
+
     /// One look at GitHub. `wants`: whether this Mac still wants scale sets; when not, every one of its own goes.
     /// Says which scale sets of this Mac it could not delete.
     async fn look(&self, wants: bool) -> Vec<String> {
@@ -1536,7 +1563,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let read = match self.read(wants).await {
             Ok(read) => read,
             Err(error) => {
-                // Nothing is known: everything stays as it is.
+                // Keep the listeners, but no cache access until GitHub confirms the repositories again.
+                self.refresh_cache_repos(None);
                 tracing::warn!(%error, "the App's installations could not be read");
                 *shared.discovery_error.lock().expect("discovery") =
                     self.with_job_disks_refused(&[format!("GitHub: {error}")]);
@@ -1544,6 +1572,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 return vec!["GitHub could not be asked for this host's scale sets".into()];
             }
         };
+        self.refresh_cache_repos(wants.then_some(&read));
         let mut wanted = read.wanted.clone();
         if wants {
             wanted.extend(self.standing(&read).await);
@@ -1732,6 +1761,14 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 labels: want.labels.clone(),
                 size: want.size,
                 capped: want.capped,
+                cache: CacheTerms::new(
+                    shared
+                        .cache_repos
+                        .lock()
+                        .expect("cache repos")
+                        .get(&want.repo)
+                        .cloned(),
+                ),
                 error: None,
                 error_at: None,
                 statistics: None,
@@ -2809,6 +2846,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             repo: &state.repo,
             scale_set_id: held::OWN,
             size: state.size,
+            cache: Some(&state.cache),
         };
         match start_runner(&registry, machines, &shared.roster, &*shared.clock, at, ticket).await {
             Ok(runner) => {
@@ -2884,6 +2922,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         };
         let registry = SetRegistry::own(client, vec![TRUSTED_LABEL.to_string()]);
         let at = Start {
+            cache: None,
             machine: &shared.config.machine,
             repo: &repo,
             scale_set_id: held::OWN,
@@ -3035,6 +3074,55 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 }
             }
         }
+        self.read_runs().await;
+    }
+
+    /// Reads the workflow runs of jobs with a cache copy ([`Machines::runs_to_read`]), and whether each run's commit
+    /// is on the repository's default branch as GitHub names it now: a branch renamed since the job started is no
+    /// longer the one whose code may be kept. A run that cannot be read is asked again at the next sweep; one never
+    /// read keeps its job's copy from becoming the cache.
+    async fn read_runs(&self) {
+        let shared = &self.shared;
+        for (job, repo, run_id, branch) in shared.machines.runs_to_read() {
+            let Some(client) = self.client_for(&repo).await else {
+                continue;
+            };
+            let mut run = match client.workflow_run(run_id).await {
+                Ok(Some(run)) => run,
+                Ok(None) => {
+                    tracing::debug!(%job, %repo, run_id, "GitHub has no such run yet");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::debug!(%job, %repo, run_id, %error, "a run was not read; asked again");
+                    continue;
+                }
+            };
+            let now = self.default_branch_now(&repo);
+            run.on_default_branch = match (run.head_sha.as_deref(), now) {
+                (Some(sha), Some(now)) if now == branch => {
+                    match client.commit_on_branch(&branch, sha).await {
+                        Ok(on) => on,
+                        Err(error) => {
+                            tracing::debug!(%job, %repo, run_id, %error, "a run's commit was not checked; asked again");
+                            continue;
+                        }
+                    }
+                }
+                _ => false,
+            };
+            shared.machines.run_read(&job, run);
+        }
+    }
+
+    /// A repository's default branch as the newest look at GitHub named it, while its jobs get a cache.
+    fn default_branch_now(&self, repo: &str) -> Option<String> {
+        self.shared
+            .cache_repos
+            .lock()
+            .expect("cache repos")
+            .get(repo)
+            .map(|cache| cache.default_branch.clone())
     }
 
     /// Leaves a registration to a later sweep.
@@ -3343,6 +3431,28 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             })
                             .map(|error| cut(error, STATUS_TEXT_MAX)),
                         error_at: set.error_at.map(iso),
+                    })
+                    .collect(),
+                job_caches: snapshot
+                    .caches
+                    .iter()
+                    .take(MAX_JOB_CACHES)
+                    .map(|cache| JobCache {
+                        repo: cut(cache.repo.clone(), STATUS_TEXT_MAX),
+                        bytes: cache.bytes,
+                        written_at: iso(cache.written_at),
+                        used_at: iso(cache.used_at),
+                    })
+                    .collect(),
+                job_cache_events: snapshot
+                    .cache_events
+                    .iter()
+                    .take(MAX_JOB_CACHE_EVENTS)
+                    .map(|event| JobCacheEvent {
+                        at: iso(event.at),
+                        repo: cut(event.repo.clone(), STATUS_TEXT_MAX),
+                        kind: event.kind.name().to_string(),
+                        why: event.why.clone().map(|why| cut(why, STATUS_TEXT_MAX)),
                     })
                     .collect(),
                 runners: snapshot
@@ -4589,13 +4699,14 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
     stop: Shutdown,
 ) {
     let bell = shared.nudge.subscribe();
-    let (name, labels, size, capped, repo) = {
+    let (name, labels, size, capped, cache, repo) = {
         let state = state.lock().expect("set");
         (
             state.name.clone(),
             state.labels.clone(),
             state.size,
             state.capped,
+            state.cache.clone(),
             state.repo.clone(),
         )
     };
@@ -4611,6 +4722,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
         || {
             let (shared, client, state, bell) = (shared.clone(), client.clone(), state.clone(), bell.clone());
             let (name, labels, repo, stop) = (name.clone(), labels.clone(), repo.clone(), session_stop.clone());
+            let cache = cache.clone();
             let waiting = waiting.clone();
             let unclosed = unclosed.clone();
             async move {
@@ -4678,6 +4790,7 @@ async fn serve<H: Host + Send + 'static, V: Vms + 'static>(
                         capped,
                         reach: Reach::of(&LabelSet::new(&labels)),
                         first_labels: shared.config.policy.first_labels.clone(),
+                        cache,
                     },
                     session.clone(),
                     registry,

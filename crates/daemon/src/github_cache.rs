@@ -100,6 +100,9 @@ impl KeptRepo {
             return None;
         }
         Some(Repo {
+            // A saved name can restore a listener, but cannot establish which private cache it may use.
+            id: 0,
+            default_branch: None,
             full_name: self.full_name.clone(),
             pushed_at: None,
             html_url: self.html_url.clone(),
@@ -287,6 +290,8 @@ mod tests {
 
     fn repo(name: &str, private: bool) -> Repo {
         Repo {
+            id: 0,
+            default_branch: None,
             full_name: name.into(),
             pushed_at: None,
             html_url: format!("https://github.com/{name}"),
