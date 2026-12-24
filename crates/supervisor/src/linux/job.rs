@@ -214,10 +214,17 @@ fn wait_for_the_disk(limit: u64) {
         let mut set = None;
         loop {
             let stat = fs::read_to_string(format!("{CGROUP}/memory.stat")).unwrap_or_default();
-            let wanted = memory::soft_limit(limit, &stat);
+            let wanted = memory::soft_limit(limit, &stat, set.is_some());
             if wanted != set {
                 let text = wanted.map_or("max".to_string(), |bytes| bytes.to_string());
-                if fs::write(format!("{CGROUP}/memory.high"), text).is_ok() {
+                // Without O_NONBLOCK the kernel frees the job's memory within the write, and nothing lifts the limit
+                // while it waits for the disk.
+                let written = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(format!("{CGROUP}/memory.high"))
+                    .and_then(|mut file| file.write_all(text.as_bytes()));
+                if written.is_ok() {
                     set = wanted;
                 }
             }

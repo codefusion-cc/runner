@@ -100,19 +100,28 @@ fn a_job_is_slowed_only_while_the_disk_owes_it_memory() {
         |dirty: u64, writeback: u64| format!("anon 1\nfile_dirty {dirty}\nfile_writeback {writeback}\n");
     let limit = 3750 * MIB;
     // Nothing unwritten, or as much as the disk takes at once: the whole limit at full speed.
-    assert_eq!(soft_limit(limit, &unwritten(0, 0)), None);
-    assert_eq!(soft_limit(limit, &unwritten(64 * MIB, 0)), None);
+    assert_eq!(soft_limit(limit, &unwritten(0, 0), false), None);
+    assert_eq!(soft_limit(limit, &unwritten(64 * MIB, 0), false), None);
     // One page more, waiting or on its way, counts the same.
     assert_eq!(
-        soft_limit(limit, &unwritten(64 * MIB + 4096, 0)),
+        soft_limit(limit, &unwritten(64 * MIB + 4096, 0), false),
         Some(3375 * MIB)
     );
-    assert_eq!(soft_limit(limit, &unwritten(4096, 64 * MIB)), Some(3375 * MIB));
     assert_eq!(
-        soft_limit(limit, &unwritten(u64::MAX, u64::MAX)),
+        soft_limit(limit, &unwritten(4096, 64 * MIB), false),
         Some(3375 * MIB)
     );
+    assert_eq!(
+        soft_limit(limit, &unwritten(u64::MAX, u64::MAX), false),
+        Some(3375 * MIB)
+    );
+    // One that has a soft limit keeps it until half is left.
+    assert_eq!(
+        soft_limit(limit, &unwritten(32 * MIB + 4096, 0), true),
+        Some(3375 * MIB)
+    );
+    assert_eq!(soft_limit(limit, &unwritten(32 * MIB, 0), true), None);
     // A kernel that does not say: no soft limit, never one that stays.
-    assert_eq!(soft_limit(limit, ""), None);
-    assert_eq!(soft_limit(limit, "file_dirty 999999999\n"), None);
+    assert_eq!(soft_limit(limit, "", false), None);
+    assert_eq!(soft_limit(limit, "file_dirty 999999999\n", false), None);
 }

@@ -1517,12 +1517,13 @@ sleep 40; echo woke=0"#;
     tidy(bench, "it-disk-left")?;
 
     // More than the kernel lets stand unwritten: what is over goes to the disk and the rest stays. Then all the memory
-    // the job gets but 200 MB, with the file whole afterwards.
+    // the job gets but 100 MB, past its soft limit, with the file whole afterwards.
     let script = format!(
         r#"dd if=/dev/urandom bs=1M count=1500 status=none | tee "$HOME/left" | sha256sum > "$HOME/sum"; echo left=$?
 awk '/^(Dirty|Writeback):/ {{ n += $2 }} END {{ print "dirty_kb=" n }}' /proc/meminfo
-{HOLDS_ALL_IT_GETS}
-sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#
+{}
+sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#,
+        HOLDS_ALL_IT_GETS.replace("200 * 1048576", "100 * 1048576")
     );
     let running = start(bench, "it-disk-full", 2048, 240, &script, &[])?;
     let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
@@ -1545,6 +1546,23 @@ sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#
         )?;
     }
     tidy(bench, "it-disk-full")?;
+
+    // A job that takes more than its limit is still stopped for it, and soon, however much the disk owes it.
+    let script = "dd if=/dev/urandom bs=1M count=1000 of=\"$HOME/left\" status=none; echo left=$?; date +began=%s; bash -c 'tail /dev/zero; true'; date +ended=%s";
+    let running = start(bench, "it-disk-over", 2048, 240, script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
+    let at = |name: &str| number_after(&finished.console, name);
+    let took = at("ended=").zip(at("began=")).map(|(ended, began)| ended - began);
+    lines.push(format!(
+        "a job that took more than its limit with 1000 MB written before was stopped after {} s",
+        took.map_or("an unknown number of".into(), |s| format!("{s:.0}"))
+    ));
+    ended(&finished, "oom")?;
+    expect(
+        took.is_some_and(|took| took < 120.0),
+        format!("a job out of memory was held up:\n{}", indent(&lines)),
+    )?;
+    tidy(bench, "it-disk-over")?;
     Ok(lines)
 }
 
