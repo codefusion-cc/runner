@@ -153,13 +153,12 @@ pub fn take_console(console: &File) {
     }
 }
 
-/// Writes what is in memory to the disks and turns the machine off. Never returns.
+/// Turns the machine off, without writing what is in memory to the disks: the job's disk goes with the machine, and
+/// gigabytes of files nobody reads again would hold up the jobs beside it. What is kept was written out by whoever made
+/// it: the cache's end (`cache::let_go`), and the empty disk's own sync. Never returns.
 pub fn power_off() -> ! {
-    // SAFETY: sync and reboot take no pointers.
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_POWER_OFF);
-    }
+    // SAFETY: reboot takes no pointers.
+    unsafe { libc::reboot(libc::RB_POWER_OFF) };
     loop {
         std::thread::sleep(Duration::from_secs(1));
     }

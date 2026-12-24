@@ -50,3 +50,19 @@ impl Peak {
         self.0
     }
 }
+
+/// Files a job may have unwritten before its memory is given a soft limit: the disk takes this much in seconds. The
+/// limit goes once half of it is left, so it does not come and go.
+const UNWRITTEN: u64 = 64 << 20;
+
+/// The job's soft limit (`memory.high`) while it has files the disk has not taken (`file_dirty` and `file_writeback`
+/// of `memory.stat`), given whether it has one now; `None` for no soft limit.
+///
+/// The kernel cannot give such a file's memory to the job before the disk took it, and at the hard limit it soon gives
+/// up waiting and stops the job's largest process. Over the soft limit it slows the job down instead, for as long as
+/// the disk needs. Without unwritten files the job gets its whole limit at full speed.
+#[must_use]
+pub fn soft_limit(limit: u64, stat: &str, now: bool) -> Option<u64> {
+    let unwritten = stat_value(stat, "file_dirty")?.saturating_add(stat_value(stat, "file_writeback")?);
+    (unwritten > if now { UNWRITTEN / 2 } else { UNWRITTEN }).then(|| limit - limit / 10)
+}

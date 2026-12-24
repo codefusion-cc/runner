@@ -10,7 +10,7 @@ use cf_guest_proto::{
     StopReason, Summary, Usage, Workload,
 };
 use cf_supervisor::cache::{self as plan, MOUNT};
-use cf_supervisor::disks::overlay_options;
+use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, WRITEBACK, overlay_options};
 use cf_supervisor::environment::{find_user, groups_of, workload_environment};
 use cf_supervisor::gate::{self, GateConfig};
 use cf_supervisor::memory;
@@ -89,6 +89,11 @@ pub fn format_scratch() -> Result<Summary, String> {
     if !status.success() {
         return Err(format!("the image's mke2fs ended with {status}"));
     }
+    // The one disk of a scratch that is kept: every job's is a copy of it.
+    context(
+        "write the empty disk out",
+        File::open(&device).and_then(|disk| disk.sync_all()),
+    )?;
     Ok(empty_summary(status.code()))
 }
 
@@ -202,6 +207,32 @@ fn limits(job: &Job) -> Result<(), String> {
     Ok(())
 }
 
+/// Slows the job down, for as long as the machine runs, where the kernel would stop it for files the disk has not taken
+/// yet ([`memory::soft_limit`]).
+fn wait_for_the_disk(limit: u64) {
+    std::thread::spawn(move || {
+        let mut set = None;
+        loop {
+            let stat = fs::read_to_string(format!("{CGROUP}/memory.stat")).unwrap_or_default();
+            let wanted = memory::soft_limit(limit, &stat, set.is_some());
+            if wanted != set {
+                let text = wanted.map_or("max".to_string(), |bytes| bytes.to_string());
+                // Without O_NONBLOCK the kernel frees the job's memory within the write, and nothing lifts the limit
+                // while it waits for the disk.
+                let written = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(format!("{CGROUP}/memory.high"))
+                    .and_then(|mut file| file.write_all(text.as_bytes()));
+                if written.is_ok() {
+                    set = wanted;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
 /// What a job's tools expect of a machine and a container's root cannot set for itself.
 fn settings() {
     for (path, value) in [
@@ -210,7 +241,10 @@ fn settings() {
         ("fs/inotify/max_user_watches", "1048576"),
         ("fs/inotify/max_user_instances", "8192"),
         ("vm/max_map_count", "262144"),
-    ] {
+    ]
+    .into_iter()
+    .chain(WRITEBACK)
+    {
         let _ = fs::write(format!("/proc/sys/{path}"), value);
     }
 }
@@ -350,8 +384,13 @@ pub fn run(
     mount_image().map_err(disks)?;
     let scratch = disk(cf_guest_proto::SCRATCH_DISK).map_err(disks)?;
     // The disk's size as the job asked for it; the file system on it holds a little less.
-    let disk_bytes = sys::number(format!("/sys/block/{}/size", scratch.trim_start_matches("/dev/"))) * 512;
-    sys::mount_at(&scratch, SCRATCH, "ext4", libc::MS_NOATIME, "noinit_itable").map_err(disks)?;
+    let block = format!("/sys/block/{}", scratch.trim_start_matches("/dev/"));
+    let disk_bytes = sys::number(format!("{block}/size")) * 512;
+    sys::mount_at(&scratch, SCRATCH, "ext4", libc::MS_NOATIME, SCRATCH_OPTIONS).map_err(disks)?;
+    // Without it the job writes more to the host's disk, and leaves its cache's files for its end.
+    if let Err(error) = sys::set(format!("{block}/bdi/min_ratio"), SCRATCH_SHARE) {
+        say(&error);
+    }
     for directory in ["upper", "work"] {
         context(
             "the job's disk",
@@ -403,20 +442,21 @@ pub fn run(
     // SAFETY: sethostname reads `len` bytes of the string we own.
     unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) };
     limits(&job).map_err(|error| ("limits", error))?;
+    wait_for_the_disk(job.limits.memory_bytes);
     settings();
 
     let passwd = fs::read_to_string(format!("{ROOT}/etc/passwd")).unwrap_or_default();
     let (uid, gid, home) =
         find_user(&passwd, USER).ok_or_else(|| container(format!("the image has no user {USER}")))?;
     // The job's cache, as found; a disk that cannot be had leaves npm, pnpm and Docker on the job's own disk.
-    let cache: Option<CacheFound> = job
+    let cache: Option<(CacheFound, disk_cache::Held)> = job
         .cache
         .then(|| {
             let found = disk_cache::mount()
                 .inspect_err(|error| say(&format!("no cache for this job: {error}")))
                 .ok()?;
-            match disk_cache::ready(uid, gid) {
-                Ok(()) => Some(found),
+            match disk_cache::ready(uid, gid).and_then(|()| disk_cache::Held::open()) {
+                Ok(held) => Some((found, held)),
                 Err(error) => {
                     say(&format!("no cache for this job: {error}"));
                     let _ = sys::umount(MOUNT, libc::MNT_DETACH);
@@ -458,7 +498,7 @@ pub fn run(
             ROOT,
             (
                 SCRATCH,
-                &match cache {
+                &match &cache {
                     Some(_) => format!("{MOUNT}/{}", plan::DOCKER),
                     None => format!("{SCRATCH}/docker"),
                 },
@@ -514,6 +554,7 @@ pub fn run(
             &home,
             USER,
             &cache
+                .as_ref()
                 .map(|_| plan::environment(MOUNT))
                 .unwrap_or_default()
                 .into_iter()
@@ -529,7 +570,7 @@ pub fn run(
         groups,
         home,
         shm_bytes: job.limits.shm_bytes,
-        cache: cache.map(|_| MOUNT.to_string()),
+        cache: cache.as_ref().map(|_| MOUNT.to_string()),
     };
 
     let kernel_log = fs::OpenOptions::new()
@@ -583,7 +624,7 @@ pub fn run(
         (answers, tidy && stopped)
     });
     kill_job();
-    let cache = cache.map(|found| CacheEnd {
+    let cache = cache.map(|(found, held)| CacheEnd {
         found,
         docker: daemon.map(|(answers, _)| answers),
         // A job the host stopped is never kept: its disk is not tidied or waited for. Nor is one whose processes
@@ -591,7 +632,7 @@ pub fn run(
         clean: watch.stop.is_none()
             && daemon.is_none_or(|(_, stopped)| stopped)
             && job_gone(Duration::from_secs(5))
-            && disk_cache::let_go(uid, gid),
+            && disk_cache::let_go(held, uid, gid),
     });
 
     let mut report = String::new();

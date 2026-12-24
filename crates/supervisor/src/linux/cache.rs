@@ -7,12 +7,33 @@ use cf_guest_proto::{CACHE_DISK, CacheFound};
 use cf_supervisor::cache::{self as plan, MOUNT};
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
 /// How long the cache disk may stay busy once every process of the job is gone.
 const LET_GO: Duration = Duration::from_secs(5);
+
+/// The cache's top level, held open from before the job writes there: the kernel tells each open file of the writes a
+/// disk refused since it was opened, and one opened later nothing of a refusal somebody else (a `sync` of the job's)
+/// was told of.
+pub struct Held(File);
+
+impl Held {
+    pub fn open() -> Result<Self, String> {
+        context("the cache", File::open(MOUNT)).map(Self)
+    }
+
+    /// Writes what is in memory of the cache's files to its disk, and lets go of it.
+    fn write_out(self) -> std::io::Result<()> {
+        // SAFETY: the folder is open for the call.
+        if unsafe { libc::syncfs(self.0.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
 
 /// Mounts the cache disk at [`MOUNT`] and says what it held. A disk the image's `e2fsck` cannot make whole, or that
 /// does not mount, is made anew: the job runs with an empty cache rather than none.
@@ -115,10 +136,10 @@ fn entries(folder: &Path) -> Vec<plan::Entry> {
 }
 
 /// Once every process of the job is gone: deletes what is not a package ([`plan::leftovers`]), gives what the job's
-/// root left in the user's folders (`sudo npm ci`) back to the user (`uid`, `gid`), then unmounts the cache, which a
-/// Docker job's sandbox held until its namespaces went. Says whether the disk was let go cleanly; one still mounted,
-/// or with leftovers that would not go, is not kept.
-pub fn let_go(uid: u32, gid: u32) -> bool {
+/// root left in the user's folders (`sudo npm ci`) back to the user (`uid`, `gid`), then writes the cache out and
+/// unmounts it, which a Docker job's sandbox held until its namespaces went. Says whether the disk was let go cleanly;
+/// one still mounted, not written whole, or with leftovers that would not go, is not kept.
+pub fn let_go(held: Held, uid: u32, gid: u32) -> bool {
     let mut whole = true;
     let mount = Path::new(MOUNT);
     for gone in plan::leftovers(&entries(mount), &entries(&mount.join(plan::NPM))) {
@@ -147,6 +168,11 @@ pub fn let_go(uid: u32, gid: u32) -> bool {
         }
     }
     trim();
+    // The unmount says nothing of a write the disk refused, and writes nothing while something else holds the disk.
+    if let Err(error) = held.write_out() {
+        say(&format!("the cache was not written whole: {error}"));
+        whole = false;
+    }
     let mut busy = None;
     let let_go = sys::until(LET_GO, Duration::from_millis(100), || {
         sys::umount(MOUNT, 0).map_err(|error| busy = Some(error)).ok()
@@ -160,7 +186,6 @@ pub fn let_go(uid: u32, gid: u32) -> bool {
 /// Hands the blocks the job freed on the cache back to the host's copy, so that what a cache holds of the host's
 /// disk shrinks as well as grows. A disk that cannot discard says so and is kept as it is.
 fn trim() {
-    use std::os::fd::AsRawFd as _;
     /// `struct fstrim_range` of `linux/fs.h`.
     #[repr(C)]
     struct Range {

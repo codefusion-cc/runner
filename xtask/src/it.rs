@@ -1,7 +1,8 @@
 //! `cargo xtask it`: the Runner against real virtual machines on this host, one small machine at a time.
 //!
 //! It runs by hand, on a Mac or on a Linux host (arm64 or x86_64) with KVM, with the image release of the host's
-//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io` on one. It
+//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs
+//! `--only firewall,disk-io,disk-left,job-cache` on one. It
 //! needs the built binary (`cargo xtask build`) and a signed image release in a folder (`gh release download <tag>
 //! -R <repository> -D target/it/release`), which it installs through the verifying store. Each scenario
 //! starts `codefusion-runner vm` the way the daemon does, with a shell script in place of the Actions runner, and
@@ -299,6 +300,7 @@ pub fn run(root: &Path, args: &[String]) -> Fallible<()> {
         ("sigkill", sigkill),
         ("firewall", firewall),
         ("disk-io", disk_io),
+        ("disk-left", disk_left),
         ("inside", inside),
         ("docker", docker),
         ("docker-oom", docker_oom),
@@ -1460,6 +1462,110 @@ rm -f "$HOME/it-disk-io"; sleep 12"#;
     Ok(lines)
 }
 
+/// What a job leaves on its disk stays off the host's, which every machine shares: 400 MB of files written and left, and
+/// as many written, synced nowhere and deleted, reach the host's disk as less than a quarter of one of them, also after the
+/// kernel's 30 s and the machine's end. An `fsync` writes its file and asks for no flush. And the unwritten files are no
+/// memory the job lacks: one that filled its machine with them gets all its memory afterwards, and no kill.
+fn disk_left(bench: &Bench) -> Fallible<Vec<String>> {
+    if cfg!(target_os = "macos") {
+        return Ok(vec!["a Mac keeps no account of a machine's disk bytes".into()]);
+    }
+    const LEFT: u64 = 400 * MB;
+    // `flushes` is the 19th field of the disk's line, those the guest asked for. The sleep passes the kernel's own
+    // 30 s and a round of its writeback.
+    let script = r#"flushes() { awk '$3 ~ /^vd[a-z]$/ { n += $19 } END { print n + 0 }' /proc/diskstats; }
+dd if=/dev/urandom of="$HOME/left" bs=1M count=400 status=none; echo left=$?
+dd if=/dev/urandom of="$HOME/gone" bs=1M count=400 status=none; echo gone=$?; rm "$HOME/gone"
+before=$(flushes); began=$(date +%s%N)
+for n in $(seq 1 50); do dd if=/dev/zero of="$HOME/synced" bs=4k count=1 conv=fsync status=none || echo synced=failed; done
+echo fsync_ms=$(( ($(date +%s%N) - began) / 1000000 )); echo flushes=$(( $(flushes) - before ))
+sleep 40; echo woke=0"#;
+    let running = start(bench, "it-disk-left", 4096, 180, script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(240), &mut |_, _| Ok(()))?;
+    let written = finished.state["disk_written_bytes"].as_u64();
+    let flushes = number_after(&finished.console, "flushes=");
+    let mut lines = vec![format!(
+        "a job that left {} and deleted as much wrote {} to the host's disk; 50 fsyncs took {} ms and {} flushes",
+        mb(LEFT),
+        written.map_or("nothing it says".into(), mb),
+        number_after(&finished.console, "fsync_ms=")
+            .map_or("an unknown number of".into(), |ms| format!("{ms:.0}")),
+        flushes.map_or("an unknown number of".into(), |n| format!("{n:.0}")),
+    )];
+    ended(&finished, "ok")?;
+    for said in ["left=0", "gone=0", "woke=0"] {
+        expect(
+            finished.console.contains(said),
+            format!(
+                "the job never said {said}; the console's end: {}",
+                tail(&finished.console)
+            ),
+        )?;
+    }
+    expect(!finished.console.contains("synced=failed"), "an fsync failed")?;
+    expect(
+        written.is_some_and(|written| written < LEFT / 4),
+        format!(
+            "files nobody reads again went to the host's disk:\n{}",
+            indent(&lines)
+        ),
+    )?;
+    expect(
+        flushes == Some(0.0),
+        format!("an fsync flushed the host's disk:\n{}", indent(&lines)),
+    )?;
+    tidy(bench, "it-disk-left")?;
+
+    // More than the kernel lets stand unwritten: what is over goes to the disk and the rest stays. Then all the memory
+    // the job gets but 100 MB, past its soft limit, with the file whole afterwards.
+    let script = format!(
+        r#"dd if=/dev/urandom bs=1M count=1500 status=none | tee "$HOME/left" | sha256sum > "$HOME/sum"; echo left=$?
+awk '/^(Dirty|Writeback):/ {{ n += $2 }} END {{ print "dirty_kb=" n }}' /proc/meminfo
+{}
+sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#,
+        HOLDS_ALL_IT_GETS.replace("200 * 1048576", "100 * 1048576")
+    );
+    let running = start(bench, "it-disk-full", 2048, 240, &script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
+    let dirty = number_after(&finished.console, "dirty_kb=").unwrap_or(0.0) / 1024.0;
+    lines.push(format!(
+        "a job with {dirty:.0} MB unwritten got all its memory afterwards"
+    ));
+    ended(&finished, "ok")?;
+    expect(
+        dirty > 600.0,
+        format!("only {dirty:.0} MB of 1500 stayed in memory: past the limit the kernel wrote out all"),
+    )?;
+    for said in ["left=0", "held=", "whole=0"] {
+        expect(
+            finished.console.contains(said),
+            format!(
+                "the job never said {said}; the console's end: {}",
+                tail(&finished.console)
+            ),
+        )?;
+    }
+    tidy(bench, "it-disk-full")?;
+
+    // A job that takes more than its limit is still stopped for it, and soon, however much the disk owes it.
+    let script = "dd if=/dev/urandom bs=1M count=1000 of=\"$HOME/left\" status=none; echo left=$?; date +began=%s; bash -c 'tail /dev/zero; true'; date +ended=%s";
+    let running = start(bench, "it-disk-over", 2048, 240, script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
+    let at = |name: &str| number_after(&finished.console, name);
+    let took = at("ended=").zip(at("began=")).map(|(ended, began)| ended - began);
+    lines.push(format!(
+        "a job that took more than its limit with 1000 MB written before was stopped after {} s",
+        took.map_or("an unknown number of".into(), |s| format!("{s:.0}"))
+    ));
+    ended(&finished, "oom")?;
+    expect(
+        took.is_some_and(|took| took < 120.0),
+        format!("a job out of memory was held up:\n{}", indent(&lines)),
+    )?;
+    tidy(bench, "it-disk-over")?;
+    Ok(lines)
+}
+
 fn firewall(bench: &Bench) -> Fallible<Vec<String>> {
     // Another job's machine, listening, for the first to reach for.
     let other = start(
@@ -1845,21 +1951,19 @@ docker run --rm alpine:3.22 sh -c 'tail /dev/zero'; echo after=$?"#;
     )])
 }
 
-/// A copy of a file that shares its blocks, as the daemon gives a job its repository's cache.
+/// A copy of a sparse file, which shares its blocks where the host's file system can, as the daemon gives a job its
+/// repository's cache.
 fn clone_file(from: &Path, to: &Path) -> Fallible<()> {
     let _ = fs::remove_file(to);
     #[cfg(target_os = "macos")]
     let status = Command::new("cp").arg("-c").arg(from).arg(to).status()?;
     #[cfg(not(target_os = "macos"))]
     let status = Command::new("cp")
-        .arg("--reflink=always")
+        .args(["--reflink=auto", "--sparse=always"])
         .arg(from)
         .arg(to)
         .status()?;
-    expect(
-        status.success(),
-        "this host cannot share blocks between files: no job cache here",
-    )
+    expect(status.success(), format!("{} was not copied", from.display()))
 }
 
 /// What a job's guest said of its cache disk.
@@ -1980,7 +2084,10 @@ mkdir -p "$npm_config_cache/_cacache/content" "$npm_config_cache/_logs" "$pnpm_c
 echo package > "$npm_config_cache/_cacache/content/a"; echo log > "$npm_config_cache/_logs/debug.log"
 echo stored > "$pnpm_config_store_dir/v10/files/b"; echo wrote=$?
 sudo -n sh -c 'echo root > "$0/_cacache/content/root"' "$npm_config_cache"; echo sudo=$?
-touch "$CF_JOB_CACHE/stray" 2>/dev/null; echo stray=$?"#;
+touch "$CF_JOB_CACHE/stray" 2>/dev/null; echo stray=$?
+dd if=/dev/urandom of="$npm_config_cache/_cacache/content/big" bs=1M count=300 status=none; echo big=$?
+sleep 40; awk '/^Dirty:/ { print "dirty_kb=" $2 }' /proc/meminfo
+sha256sum < "$npm_config_cache/_cacache/content/big" | sed s/^/sum=/"#;
     let first = job_with_disk(bench, "it-job-cache-1", script, Docker::CacheOnly(&first_disk))?;
     ended(&first, "ok")?;
     let said = cache_said(&first);
@@ -2004,12 +2111,22 @@ touch "$CF_JOB_CACHE/stray" 2>/dev/null; echo stray=$?"#;
         printed(&first.console, "stray") != Some("0"),
         "the job wrote the cache's top level".to_string(),
     )?;
+    // What the job's end has left to write must not outlast the silence the host allows a guest.
+    let unwritten = number_after(&first.console, "dirty_kb=").map(|kb| kb / 1024.0);
+    expect(
+        printed(&first.console, "big") == Some("0") && unwritten.is_some_and(|mb| mb < 100.0),
+        format!(
+            "300 MB on the cache were not written out while the job ran: {}",
+            tail(&first.console)
+        ),
+    )?;
 
     let second_disk = bench.work.join("job-cache-2.img");
     clone_file(&first_disk, &second_disk)?;
     let script = r#"echo package=$(cat "$npm_config_cache/_cacache/content/a" 2>/dev/null)
 echo stored=$(cat "$pnpm_config_store_dir/v10/files/b" 2>/dev/null)
 echo log=$(ls "$npm_config_cache/_logs" 2>/dev/null | wc -l)
+sha256sum < "$npm_config_cache/_cacache/content/big" | sed s/^/sum=/
 echo root-owner=$(stat -c %U "$npm_config_cache/_cacache/content/root" 2>/dev/null)"#;
     let second = job_with_disk(bench, "it-job-cache-2", script, Docker::CacheOnly(&second_disk))?;
     ended(&second, "ok")?;
@@ -2021,6 +2138,8 @@ echo root-owner=$(stat -c %U "$npm_config_cache/_cacache/content/root" 2>/dev/nu
     expect(
         printed(&second.console, "package") == Some("package")
             && printed(&second.console, "stored") == Some("stored")
+            && printed(&second.console, "sum").is_some()
+            && printed(&second.console, "sum") == printed(&first.console, "sum")
             && printed(&second.console, "log") == Some("0"),
         format!(
             "the packages were not kept, or the log was: {}",
