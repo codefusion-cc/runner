@@ -8,6 +8,8 @@
 //! holds much of it for as long as it runs. Counting it makes the number at most a little high, and the number
 //! decides whether a job fits a smaller machine: too low is the error that costs a job.
 
+use std::fs;
+
 /// The value of the line `name` in a flat-keyed cgroup file such as `memory.stat`; `None` when the line is missing
 /// or not a number.
 #[must_use]
@@ -70,9 +72,46 @@ pub fn soft_limit(limit: u64, stat: &str, now: bool) -> Option<u64> {
     (unwritten > if now { many / 2 } else { many }).then(|| limit - limit / 10)
 }
 
-/// The hard limit a container set for itself (its `memory.max`), when it is below the job's: at the job's own the job's
-/// soft limit does. `None` for `max` and for what is no number.
+/// Groups looked at below the Docker daemon's: far more than a job has containers, and no more work than that for a tree
+/// a job's own root makes without end.
+const GROUPS: usize = 256;
+
+/// The groups below `root` with a hard limit of their own (`memory.max`), each with it: a container started with
+/// `--memory`. At the job's own limit or above it the job's soft limit does. The ones nearest to `root` first, at most
+/// [`GROUPS`] looked at, and one folder open at a time however deep they are.
 #[must_use]
-pub fn own_limit(memory_max: &str, job: u64) -> Option<u64> {
-    memory_max.trim().parse().ok().filter(|&limit| limit < job)
+pub fn own_limits(root: &str, job: u64) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    let mut groups = vec![root.to_string()];
+    let mut next = 0;
+    while next < groups.len() {
+        for entry in fs::read_dir(&groups[next]).into_iter().flatten().flatten() {
+            if groups.len() > GROUPS {
+                break;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let below = format!("{}/{}", groups[next], entry.file_name().to_string_lossy());
+                let limit = fs::read_to_string(format!("{below}/memory.max")).unwrap_or_default();
+                if let Some(limit) = limit.trim().parse().ok().filter(|&limit| limit < job) {
+                    found.push((below.clone(), limit));
+                }
+                groups.push(below);
+            }
+        }
+        next += 1;
+    }
+    found
+}
+
+/// Whether a group's soft limit is the supervisor's to set, given what its `memory.high` says and what the supervisor
+/// set there last: nobody's, or still that one. The kernel keeps whole pages, of 64 KB at most.
+#[must_use]
+pub fn may_set(high: &str, ours: Option<u64>) -> bool {
+    match ours {
+        None => high.trim() == "max",
+        Some(bytes) => high
+            .trim()
+            .parse()
+            .is_ok_and(|high: u64| high <= bytes && bytes - high < 64 << 10),
+    }
 }

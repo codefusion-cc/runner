@@ -44,3 +44,7 @@ pub const SCRATCH_DISK: &str = "cf-scratch";
 
 /// The serial of a job's cache disk: a copy of its repository's cache that the job may write.
 pub const CACHE_DISK: &str = "cf-job-cache";
+
+/// How long a job's cache may take to be written out and let go before the guest gives it up. The job is over by then
+/// and holds its place on the host meanwhile, which waits at least this long for the machine to end.
+pub const CACHE_END: std::time::Duration = std::time::Duration::from_secs(180);

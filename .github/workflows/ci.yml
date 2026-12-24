@@ -357,11 +357,13 @@ jobs:
             sudo systemctl set-property --runtime "user-$(id -u).slice" "IOWriteBandwidthMax=$PWD/target ${run#*=}M"
             CF_IT_SLOW_DISK_MB=${run#*=} systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only "${run%=*}"
             cat target/it/report.txt >> target/it/report-fast.txt
+            rm target/it/report.txt
           done
       - name: What the machines said
         if: always()
         run: |
-          cat target/it/report-fast.txt 2>/dev/null || cat target/it/report.txt 2>/dev/null || true
+          # A scenario that failed left its report beside those of the ones before it.
+          cat target/it/report-fast.txt target/it/report.txt 2>/dev/null || true
           for log in target/it/state/logs/*.console.log target/it/work/*.stderr; do
             [ -e "$log" ] || continue
             echo "== $log"

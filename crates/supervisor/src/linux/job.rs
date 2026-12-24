@@ -6,8 +6,8 @@ use super::net::Network;
 use super::sys::{self, context, say};
 use super::{cache as disk_cache, docker};
 use cf_guest_proto::{
-    CacheEnd, CacheFound, GuestEnd, GuestMessage, HostMessage, Job, OomEvent, Pressure, Process as Used,
-    StopReason, Summary, Usage, Workload,
+    CACHE_END, CacheEnd, CacheFound, GuestEnd, GuestMessage, HostMessage, Job, OomEvent, Pressure,
+    Process as Used, StopReason, Summary, Usage, Workload,
 };
 use cf_supervisor::cache::{self as plan, MOUNT};
 use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, WRITEBACK, overlay_options};
@@ -39,9 +39,6 @@ const USER: &str = "runner";
 /// How often the job is looked at.
 const TICK: Duration = Duration::from_millis(500);
 const HEARTBEAT: Duration = Duration::from_secs(2);
-/// How long a job's cache may take to be written out and let go before it is given up. The job is over by then, and
-/// holds its place on the host meanwhile.
-const CACHE_END: Duration = Duration::from_secs(180);
 /// How much of the workload's own output the console log takes; the rest is read and dropped.
 const OUTPUT_CAP: usize = 4 << 20;
 
@@ -220,25 +217,27 @@ fn wait_for_the_disk(limit: u64, docker: bool) {
         loop {
             let mut groups = vec![(CGROUP.to_string(), limit)];
             if docker {
-                own_limits(&format!("{CGROUP}/docker"), limit, &mut groups);
+                groups.extend(memory::own_limits(&format!("{CGROUP}/docker"), limit));
             }
             // A container that is gone, or whose own limit was lifted.
-            set.retain(|group, _| {
+            set.retain(|group, bytes| {
                 groups.iter().any(|(known, _)| known == group) || {
-                    let _ = set_soft_limit(group, None);
+                    if memory::may_set(&high_of(group), Some(*bytes)) {
+                        let _ = set_soft_limit(group, None);
+                    }
                     false
                 }
             });
             for (group, limit) in groups {
                 let now = set.get(&group).copied();
+                // One somebody else set (a container's own) is theirs, before ours or after it.
+                if !memory::may_set(&high_of(&group), now) {
+                    set.remove(&group);
+                    continue;
+                }
                 let stat = fs::read_to_string(format!("{group}/memory.stat")).unwrap_or_default();
                 let wanted = memory::soft_limit(limit, &stat, now.is_some());
-                // One somebody else set (a container's own) is theirs.
-                let theirs = now.is_none()
-                    && wanted.is_some()
-                    && fs::read_to_string(format!("{group}/memory.high"))
-                        .is_ok_and(|high| high.trim() != "max");
-                if wanted != now && !theirs && set_soft_limit(&group, wanted).is_ok() {
+                if wanted != now && set_soft_limit(&group, wanted).is_ok() {
                     match wanted {
                         Some(bytes) => _ = set.insert(group, bytes),
                         None => _ = set.remove(&group),
@@ -250,17 +249,8 @@ fn wait_for_the_disk(limit: u64, docker: bool) {
     });
 }
 
-/// The groups below `group` with a hard limit of their own, each with it: a container started with `--memory`.
-fn own_limits(group: &str, job: u64, found: &mut Vec<(String, u64)>) {
-    for entry in fs::read_dir(group).into_iter().flatten().flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let below = format!("{group}/{}", entry.file_name().to_string_lossy());
-        let limit = fs::read_to_string(format!("{below}/memory.max")).unwrap_or_default();
-        found.extend(memory::own_limit(&limit, job).map(|limit| (below.clone(), limit)));
-        own_limits(&below, job, found);
-    }
+fn high_of(group: &str) -> String {
+    fs::read_to_string(format!("{group}/memory.high")).unwrap_or_default()
 }
 
 fn set_soft_limit(group: &str, bytes: Option<u64>) -> std::io::Result<()> {
