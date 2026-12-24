@@ -10,42 +10,10 @@ use std::io::Read;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::Path;
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How long the cache disk may stay busy once every process of the job is gone.
 const LET_GO: Duration = Duration::from_secs(5);
-
-/// How often what the job put on the cache is written out: the age at which the kernel does it by itself.
-const WRITE_OUT: Duration = Duration::from_secs(30);
-
-/// Writes the cache out while the job runs. The guest keeps written files in memory for a job's whole time
-/// (`cf_supervisor::disks::WRITEBACK`), but the cache outlives the job: gigabytes left for its end would hold the
-/// unmount past the silence the host allows a guest, and a full cache would be lost with it.
-pub struct Writer {
-    stop: Sender<()>,
-    thread: JoinHandle<()>,
-}
-
-impl Writer {
-    pub fn start() -> Self {
-        let (stop, stopped) = channel();
-        let thread = std::thread::spawn(move || {
-            while stopped.recv_timeout(WRITE_OUT) == Err(RecvTimeoutError::Timeout) {
-                // The end's own write says what the disk refused.
-                let _ = write_out();
-            }
-        });
-        Self { stop, thread }
-    }
-
-    /// Ends the thread, which holds the cache open while it writes.
-    fn stop(self) {
-        drop(self.stop);
-        let _ = self.thread.join();
-    }
-}
 
 /// Writes what is in memory of the cache's files to its disk.
 fn write_out() -> std::io::Result<()> {
@@ -161,8 +129,7 @@ fn entries(folder: &Path) -> Vec<plan::Entry> {
 /// root left in the user's folders (`sudo npm ci`) back to the user (`uid`, `gid`), then writes the cache out and
 /// unmounts it, which a Docker job's sandbox held until its namespaces went. Says whether the disk was let go cleanly;
 /// one still mounted, not written whole, or with leftovers that would not go, is not kept.
-pub fn let_go(writer: Writer, uid: u32, gid: u32) -> bool {
-    writer.stop();
+pub fn let_go(uid: u32, gid: u32) -> bool {
     let mut whole = true;
     let mount = Path::new(MOUNT);
     for gone in plan::leftovers(&entries(mount), &entries(&mount.join(plan::NPM))) {

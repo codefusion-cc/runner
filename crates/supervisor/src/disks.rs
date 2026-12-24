@@ -16,8 +16,8 @@ pub const SCRATCH_OPTIONS: &str = "noinit_itable,barrier=0";
 /// files out at 10% of the memory it could use for them, or once they are 30 s old: a file a job makes and deletes, or
 /// leaves behind at its end, went to the disk for nothing. Here it starts at 60%, and never for age within a job's
 /// time. Above `dirty_ratio` a job's writes wait for the disk, as before. Written pages still make room when the job's
-/// memory runs short: the kernel writes them out then. They hold for every disk of the machine, so the job's cache,
-/// which is kept, is written out by the guest itself (`linux/cache.rs`).
+/// memory runs short: the kernel writes them out then. They hold for every disk of the machine; the job's cache,
+/// which is kept, is left almost none of it ([`SCRATCH_SHARE`]).
 pub const WRITEBACK: [(&str, &str); 3] = [
     ("vm/dirty_ratio", "75"),
     ("vm/dirty_background_ratio", "60"),
@@ -27,7 +27,8 @@ pub const WRITEBACK: [(&str, &str); 3] = [
 /// How much of [`WRITEBACK`]'s limits is the job's disk's own, in percent (its `bdi/min_ratio`; the kernel takes less
 /// than 100). The kernel shares the limits among disks by how much each wrote lately, so one that wrote nothing yet has
 /// next to none: the first write past the limit then sends out everything (1 MB of 1,200 stayed in memory), not what is
-/// over.
+/// over. The rest is for the job's cache, which outlives the job: the kernel writes it out within seconds, so its end
+/// has little left to write and does not outlast the silence the host allows a guest.
 pub const SCRATCH_SHARE: &str = "99";
 
 /// The overlay's options: the image below, the job's disk above.

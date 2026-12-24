@@ -35,8 +35,9 @@ can, ext4 cannot) keeps none either.
   and Docker's data (`cf_supervisor::cache::leftovers`): any other top-level entry, and in `npm/` all but `_cacache`
   (npm's logs, npx's installs). It gives what the job's root left in the user's three folders back to the job's user
   (a folder it cannot give back is emptied), trims the file system so the host's copy gives back the blocks the job
-  freed, then lets the disk go. It writes the cache out every 30 s while the job runs, since the job's own files stay in
-  memory (`cf_supervisor::disks`), and once more at the end: a cache the disk did not take whole is not kept.
+  freed, then lets the disk go. The job's own files stay in memory (`cf_supervisor::disks`) and
+  the cache's are written out while it runs; the end writes the rest, and a cache the disk did not take whole is not
+  kept.
 - A host with less free disk than one whole disk (20 GB) gives no copy: a copy can grow to that whatever it starts
   as.
 

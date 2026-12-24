@@ -1933,21 +1933,19 @@ docker run --rm alpine:3.22 sh -c 'tail /dev/zero'; echo after=$?"#;
     )])
 }
 
-/// A copy of a file that shares its blocks, as the daemon gives a job its repository's cache.
+/// A copy of a sparse file, which shares its blocks where the host's file system can, as the daemon gives a job its
+/// repository's cache.
 fn clone_file(from: &Path, to: &Path) -> Fallible<()> {
     let _ = fs::remove_file(to);
     #[cfg(target_os = "macos")]
     let status = Command::new("cp").arg("-c").arg(from).arg(to).status()?;
     #[cfg(not(target_os = "macos"))]
     let status = Command::new("cp")
-        .arg("--reflink=always")
+        .args(["--reflink=auto", "--sparse=always"])
         .arg(from)
         .arg(to)
         .status()?;
-    expect(
-        status.success(),
-        "this host cannot share blocks between files: no job cache here",
-    )
+    expect(status.success(), format!("{} was not copied", from.display()))
 }
 
 /// What a job's guest said of its cache disk.
