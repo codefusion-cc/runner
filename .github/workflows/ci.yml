@@ -275,10 +275,11 @@ jobs:
   machine:
     # Real machines under KVM, which a GitHub-hosted Linux runner has: the Runner built here with its embedded guest
     # (the kernel and the supervisor of this commit), the newest signed image, and
-    # `cargo xtask it --only firewall,disk-io`. Two machines behind pasta: each reaches github.com and nothing of the
+    # `cargo xtask it --only firewall,disk-io,disk-left`. Two machines behind pasta: each reaches github.com and nothing of the
     # host, takes pasta's MTU from its DHCP, and downloads megabytes whole in frames larger than Ethernet's. A third
     # writes 64 MiB to its work disk: the bytes its monitor's `/proc/<pid>/io` counts reach its state, with the host's
-    # disk wait. No KVM fails the job: nothing here may pass by skipping.
+    # disk wait. Two more leave files unwritten: they stay off the host's disk, and give the job its memory back when it
+    # needs it. No KVM fails the job: nothing here may pass by skipping.
     name: Real machines boot and reach the network (x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -329,14 +330,14 @@ jobs:
           echo "image $image"
           gh release download "$image" -R "$GITHUB_REPOSITORY" -D target/it/release
       # Machines need a cgroup delegated to this user, which its own systemd gives a scope.
-      - name: The firewall scenario on real machines
+      - name: The firewall and disk scenarios on real machines
         timeout-minutes: 15
         run: |
           sudo loginctl enable-linger "$USER"
           XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export XDG_RUNTIME_DIR
           for _ in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
-          systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only firewall,disk-io
+          systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only firewall,disk-io,disk-left
       - name: What the machines said
         if: always()
         run: |

@@ -1,4 +1,27 @@
-//! How a job's root is put together from the image and the job's own disk.
+//! How a job's root is put together from the image and the job's own disk, and what the guest's kernel does with what
+//! the job writes there.
+//!
+//! The disk goes with its machine, so nothing on it has to outlive a power cut. What reaches it costs every machine of
+//! the host, though: they share one disk, on a cloud VM a network one with a throughput limit, and the monitor writes
+//! past the host's page cache. On 2026-12-24 five jobs that started together wrote 17 GB in three minutes, each write
+//! waited 130 to 157 ms, and a test's database could not migrate within 30 s. So the guest keeps written files in its own
+//! memory while there is room ([`WRITEBACK`]), asks for no flush ([`SCRATCH_OPTIONS`]), and does not write the rest out
+//! when the job is over (`sys::power_off`).
+
+/// The mount options of the job's disk. `barrier=0`: an `fsync` still writes the file's data, but no longer asks the host
+/// to flush its disk, which waits behind every other machine's writes. `noinit_itable`: the disk reads as zeros already.
+pub const SCRATCH_OPTIONS: &str = "noinit_itable,barrier=0";
+
+/// The kernel's writeback settings, under `/proc/sys/vm`, in the order they are written. The kernel starts to write
+/// files out at 10% of the memory it could use for them, or once they are 30 s old: a file a job makes and deletes, or
+/// leaves behind at its end, went to the disk for nothing. Here it starts at half, and never for age within a job's
+/// time. Above `dirty_ratio` a job's writes wait for the disk, as before. Written pages still make room when the job's
+/// memory runs short: the kernel writes them out then.
+pub const WRITEBACK: [(&str, &str); 3] = [
+    ("vm/dirty_ratio", "60"),
+    ("vm/dirty_background_ratio", "50"),
+    ("vm/dirty_expire_centisecs", "2160000"),
+];
 
 /// The overlay's options: the image below, the job's disk above.
 ///

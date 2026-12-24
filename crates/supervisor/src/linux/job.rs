@@ -10,7 +10,7 @@ use cf_guest_proto::{
     StopReason, Summary, Usage, Workload,
 };
 use cf_supervisor::cache::{self as plan, MOUNT};
-use cf_supervisor::disks::overlay_options;
+use cf_supervisor::disks::{SCRATCH_OPTIONS, WRITEBACK, overlay_options};
 use cf_supervisor::environment::{find_user, groups_of, workload_environment};
 use cf_supervisor::gate::{self, GateConfig};
 use cf_supervisor::memory;
@@ -89,6 +89,11 @@ pub fn format_scratch() -> Result<Summary, String> {
     if !status.success() {
         return Err(format!("the image's mke2fs ended with {status}"));
     }
+    // The one disk of a scratch that is kept: every job's is a copy of it.
+    context(
+        "write the empty disk out",
+        File::open(&device).and_then(|disk| disk.sync_all()),
+    )?;
     Ok(empty_summary(status.code()))
 }
 
@@ -210,7 +215,10 @@ fn settings() {
         ("fs/inotify/max_user_watches", "1048576"),
         ("fs/inotify/max_user_instances", "8192"),
         ("vm/max_map_count", "262144"),
-    ] {
+    ]
+    .into_iter()
+    .chain(WRITEBACK)
+    {
         let _ = fs::write(format!("/proc/sys/{path}"), value);
     }
 }
@@ -351,7 +359,7 @@ pub fn run(
     let scratch = disk(cf_guest_proto::SCRATCH_DISK).map_err(disks)?;
     // The disk's size as the job asked for it; the file system on it holds a little less.
     let disk_bytes = sys::number(format!("/sys/block/{}/size", scratch.trim_start_matches("/dev/"))) * 512;
-    sys::mount_at(&scratch, SCRATCH, "ext4", libc::MS_NOATIME, "noinit_itable").map_err(disks)?;
+    sys::mount_at(&scratch, SCRATCH, "ext4", libc::MS_NOATIME, SCRATCH_OPTIONS).map_err(disks)?;
     for directory in ["upper", "work"] {
         context(
             "the job's disk",

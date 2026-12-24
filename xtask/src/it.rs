@@ -1,7 +1,7 @@
 //! `cargo xtask it`: the Runner against real virtual machines on this host, one small machine at a time.
 //!
 //! It runs by hand, on a Mac or on a Linux host (arm64 or x86_64) with KVM, with the image release of the host's
-//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io` on one. It
+//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io,disk-left` on one. It
 //! needs the built binary (`cargo xtask build`) and a signed image release in a folder (`gh release download <tag>
 //! -R <repository> -D target/it/release`), which it installs through the verifying store. Each scenario
 //! starts `codefusion-runner vm` the way the daemon does, with a shell script in place of the Actions runner, and
@@ -299,6 +299,7 @@ pub fn run(root: &Path, args: &[String]) -> Fallible<()> {
         ("sigkill", sigkill),
         ("firewall", firewall),
         ("disk-io", disk_io),
+        ("disk-left", disk_left),
         ("inside", inside),
         ("docker", docker),
         ("docker-oom", docker_oom),
@@ -1457,6 +1458,88 @@ rm -f "$HOME/it-disk-io"; sleep 12"#;
         format!("the host has /proc/pressure/io and the job's state kept no host_io_peak: {peak}"),
     )?;
     tidy(bench, "it-disk-io")?;
+    Ok(lines)
+}
+
+/// What a job leaves on its disk stays off the host's, which every machine shares: 400 MB of files written and left, and
+/// as many written, synced nowhere and deleted, reach the host's disk as less than a quarter of one of them, also after the
+/// kernel's 30 s and the machine's end. An `fsync` writes its file and asks for no flush. And the unwritten files are no
+/// memory the job lacks: one that filled its machine with them gets all its memory afterwards, and no kill.
+fn disk_left(bench: &Bench) -> Fallible<Vec<String>> {
+    if cfg!(target_os = "macos") {
+        return Ok(vec!["a Mac keeps no account of a machine's disk bytes".into()]);
+    }
+    const LEFT: u64 = 400 * MB;
+    // `flushes` is the 19th field of the disk's line, those the guest asked for. The sleep passes the kernel's own
+    // 30 s and a round of its writeback.
+    let script = r#"flushes() { awk '$3 ~ /^vd[a-z]$/ { n += $19 } END { print n + 0 }' /proc/diskstats; }
+dd if=/dev/urandom of="$HOME/left" bs=1M count=400 status=none; echo left=$?
+dd if=/dev/urandom of="$HOME/gone" bs=1M count=400 status=none; echo gone=$?; rm "$HOME/gone"
+before=$(flushes); began=$(date +%s%N)
+for n in $(seq 1 50); do dd if=/dev/zero of="$HOME/synced" bs=4k count=1 conv=fsync status=none || echo synced=failed; done
+echo fsync_ms=$(( ($(date +%s%N) - began) / 1000000 )); echo flushes=$(( $(flushes) - before ))
+sleep 40; echo woke=0"#;
+    let running = start(bench, "it-disk-left", 4096, 180, script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(240), &mut |_, _| Ok(()))?;
+    let written = finished.state["disk_written_bytes"].as_u64();
+    let flushes = number_after(&finished.console, "flushes=");
+    let mut lines = vec![format!(
+        "a job that left {} and deleted as much wrote {} to the host's disk; 50 fsyncs took {} ms and {} flushes",
+        mb(LEFT),
+        written.map_or("nothing it says".into(), mb),
+        number_after(&finished.console, "fsync_ms=")
+            .map_or("an unknown number of".into(), |ms| format!("{ms:.0}")),
+        flushes.map_or("an unknown number of".into(), |n| format!("{n:.0}")),
+    )];
+    ended(&finished, "ok")?;
+    for said in ["left=0", "gone=0", "woke=0"] {
+        expect(
+            finished.console.contains(said),
+            format!(
+                "the job never said {said}; the console's end: {}",
+                tail(&finished.console)
+            ),
+        )?;
+    }
+    expect(!finished.console.contains("synced=failed"), "an fsync failed")?;
+    expect(
+        written.is_some_and(|written| written < LEFT / 4),
+        format!(
+            "files nobody reads again went to the host's disk:\n{}",
+            indent(&lines)
+        ),
+    )?;
+    expect(
+        flushes == Some(0.0),
+        format!("an fsync flushed the host's disk:\n{}", indent(&lines)),
+    )?;
+    tidy(bench, "it-disk-left")?;
+
+    // As much unwritten as the kernel lets stand, then all the memory the job gets but 200 MB.
+    let script = format!(
+        "dd if=/dev/urandom of=\"$HOME/left\" bs=1M count=1200 status=none; echo left=$?\nawk '/^Dirty:/ {{ print \"dirty_kb=\" $2 }}' /proc/meminfo\n{HOLDS_ALL_IT_GETS}\ncmp -n 1258291200 \"$HOME/left\" \"$HOME/left\"; echo whole=$?"
+    );
+    let running = start(bench, "it-disk-full", 2048, 240, &script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
+    let dirty = number_after(&finished.console, "dirty_kb=").unwrap_or(0.0) / 1024.0;
+    lines.push(format!(
+        "a job with {dirty:.0} MB unwritten got all its memory afterwards"
+    ));
+    ended(&finished, "ok")?;
+    expect(
+        dirty > 200.0,
+        format!("only {dirty:.0} MB were unwritten: nothing was tried"),
+    )?;
+    for said in ["left=0", "held=", "whole=0"] {
+        expect(
+            finished.console.contains(said),
+            format!(
+                "the job never said {said}; the console's end: {}",
+                tail(&finished.console)
+            ),
+        )?;
+    }
+    tidy(bench, "it-disk-full")?;
     Ok(lines)
 }
 
