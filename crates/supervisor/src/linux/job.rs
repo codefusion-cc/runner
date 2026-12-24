@@ -1032,3 +1032,65 @@ impl<'a> Watch<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(group: &str) -> u64 {
+        let text = fs::read_to_string(format!("{group}/memory.current")).unwrap();
+        text.trim().parse().unwrap()
+    }
+
+    /// A soft limit far below what the group holds is set at once and frees nothing itself: the write returns with the
+    /// group's files still in memory, so the thread that sets it is never kept waiting for the disk.
+    #[test]
+    #[ignore = "needs a cgroup delegated to this user: systemd-run --user --scope -p Delegate=yes"]
+    fn setting_the_soft_limit_frees_no_memory_itself() {
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let base = format!("/sys/fs/cgroup{}", own.trim().strip_prefix("0::").unwrap());
+        // A group gives its controllers on only while no process is in it.
+        let aside = format!("{base}/aside");
+        fs::create_dir(&aside).unwrap();
+        for pid in fs::read_to_string(format!("{base}/cgroup.procs"))
+            .unwrap()
+            .lines()
+        {
+            fs::write(format!("{aside}/cgroup.procs"), pid).unwrap();
+        }
+        fs::write(format!("{base}/cgroup.subtree_control"), "+memory").unwrap();
+        let group = format!("{base}/soft-limit");
+        fs::create_dir(&group).unwrap();
+
+        // On the disk the tests were built on: a temporary folder may be in memory, whose files stay whatever happens.
+        let file = std::env::current_exe().unwrap().with_extension("soft-limit");
+        let filled = Command::new("sh")
+            .args([
+                "-c",
+                "echo $$ > \"$1/cgroup.procs\" && dd if=/dev/zero of=\"$2\" bs=1M count=200 conv=fsync",
+                "sh",
+            ])
+            .arg(&group)
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(filled.success());
+        let before = held(&group);
+        let set = set_soft_limit(&group, Some(20 << 20));
+        let after = held(&group);
+        let high = fs::read_to_string(format!("{group}/memory.high")).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&group).unwrap();
+
+        set.unwrap();
+        assert_eq!(high.trim(), (20 << 20).to_string());
+        assert!(
+            before > 150 << 20,
+            "the group held only {before} bytes, too few to prove anything"
+        );
+        assert!(
+            after > 150 << 20,
+            "the write freed the group's files: {before} bytes before, {after} after"
+        );
+    }
+}

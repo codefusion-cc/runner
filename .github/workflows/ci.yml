@@ -338,6 +338,13 @@ jobs:
           export XDG_RUNTIME_DIR
           for _ in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
           systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only firewall,disk-io,disk-left,job-cache
+      - name: The soft limit, set in a real cgroup
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          systemd-run --user --scope -p Delegate=yes --quiet -- \
+            cargo test --locked -p cf-supervisor --bin supervisor -- --ignored --exact linux::job::tests::setting_the_soft_limit_frees_no_memory_itself | tee target/it/soft-limit.txt
+          grep -q '1 passed' target/it/soft-limit.txt
       # The same machines on a slow disk, as one is that a whole host's jobs write to: this user may write no faster than
       # this, and each scenario first sees for itself that the disk is slow.
       - name: The slow-disk scenarios on real machines

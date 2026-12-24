@@ -1627,7 +1627,7 @@ fn disk_slow(bench: &Bench) -> Fallible<Vec<String>> {
         return Ok(not_slowed());
     };
     let mut lines = vec![format!("the disk took {rate:.0} MB a second")];
-    lines.push(memory_back(bench, "it-slow-full", 600)?);
+    lines.push(memory_back(bench, "it-slow-full", 250)?);
     lines.push(over_the_limit(bench, "it-slow-over", 120)?);
 
     // A container with a limit of its own: files for most of it, then nearly all of it as memory. What `dd` reads into
@@ -1636,7 +1636,7 @@ fn disk_slow(bench: &Bench) -> Fallible<Vec<String>> {
 docker pull -q alpine:3.22 > /dev/null; echo pulled=$?
 docker run --rm --memory 512m --memory-swap 512m alpine:3.22 sh -c '
 dd if=/dev/urandom of=/left bs=1M count=360 2> /dev/null; echo filled=$?
-awk "/^file_dirty |^file_writeback / { n += \$2 } END { print "unwritten_mb=" int(n / 1048576) }" /sys/fs/cgroup/memory.stat
+awk "/^file_dirty |^file_writeback / { n += \$2 } END { print \"unwritten_mb=\" int(n / 1048576) }" /sys/fs/cgroup/memory.stat
 dd if=/dev/zero of=/dev/null bs=450M count=1 2> /dev/null; echo held=$?'; echo container=$?"#;
     let running = start_job(bench, "it-slow-container", 4096, 300, script, &[], Docker::Yes)?;
     let finished = finish(bench, running, Duration::from_secs(360), &mut |_, _| Ok(()))?;
