@@ -154,8 +154,8 @@ pub fn take_console(console: &File) {
 }
 
 /// Turns the machine off, without writing what is in memory to the disks: the job's disk goes with the machine, and
-/// up to half its memory of files nobody reads again would hold up the jobs beside it. What is kept was written out by
-/// whoever made it: the cache disk's unmount, and the empty disk's own sync. Never returns.
+/// gigabytes of files nobody reads again would hold up the jobs beside it. What is kept was written out by whoever made
+/// it: the cache's end (`cache::let_go`), and the empty disk's own sync. Never returns.
 pub fn power_off() -> ! {
     // SAFETY: reboot takes no pointers.
     unsafe { libc::reboot(libc::RB_POWER_OFF) };

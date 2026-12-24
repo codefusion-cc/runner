@@ -1,7 +1,8 @@
 //! `cargo xtask it`: the Runner against real virtual machines on this host, one small machine at a time.
 //!
 //! It runs by hand, on a Mac or on a Linux host (arm64 or x86_64) with KVM, with the image release of the host's
-//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io,disk-left` on one. It
+//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io,disk-left,job-cache` on
+//! one. It
 //! needs the built binary (`cargo xtask build`) and a signed image release in a folder (`gh release download <tag>
 //! -R <repository> -D target/it/release`), which it installs through the verifying store. Each scenario
 //! starts `codefusion-runner vm` the way the daemon does, with a shell script in place of the Actions runner, and
@@ -1515,9 +1516,13 @@ sleep 40; echo woke=0"#;
     )?;
     tidy(bench, "it-disk-left")?;
 
-    // As much unwritten as the kernel lets stand, then all the memory the job gets but 200 MB.
+    // More than the kernel lets stand unwritten: what is over goes to the disk and the rest stays. Then all the memory
+    // the job gets but 200 MB, with the file whole afterwards.
     let script = format!(
-        "dd if=/dev/urandom of=\"$HOME/left\" bs=1M count=1200 status=none; echo left=$?\nawk '/^Dirty:/ {{ print \"dirty_kb=\" $2 }}' /proc/meminfo\n{HOLDS_ALL_IT_GETS}\ncmp -n 1258291200 \"$HOME/left\" \"$HOME/left\"; echo whole=$?"
+        r#"dd if=/dev/urandom bs=1M count=1500 status=none | tee "$HOME/left" | sha256sum > "$HOME/sum"; echo left=$?
+awk '/^Dirty:/ {{ print "dirty_kb=" $2 }}' /proc/meminfo
+{HOLDS_ALL_IT_GETS}
+sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#
     );
     let running = start(bench, "it-disk-full", 2048, 240, &script, &[])?;
     let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
@@ -1527,8 +1532,8 @@ sleep 40; echo woke=0"#;
     ));
     ended(&finished, "ok")?;
     expect(
-        dirty > 200.0,
-        format!("only {dirty:.0} MB were unwritten: nothing was tried"),
+        dirty > 600.0,
+        format!("only {dirty:.0} MB of 1500 stayed in memory: past the limit the kernel wrote out all"),
     )?;
     for said in ["left=0", "held=", "whole=0"] {
         expect(
@@ -2063,7 +2068,10 @@ mkdir -p "$npm_config_cache/_cacache/content" "$npm_config_cache/_logs" "$pnpm_c
 echo package > "$npm_config_cache/_cacache/content/a"; echo log > "$npm_config_cache/_logs/debug.log"
 echo stored > "$pnpm_config_store_dir/v10/files/b"; echo wrote=$?
 sudo -n sh -c 'echo root > "$0/_cacache/content/root"' "$npm_config_cache"; echo sudo=$?
-touch "$CF_JOB_CACHE/stray" 2>/dev/null; echo stray=$?"#;
+touch "$CF_JOB_CACHE/stray" 2>/dev/null; echo stray=$?
+dd if=/dev/urandom of="$npm_config_cache/_cacache/content/big" bs=1M count=300 status=none; echo big=$?
+sleep 40; awk '/^Dirty:/ { print "dirty_kb=" $2 }' /proc/meminfo
+sha256sum < "$npm_config_cache/_cacache/content/big" | sed s/^/sum=/"#;
     let first = job_with_disk(bench, "it-job-cache-1", script, Docker::CacheOnly(&first_disk))?;
     ended(&first, "ok")?;
     let said = cache_said(&first);
@@ -2087,12 +2095,22 @@ touch "$CF_JOB_CACHE/stray" 2>/dev/null; echo stray=$?"#;
         printed(&first.console, "stray") != Some("0"),
         "the job wrote the cache's top level".to_string(),
     )?;
+    // What the job's end has left to write must not outlast the silence the host allows a guest.
+    let unwritten = number_after(&first.console, "dirty_kb=").map(|kb| kb / 1024.0);
+    expect(
+        printed(&first.console, "big") == Some("0") && unwritten.is_some_and(|mb| mb < 100.0),
+        format!(
+            "300 MB on the cache were not written out while the job ran: {}",
+            tail(&first.console)
+        ),
+    )?;
 
     let second_disk = bench.work.join("job-cache-2.img");
     clone_file(&first_disk, &second_disk)?;
     let script = r#"echo package=$(cat "$npm_config_cache/_cacache/content/a" 2>/dev/null)
 echo stored=$(cat "$pnpm_config_store_dir/v10/files/b" 2>/dev/null)
 echo log=$(ls "$npm_config_cache/_logs" 2>/dev/null | wc -l)
+sha256sum < "$npm_config_cache/_cacache/content/big" | sed s/^/sum=/
 echo root-owner=$(stat -c %U "$npm_config_cache/_cacache/content/root" 2>/dev/null)"#;
     let second = job_with_disk(bench, "it-job-cache-2", script, Docker::CacheOnly(&second_disk))?;
     ended(&second, "ok")?;
@@ -2104,6 +2122,8 @@ echo root-owner=$(stat -c %U "$npm_config_cache/_cacache/content/root" 2>/dev/nu
     expect(
         printed(&second.console, "package") == Some("package")
             && printed(&second.console, "stored") == Some("stored")
+            && printed(&second.console, "sum").is_some()
+            && printed(&second.console, "sum") == printed(&first.console, "sum")
             && printed(&second.console, "log") == Some("0"),
         format!(
             "the packages were not kept, or the log was: {}",
