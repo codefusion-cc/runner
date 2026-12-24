@@ -380,7 +380,7 @@ pub fn run(
     let block = format!("/sys/block/{}", scratch.trim_start_matches("/dev/"));
     let disk_bytes = sys::number(format!("{block}/size")) * 512;
     sys::mount_at(&scratch, SCRATCH, "ext4", libc::MS_NOATIME, SCRATCH_OPTIONS).map_err(disks)?;
-    // Without it the job only writes more to the host's disk.
+    // Without it the job writes more to the host's disk, and leaves its cache's files for its end.
     if let Err(error) = sys::set(format!("{block}/bdi/min_ratio"), SCRATCH_SHARE) {
         say(&error);
     }

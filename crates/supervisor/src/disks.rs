@@ -17,7 +17,7 @@ pub const SCRATCH_OPTIONS: &str = "noinit_itable,barrier=0";
 /// leaves behind at its end, went to the disk for nothing. Here it starts at 60%, and never for age within a job's
 /// time. Above `dirty_ratio` a job's writes wait for the disk, as before. Written pages still make room when the job's
 /// memory runs short: the kernel writes them out then. They hold for every disk of the machine; the job's cache,
-/// which is kept, is left almost none of it ([`SCRATCH_SHARE`]).
+/// which is kept, is left little of it ([`SCRATCH_SHARE`]).
 pub const WRITEBACK: [(&str, &str); 3] = [
     ("vm/dirty_ratio", "75"),
     ("vm/dirty_background_ratio", "60"),

@@ -1,6 +1,6 @@
 //! What a job holds without its droppable page cache, against the kernel's `memory.stat` and the ways it fails.
 
-use cf_supervisor::memory::{Peak, droppable_cache, without_cache};
+use cf_supervisor::memory::{Peak, droppable_cache, soft_limit, without_cache};
 use proptest::prelude::*;
 
 const MIB: u64 = 1 << 20;
@@ -92,4 +92,27 @@ proptest! {
         prop_assert!(held <= current);
         prop_assert_eq!(held, current.saturating_sub(u64::from(active) + u64::from(inactive)));
     }
+}
+
+#[test]
+fn a_job_is_slowed_only_while_the_disk_owes_it_memory() {
+    let unwritten =
+        |dirty: u64, writeback: u64| format!("anon 1\nfile_dirty {dirty}\nfile_writeback {writeback}\n");
+    let limit = 3750 * MIB;
+    // Nothing unwritten, or as much as the disk takes at once: the whole limit at full speed.
+    assert_eq!(soft_limit(limit, &unwritten(0, 0)), None);
+    assert_eq!(soft_limit(limit, &unwritten(64 * MIB, 0)), None);
+    // One page more, waiting or on its way, counts the same.
+    assert_eq!(
+        soft_limit(limit, &unwritten(64 * MIB + 4096, 0)),
+        Some(3375 * MIB)
+    );
+    assert_eq!(soft_limit(limit, &unwritten(4096, 64 * MIB)), Some(3375 * MIB));
+    assert_eq!(
+        soft_limit(limit, &unwritten(u64::MAX, u64::MAX)),
+        Some(3375 * MIB)
+    );
+    // A kernel that does not say: no soft limit, never one that stays.
+    assert_eq!(soft_limit(limit, ""), None);
+    assert_eq!(soft_limit(limit, "file_dirty 999999999\n"), None);
 }

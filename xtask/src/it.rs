@@ -1520,7 +1520,7 @@ sleep 40; echo woke=0"#;
     // the job gets but 200 MB, with the file whole afterwards.
     let script = format!(
         r#"dd if=/dev/urandom bs=1M count=1500 status=none | tee "$HOME/left" | sha256sum > "$HOME/sum"; echo left=$?
-awk '/^Dirty:/ {{ print "dirty_kb=" $2 }}' /proc/meminfo
+awk '/^(Dirty|Writeback):/ {{ n += $2 }} END {{ print "dirty_kb=" n }}' /proc/meminfo
 {HOLDS_ALL_IT_GETS}
 sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#
     );
