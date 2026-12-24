@@ -207,6 +207,25 @@ fn limits(job: &Job) -> Result<(), String> {
     Ok(())
 }
 
+/// Slows the job down, for as long as the machine runs, where the kernel would stop it for files the disk has not taken
+/// yet ([`memory::soft_limit`]).
+fn wait_for_the_disk(limit: u64) {
+    std::thread::spawn(move || {
+        let mut set = None;
+        loop {
+            let stat = fs::read_to_string(format!("{CGROUP}/memory.stat")).unwrap_or_default();
+            let wanted = memory::soft_limit(limit, &stat);
+            if wanted != set {
+                let text = wanted.map_or("max".to_string(), |bytes| bytes.to_string());
+                if fs::write(format!("{CGROUP}/memory.high"), text).is_ok() {
+                    set = wanted;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
 /// What a job's tools expect of a machine and a container's root cannot set for itself.
 fn settings() {
     for (path, value) in [
@@ -416,6 +435,7 @@ pub fn run(
     // SAFETY: sethostname reads `len` bytes of the string we own.
     unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) };
     limits(&job).map_err(|error| ("limits", error))?;
+    wait_for_the_disk(job.limits.memory_bytes);
     settings();
 
     let passwd = fs::read_to_string(format!("{ROOT}/etc/passwd")).unwrap_or_default();
