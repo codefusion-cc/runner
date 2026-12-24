@@ -222,7 +222,7 @@ fn wait_for_the_disk(limit: u64, docker: bool) {
             // A container that is gone, or whose own limit was lifted.
             set.retain(|group, bytes| {
                 groups.iter().any(|(known, _)| known == group) || {
-                    if memory::may_set(&high_of(group), Some(*bytes)) {
+                    if high_of(group).is_ok_and(|high| memory::may_set(&high, Some(*bytes))) {
                         let _ = set_soft_limit(group, None);
                     }
                     false
@@ -230,8 +230,12 @@ fn wait_for_the_disk(limit: u64, docker: bool) {
             });
             for (group, limit) in groups {
                 let now = set.get(&group).copied();
+                // Gone, or not read this once: what is known of it stays for the next look.
+                let Ok(high) = high_of(&group) else {
+                    continue;
+                };
                 // One somebody else set (a container's own) is theirs, before ours or after it.
-                if !memory::may_set(&high_of(&group), now) {
+                if !memory::may_set(&high, now) {
                     set.remove(&group);
                     continue;
                 }
@@ -249,8 +253,8 @@ fn wait_for_the_disk(limit: u64, docker: bool) {
     });
 }
 
-fn high_of(group: &str) -> String {
-    fs::read_to_string(format!("{group}/memory.high")).unwrap_or_default()
+fn high_of(group: &str) -> std::io::Result<String> {
+    fs::read_to_string(format!("{group}/memory.high"))
 }
 
 fn set_soft_limit(group: &str, bytes: Option<u64>) -> std::io::Result<()> {
