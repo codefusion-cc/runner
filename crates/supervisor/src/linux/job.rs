@@ -422,14 +422,14 @@ pub fn run(
     let (uid, gid, home) =
         find_user(&passwd, USER).ok_or_else(|| container(format!("the image has no user {USER}")))?;
     // The job's cache, as found; a disk that cannot be had leaves npm, pnpm and Docker on the job's own disk.
-    let cache: Option<CacheFound> = job
+    let cache: Option<(CacheFound, disk_cache::Held)> = job
         .cache
         .then(|| {
             let found = disk_cache::mount()
                 .inspect_err(|error| say(&format!("no cache for this job: {error}")))
                 .ok()?;
-            match disk_cache::ready(uid, gid) {
-                Ok(()) => Some(found),
+            match disk_cache::ready(uid, gid).and_then(|()| disk_cache::Held::open()) {
+                Ok(held) => Some((found, held)),
                 Err(error) => {
                     say(&format!("no cache for this job: {error}"));
                     let _ = sys::umount(MOUNT, libc::MNT_DETACH);
@@ -471,7 +471,7 @@ pub fn run(
             ROOT,
             (
                 SCRATCH,
-                &match cache {
+                &match &cache {
                     Some(_) => format!("{MOUNT}/{}", plan::DOCKER),
                     None => format!("{SCRATCH}/docker"),
                 },
@@ -527,6 +527,7 @@ pub fn run(
             &home,
             USER,
             &cache
+                .as_ref()
                 .map(|_| plan::environment(MOUNT))
                 .unwrap_or_default()
                 .into_iter()
@@ -542,7 +543,7 @@ pub fn run(
         groups,
         home,
         shm_bytes: job.limits.shm_bytes,
-        cache: cache.map(|_| MOUNT.to_string()),
+        cache: cache.as_ref().map(|_| MOUNT.to_string()),
     };
 
     let kernel_log = fs::OpenOptions::new()
@@ -596,7 +597,7 @@ pub fn run(
         (answers, tidy && stopped)
     });
     kill_job();
-    let cache = cache.map(|found| CacheEnd {
+    let cache = cache.map(|(found, held)| CacheEnd {
         found,
         docker: daemon.map(|(answers, _)| answers),
         // A job the host stopped is never kept: its disk is not tidied or waited for. Nor is one whose processes
@@ -604,7 +605,7 @@ pub fn run(
         clean: watch.stop.is_none()
             && daemon.is_none_or(|(_, stopped)| stopped)
             && job_gone(Duration::from_secs(5))
-            && disk_cache::let_go(uid, gid),
+            && disk_cache::let_go(held, uid, gid),
     });
 
     let mut report = String::new();

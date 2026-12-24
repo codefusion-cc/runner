@@ -15,14 +15,24 @@ use std::time::Duration;
 /// How long the cache disk may stay busy once every process of the job is gone.
 const LET_GO: Duration = Duration::from_secs(5);
 
-/// Writes what is in memory of the cache's files to its disk.
-fn write_out() -> std::io::Result<()> {
-    let folder = File::open(MOUNT)?;
-    // SAFETY: `folder` is open for the call.
-    if unsafe { libc::syncfs(folder.as_raw_fd()) } != 0 {
-        return Err(std::io::Error::last_os_error());
+/// The cache's top level, held open from before the job writes there: the kernel tells each open file of the writes a
+/// disk refused since it was opened, and one opened later nothing of a refusal somebody else (a `sync` of the job's)
+/// was told of.
+pub struct Held(File);
+
+impl Held {
+    pub fn open() -> Result<Self, String> {
+        context("the cache", File::open(MOUNT)).map(Self)
     }
-    Ok(())
+
+    /// Writes what is in memory of the cache's files to its disk, and lets go of it.
+    fn write_out(self) -> std::io::Result<()> {
+        // SAFETY: the folder is open for the call.
+        if unsafe { libc::syncfs(self.0.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// Mounts the cache disk at [`MOUNT`] and says what it held. A disk the image's `e2fsck` cannot make whole, or that
@@ -129,7 +139,7 @@ fn entries(folder: &Path) -> Vec<plan::Entry> {
 /// root left in the user's folders (`sudo npm ci`) back to the user (`uid`, `gid`), then writes the cache out and
 /// unmounts it, which a Docker job's sandbox held until its namespaces went. Says whether the disk was let go cleanly;
 /// one still mounted, not written whole, or with leftovers that would not go, is not kept.
-pub fn let_go(uid: u32, gid: u32) -> bool {
+pub fn let_go(held: Held, uid: u32, gid: u32) -> bool {
     let mut whole = true;
     let mount = Path::new(MOUNT);
     for gone in plan::leftovers(&entries(mount), &entries(&mount.join(plan::NPM))) {
@@ -159,7 +169,7 @@ pub fn let_go(uid: u32, gid: u32) -> bool {
     }
     trim();
     // The unmount says nothing of a write the disk refused, and writes nothing while something else holds the disk.
-    if let Err(error) = write_out() {
+    if let Err(error) = held.write_out() {
         say(&format!("the cache was not written whole: {error}"));
         whole = false;
     }

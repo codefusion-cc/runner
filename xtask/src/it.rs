@@ -1,8 +1,8 @@
 //! `cargo xtask it`: the Runner against real virtual machines on this host, one small machine at a time.
 //!
 //! It runs by hand, on a Mac or on a Linux host (arm64 or x86_64) with KVM, with the image release of the host's
-//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs `--only firewall,disk-io,disk-left,job-cache` on
-//! one. It
+//! architecture; GitHub's hosted Linux runners have KVM, and CI's `machine` job runs
+//! `--only firewall,disk-io,disk-left,job-cache` on one. It
 //! needs the built binary (`cargo xtask build`) and a signed image release in a folder (`gh release download <tag>
 //! -R <repository> -D target/it/release`), which it installs through the verifying store. Each scenario
 //! starts `codefusion-runner vm` the way the daemon does, with a shell script in place of the Actions runner, and
