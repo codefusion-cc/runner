@@ -54,7 +54,7 @@
 - What the budget sees on Linux: `cargo run -p cf-host-linux --example linux-probe [state folder]`; compare with
   `free -b`, `/proc/vmstat` and `/proc/pressure/memory`.
 - GitHub's hosted Macs cannot boot VMs (no nested virtualization), so CI never runs `boot-proof`; it runs on a Mac.
-  GitHub's hosted Linux runners have KVM: CI's `machine` job runs `cargo xtask it --only firewall,disk-io,disk-left,job-cache` on one.
+  GitHub's hosted Linux runners have KVM: CI's `machine` job runs `cargo xtask it --only firewall,disk-io,disk-left,job-cache` on one, and `disk-slow,cache-slow` with the disk slowed.
 - On Linux (aarch64 or x86_64, KVM; on a cloud VM that means nested virtualization, on GCP an Intel N2 or C3):
   `apt install passt`, `cargo xtask build` (it fetches the pinned cloud-hypervisor of the host's architecture into
   `target/vmm-programs/` first; `cargo xtask cloud-hypervisor` alone does only that), and run `boot-proof` or `vm` in

@@ -302,6 +302,7 @@ pub fn run(root: &Path, args: &[String]) -> Fallible<()> {
         ("disk-io", disk_io),
         ("disk-left", disk_left),
         ("disk-slow", disk_slow),
+        ("cache-slow", cache_slow),
         ("inside", inside),
         ("docker", docker),
         ("docker-oom", docker_oom),
@@ -1588,20 +1589,13 @@ fn over_the_limit(bench: &Bench, name: &str, longest_s: u32) -> Fallible<String>
 /// The variable that says this host's disk was made slow for [`disk_slow`], in MB a second.
 const SLOW_DISK: &str = "CF_IT_SLOW_DISK_MB";
 
-/// What holds on a disk that takes [`SLOW_DISK`] MB a second, which whoever runs this sees to (`ci.yml`): files the disk
-/// has not taken yet stop neither a job that then wants its memory nor a container that wants what its own `--memory`
-/// gives it, a job really out of memory still ends soon, and a job's cache is written out whole though that takes longer
-/// than the minute of silence the host allows a guest.
-fn disk_slow(bench: &Bench) -> Fallible<Vec<String>> {
-    let Some(slow) = std::env::var(SLOW_DISK)
-        .ok()
-        .and_then(|text| text.parse::<f64>().ok())
-    else {
-        return Ok(vec![format!(
-            "not run: {SLOW_DISK} does not say the disk was made slow"
-        )]);
+/// How many MB a second this host's disk takes, once a job has seen that it is as slow as [`SLOW_DISK`] says: one that
+/// is not would pass every scenario about it. `None` when nobody made it slow.
+fn slow_disk(bench: &Bench) -> Fallible<Option<f64>> {
+    let Ok(text) = std::env::var(SLOW_DISK) else {
+        return Ok(None);
     };
-    // A disk that is not slow would pass everything below.
+    let slow: f64 = text.parse()?;
     let probe = job(
         bench,
         "it-slow-probe",
@@ -1616,10 +1610,23 @@ fn disk_slow(bench: &Bench) -> Fallible<Vec<String>> {
         format!("the disk took {rate:?} MB a second, not the {slow} it was to be slowed to"),
     )?;
     tidy(bench, "it-slow-probe")?;
-    let mut lines = vec![format!(
-        "the disk took {:.0} MB a second",
-        rate.unwrap_or_default()
-    )];
+    Ok(rate)
+}
+
+fn not_slowed() -> Vec<String> {
+    vec![format!(
+        "not run: {SLOW_DISK} does not say this host's disk was made slow"
+    )]
+}
+
+/// What holds on a disk that is slow ([`SLOW_DISK`]; `ci.yml` sees to it): files the disk has not taken yet stop
+/// neither a job that then wants its memory nor a container that wants what its own `--memory` gives it, and a job
+/// really out of memory still ends soon.
+fn disk_slow(bench: &Bench) -> Fallible<Vec<String>> {
+    let Some(rate) = slow_disk(bench)? else {
+        return Ok(not_slowed());
+    };
+    let mut lines = vec![format!("the disk took {rate:.0} MB a second")];
     lines.push(memory_back(bench, "it-slow-full", 600)?);
     lines.push(over_the_limit(bench, "it-slow-over", 120)?);
 
@@ -1656,12 +1663,20 @@ dd if=/dev/zero of=/dev/null bs=450M count=1 2> /dev/null; echo held=$?'; echo c
         "a container of 512 MB with {unwritten:.0} MB unwritten then held 450 MB"
     ));
 
-    // The last thing the job does fills its cache, so most of it is still to be written when the job is over.
+    Ok(lines)
+}
+
+/// On a slow disk ([`SLOW_DISK`]), a job whose last act fills its cache: the cache is written out whole and kept, though
+/// that takes longer than the minute of silence the host allows a guest.
+fn cache_slow(bench: &Bench) -> Fallible<Vec<String>> {
+    let Some(rate) = slow_disk(bench)? else {
+        return Ok(not_slowed());
+    };
     let disk = bench.work.join("slow-cache.img");
     let _ = fs::remove_file(&disk);
     fs::File::create(&disk)?.set_len(20 << 30)?;
     let script = r#"mkdir -p "$npm_config_cache/_cacache"; dd if=/dev/urandom of="$npm_config_cache/_cacache/big" bs=1M count=450 status=none; echo big=$?
-awk '/^(Dirty|Writeback):/ { n += $2 } END { print "dirty_kb=" n }' /proc/meminfo; echo over=$(date +%s)"#;
+awk '/^(Dirty|Writeback):/ { n += $2 } END { print "dirty_kb=" n }' /proc/meminfo"#;
     let running = start_job(
         bench,
         "it-slow-cache",
@@ -1671,8 +1686,15 @@ awk '/^(Dirty|Writeback):/ { n += $2 } END { print "dirty_kb=" n }' /proc/meminf
         &[],
         Docker::CacheOnly(&disk),
     )?;
-    let began = Instant::now();
-    let finished = finish(bench, running, Duration::from_secs(420), &mut |_, _| Ok(()))?;
+    // From the job's last word to its machine's end.
+    let mut over = None;
+    let finished = finish(bench, running, Duration::from_secs(420), &mut |console, _| {
+        if over.is_none() && console.contains("dirty_kb=") {
+            over = Some(Instant::now());
+        }
+        Ok(())
+    })?;
+    let took = over.map_or(0.0, |over| over.elapsed().as_secs_f32());
     let left = number_after(&finished.console, "dirty_kb=").unwrap_or(0.0) / 1024.0;
     ended(&finished, "ok")?;
     let said = cache_said(&finished);
@@ -1683,11 +1705,13 @@ awk '/^(Dirty|Writeback):/ { n += $2 } END { print "dirty_kb=" n }' /proc/meminf
     )?;
     tidy(bench, "it-slow-cache")?;
     let _ = fs::remove_file(&disk);
-    lines.push(format!(
-        "a job that ended with {left:.0} MB of its cache unwritten was over, its cache whole, after {:.0} s",
-        began.elapsed().as_secs_f32()
-    ));
-    Ok(lines)
+    expect(
+        took > 65.0,
+        format!("the cache's {left:.0} MB were written out in {took:.0} s: too soon to prove anything"),
+    )?;
+    Ok(vec![format!(
+        "at {rate:.0} MB a second, a job that ended with {left:.0} MB of its cache unwritten took {took:.0} s more, and it was kept"
+    )])
 }
 
 fn firewall(bench: &Bench) -> Fallible<Vec<String>> {
@@ -2607,7 +2631,16 @@ step();'"#;
 
 #[cfg(test)]
 mod tests {
-    use super::{INSIDE_PROBES, KEY_MARKER, TOKEN_MARKER, cidr, holds_a_secret, ms_after, pid_arg};
+    use super::*;
+
+    #[test]
+    fn a_replacement_that_finds_nothing_is_an_error() {
+        assert_eq!(replaced("a 200 b", "200", "100").expect("it is there"), "a 100 b");
+        for text in ["a 300 b", "", "200 and 200"] {
+            assert!(replaced(text, "200", "100").is_err(), "{text:?}");
+        }
+        assert!(replaced(HOLDS_ALL_IT_GETS, "200 * 1048576", "100 * 1048576").is_ok());
+    }
 
     #[test]
     fn the_guests_search_names_the_planted_markers_without_holding_them() {
