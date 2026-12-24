@@ -27,8 +27,9 @@ pub const WRITEBACK: [(&str, &str); 3] = [
 /// How much of [`WRITEBACK`]'s limits is the job's disk's own, in percent (its `bdi/min_ratio`; the kernel takes less
 /// than 100). The kernel shares the limits among disks by how much each wrote lately, so one that wrote nothing yet has
 /// next to none: the first write past the limit then sends out everything (1 MB of 1,200 stayed in memory), not what is
-/// over. The rest is for the job's cache, which outlives the job: the kernel writes it out within seconds, so its end
-/// has little left to write and does not outlast the silence the host allows a guest.
+/// over. The rest is for the job's cache, which outlives the job: the kernel writes most of it out as the job goes. Not
+/// all: a disk may always hold back up to an eighth of the room left below the limit (`__wb_calc_thresh`), hundreds of
+/// MB in an idle guest, and the job's end writes those out while the host hears from the guest (`linux::cache::let_go`).
 pub const SCRATCH_SHARE: &str = "99";
 
 /// The overlay's options: the image below, the job's disk above.

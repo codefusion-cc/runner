@@ -301,6 +301,7 @@ pub fn run(root: &Path, args: &[String]) -> Fallible<()> {
         ("firewall", firewall),
         ("disk-io", disk_io),
         ("disk-left", disk_left),
+        ("disk-slow", disk_slow),
         ("inside", inside),
         ("docker", docker),
         ("docker-oom", docker_oom),
@@ -1516,24 +1517,37 @@ sleep 40; echo woke=0"#;
     )?;
     tidy(bench, "it-disk-left")?;
 
-    // More than the kernel lets stand unwritten: what is over goes to the disk and the rest stays. Then all the memory
-    // the job gets but 100 MB, past its soft limit, with the file whole afterwards.
+    lines.push(memory_back(bench, "it-disk-full", 600)?);
+    lines.push(over_the_limit(bench, "it-disk-over", 60)?);
+    Ok(lines)
+}
+
+/// `text` with `from` replaced: an error when it is not there exactly once, or a script changed elsewhere would run
+/// without what its scenario is about.
+fn replaced(text: &str, from: &str, to: &str) -> Fallible<String> {
+    expect(
+        text.matches(from).count() == 1,
+        format!("{from:?} is not in the script once: {text}"),
+    )?;
+    Ok(text.replace(from, to))
+}
+
+/// More than the kernel lets stand unwritten: what is over goes to the disk and at least `stays_mb` stay. Then all the
+/// memory the job gets but 100 MB, past its soft limit, with the file whole afterwards and no process stopped.
+fn memory_back(bench: &Bench, name: &str, stays_mb: u64) -> Fallible<String> {
     let script = format!(
         r#"dd if=/dev/urandom bs=1M count=1500 status=none | tee "$HOME/left" | sha256sum > "$HOME/sum"; echo left=$?
 awk '/^(Dirty|Writeback):/ {{ n += $2 }} END {{ print "dirty_kb=" n }}' /proc/meminfo
 {}
 sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#,
-        HOLDS_ALL_IT_GETS.replace("200 * 1048576", "100 * 1048576")
+        replaced(HOLDS_ALL_IT_GETS, "200 * 1048576", "100 * 1048576")?
     );
-    let running = start(bench, "it-disk-full", 2048, 240, &script, &[])?;
-    let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
+    let running = start(bench, name, 2048, 300, &script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(360), &mut |_, _| Ok(()))?;
     let dirty = number_after(&finished.console, "dirty_kb=").unwrap_or(0.0) / 1024.0;
-    lines.push(format!(
-        "a job with {dirty:.0} MB unwritten got all its memory afterwards"
-    ));
     ended(&finished, "ok")?;
     expect(
-        dirty > 600.0,
+        dirty > stays_mb as f64,
         format!("only {dirty:.0} MB of 1500 stayed in memory: past the limit the kernel wrote out all"),
     )?;
     for said in ["left=0", "held=", "whole=0"] {
@@ -1545,24 +1559,134 @@ sha256sum < "$HOME/left" | cmp - "$HOME/sum"; echo whole=$?"#,
             ),
         )?;
     }
-    tidy(bench, "it-disk-full")?;
+    tidy(bench, name)?;
+    Ok(format!(
+        "a job with {dirty:.0} MB unwritten got all its memory afterwards"
+    ))
+}
 
-    // A job that takes more than its limit is still stopped for it, and soon, however much the disk owes it.
+/// A job that takes more than its limit is still stopped for it, within `longest_s`, however much the disk owes it.
+fn over_the_limit(bench: &Bench, name: &str, longest_s: u32) -> Fallible<String> {
     let script = "dd if=/dev/urandom bs=1M count=1000 of=\"$HOME/left\" status=none; echo left=$?; date +began=%s; bash -c 'tail /dev/zero; true'; date +ended=%s";
-    let running = start(bench, "it-disk-over", 2048, 240, script, &[])?;
-    let finished = finish(bench, running, Duration::from_secs(300), &mut |_, _| Ok(()))?;
+    let running = start(bench, name, 2048, 300, script, &[])?;
+    let finished = finish(bench, running, Duration::from_secs(360), &mut |_, _| Ok(()))?;
     let at = |name: &str| number_after(&finished.console, name);
     let took = at("ended=").zip(at("began=")).map(|(ended, began)| ended - began);
-    lines.push(format!(
+    let line = format!(
         "a job that took more than its limit with 1000 MB written before was stopped after {} s",
         took.map_or("an unknown number of".into(), |s| format!("{s:.0}"))
-    ));
+    );
     ended(&finished, "oom")?;
     expect(
-        took.is_some_and(|took| took < 120.0),
-        format!("a job out of memory was held up:\n{}", indent(&lines)),
+        took.is_some_and(|took| took < f64::from(longest_s)),
+        format!("a job out of memory was held up: {line}"),
     )?;
-    tidy(bench, "it-disk-over")?;
+    tidy(bench, name)?;
+    Ok(line)
+}
+
+/// The variable that says this host's disk was made slow for [`disk_slow`], in MB a second.
+const SLOW_DISK: &str = "CF_IT_SLOW_DISK_MB";
+
+/// What holds on a disk that takes [`SLOW_DISK`] MB a second, which whoever runs this sees to (`ci.yml`): files the disk
+/// has not taken yet stop neither a job that then wants its memory nor a container that wants what its own `--memory`
+/// gives it, a job really out of memory still ends soon, and a job's cache is written out whole though that takes longer
+/// than the minute of silence the host allows a guest.
+fn disk_slow(bench: &Bench) -> Fallible<Vec<String>> {
+    let Some(slow) = std::env::var(SLOW_DISK)
+        .ok()
+        .and_then(|text| text.parse::<f64>().ok())
+    else {
+        return Ok(vec![format!(
+            "not run: {SLOW_DISK} does not say the disk was made slow"
+        )]);
+    };
+    // A disk that is not slow would pass everything below.
+    let probe = job(
+        bench,
+        "it-slow-probe",
+        1024,
+        120,
+        r#"s=$(date +%s%N); dd if=/dev/zero of="$HOME/probe" bs=1M count=50 oflag=direct status=none; echo probe=$?; echo probe_ms=$(( ($(date +%s%N) - s) / 1000000 ))"#,
+    )?;
+    ended(&probe, "ok")?;
+    let rate = number_after(&probe.console, "probe_ms=").map(|ms| 50_000.0 / ms.max(1.0));
+    expect(
+        rate.is_some_and(|rate| rate < slow * 1.5),
+        format!("the disk took {rate:?} MB a second, not the {slow} it was to be slowed to"),
+    )?;
+    tidy(bench, "it-slow-probe")?;
+    let mut lines = vec![format!(
+        "the disk took {:.0} MB a second",
+        rate.unwrap_or_default()
+    )];
+    lines.push(memory_back(bench, "it-slow-full", 600)?);
+    lines.push(over_the_limit(bench, "it-slow-over", 120)?);
+
+    // A container with a limit of its own: files for most of it, then nearly all of it as memory. What `dd` reads into
+    // is the memory it takes. Its job has room to spare, so only the container's own soft limit can save it.
+    let script = r#"/run/codefusion/job-started.sh
+docker pull -q alpine:3.22 > /dev/null; echo pulled=$?
+docker run --rm --memory 512m --memory-swap 512m alpine:3.22 sh -c '
+dd if=/dev/urandom of=/left bs=1M count=360 2> /dev/null; echo filled=$?
+awk "/^file_dirty |^file_writeback / { n += \$2 } END { print "unwritten_mb=" int(n / 1048576) }" /sys/fs/cgroup/memory.stat
+dd if=/dev/zero of=/dev/null bs=450M count=1 2> /dev/null; echo held=$?'; echo container=$?"#;
+    let running = start_job(bench, "it-slow-container", 4096, 300, script, &[], Docker::Yes)?;
+    let finished = finish(bench, running, Duration::from_secs(360), &mut |_, _| Ok(()))?;
+    ended(&finished, "ok")?;
+    let unwritten = number_after(&finished.console, "unwritten_mb=").unwrap_or(0.0);
+    expect(
+        unwritten > 150.0,
+        format!(
+            "the container had only {unwritten:.0} MB unwritten: {}",
+            tail(&finished.console)
+        ),
+    )?;
+    for said in ["filled=0", "held=0", "container=0"] {
+        expect(
+            finished.console.contains(said),
+            format!(
+                "a container within its own limit never said {said}, with {unwritten:.0} MB unwritten: {}",
+                tail(&finished.console)
+            ),
+        )?;
+    }
+    tidy(bench, "it-slow-container")?;
+    lines.push(format!(
+        "a container of 512 MB with {unwritten:.0} MB unwritten then held 450 MB"
+    ));
+
+    // The last thing the job does fills its cache, so most of it is still to be written when the job is over.
+    let disk = bench.work.join("slow-cache.img");
+    let _ = fs::remove_file(&disk);
+    fs::File::create(&disk)?.set_len(20 << 30)?;
+    let script = r#"mkdir -p "$npm_config_cache/_cacache"; dd if=/dev/urandom of="$npm_config_cache/_cacache/big" bs=1M count=450 status=none; echo big=$?
+awk '/^(Dirty|Writeback):/ { n += $2 } END { print "dirty_kb=" n }' /proc/meminfo; echo over=$(date +%s)"#;
+    let running = start_job(
+        bench,
+        "it-slow-cache",
+        6144,
+        300,
+        script,
+        &[],
+        Docker::CacheOnly(&disk),
+    )?;
+    let began = Instant::now();
+    let finished = finish(bench, running, Duration::from_secs(420), &mut |_, _| Ok(()))?;
+    let left = number_after(&finished.console, "dirty_kb=").unwrap_or(0.0) / 1024.0;
+    ended(&finished, "ok")?;
+    let said = cache_said(&finished);
+    expect(
+        finished.console.contains("big=0")
+            && said == json!({"found": "fresh", "clean": true, "docker": null}),
+        format!("the cache on a slow disk: {said}; {}", tail(&finished.console)),
+    )?;
+    tidy(bench, "it-slow-cache")?;
+    let _ = fs::remove_file(&disk);
+    lines.push(format!(
+        "a job that ended with {left:.0} MB of its cache unwritten was over, its cache whole, after {:.0} s",
+        began.elapsed().as_secs_f32()
+    ));
     Ok(lines)
 }
 

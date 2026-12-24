@@ -1,6 +1,6 @@
 //! What a job holds without its droppable page cache, against the kernel's `memory.stat` and the ways it fails.
 
-use cf_supervisor::memory::{Peak, droppable_cache, soft_limit, without_cache};
+use cf_supervisor::memory::{Peak, droppable_cache, own_limit, soft_limit, without_cache};
 use proptest::prelude::*;
 
 const MIB: u64 = 1 << 20;
@@ -121,7 +121,35 @@ fn a_job_is_slowed_only_while_the_disk_owes_it_memory() {
         Some(3375 * MIB)
     );
     assert_eq!(soft_limit(limit, &unwritten(32 * MIB, 0), true), None);
+    // A container's small limit: what is little for a job fills it, so its share counts, a sixteenth.
+    let small = 160 * MIB;
+    assert_eq!(soft_limit(small, &unwritten(10 * MIB, 0), false), None);
+    assert_eq!(
+        soft_limit(small, &unwritten(10 * MIB, 4096), false),
+        Some(144 * MIB)
+    );
+    assert_eq!(
+        soft_limit(small, &unwritten(5 * MIB + 4096, 0), true),
+        Some(144 * MIB)
+    );
+    assert_eq!(soft_limit(small, &unwritten(5 * MIB, 0), true), None);
+    // From 1 GiB on it is the job's figure again.
+    assert_eq!(soft_limit(1024 * MIB, &unwritten(64 * MIB, 0), false), None);
+    assert_eq!(soft_limit(0, &unwritten(0, 0), false), None);
     // A kernel that does not say: no soft limit, never one that stays.
     assert_eq!(soft_limit(limit, "", false), None);
     assert_eq!(soft_limit(limit, "file_dirty 999999999\n", false), None);
+}
+
+#[test]
+fn only_a_limit_below_the_jobs_is_a_containers_own() {
+    let job = 1792 * MIB;
+    assert_eq!(own_limit("536870912\n", job), Some(512 * MIB));
+    assert_eq!(own_limit(&format!("{}\n", job - 4096), job), Some(job - 4096));
+    // The job's own limit, and one above it, is the job's to keep.
+    assert_eq!(own_limit(&job.to_string(), job), None);
+    assert_eq!(own_limit(&(job + 4096).to_string(), job), None);
+    for text in ["max\n", "", "-1\n", "12x\n", "18446744073709551616\n"] {
+        assert_eq!(own_limit(text, job), None, "{text:?}");
+    }
 }

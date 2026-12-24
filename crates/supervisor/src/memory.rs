@@ -51,18 +51,28 @@ impl Peak {
     }
 }
 
-/// Files a job may have unwritten before its memory is given a soft limit: the disk takes this much in seconds. The
-/// limit goes once half of it is left, so it does not come and go.
+/// Files a job may have unwritten before its memory is given a soft limit: the disk takes this much in seconds. A group
+/// too small for that much to be little gets it at a sixteenth of its limit. The soft limit goes once half of it is
+/// left, so it does not come and go.
 const UNWRITTEN: u64 = 64 << 20;
 
-/// The job's soft limit (`memory.high`) while it has files the disk has not taken (`file_dirty` and `file_writeback`
-/// of `memory.stat`), given whether it has one now; `None` for no soft limit.
+/// The soft limit (`memory.high`) of a group with this hard limit, the job or a container with a limit of its own, while
+/// it has files the disk has not taken (`file_dirty` and `file_writeback` of `memory.stat`), given whether it has one
+/// now; `None` for no soft limit.
 ///
-/// The kernel cannot give such a file's memory to the job before the disk took it, and at the hard limit it soon gives
-/// up waiting and stops the job's largest process. Over the soft limit it slows the job down instead, for as long as
-/// the disk needs. Without unwritten files the job gets its whole limit at full speed.
+/// The kernel cannot give such a file's memory to the group before the disk took it, and at the hard limit it soon gives
+/// up waiting and stops the group's largest process. Over the soft limit it slows the job down instead, for as long as
+/// the disk needs. Without unwritten files the group gets its whole limit at full speed.
 #[must_use]
 pub fn soft_limit(limit: u64, stat: &str, now: bool) -> Option<u64> {
     let unwritten = stat_value(stat, "file_dirty")?.saturating_add(stat_value(stat, "file_writeback")?);
-    (unwritten > if now { UNWRITTEN / 2 } else { UNWRITTEN }).then(|| limit - limit / 10)
+    let many = UNWRITTEN.min(limit / 16);
+    (unwritten > if now { many / 2 } else { many }).then(|| limit - limit / 10)
+}
+
+/// The hard limit a container set for itself (its `memory.max`), when it is below the job's: at the job's own the job's
+/// soft limit does. `None` for `max` and for what is no number.
+#[must_use]
+pub fn own_limit(memory_max: &str, job: u64) -> Option<u64> {
+    memory_max.trim().parse().ok().filter(|&limit| limit < job)
 }
