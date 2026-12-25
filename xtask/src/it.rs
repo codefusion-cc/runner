@@ -1643,7 +1643,7 @@ dd if=/dev/zero of=/dev/null bs=450M count=1 2> /dev/null; echo held=$?'; echo c
     ended(&finished, "ok")?;
     let unwritten = number_after(&finished.console, "unwritten_mb=").unwrap_or(0.0);
     expect(
-        unwritten > 150.0,
+        unwritten > 40.0,
         format!(
             "the container had only {unwritten:.0} MB unwritten: {}",
             tail(&finished.console)

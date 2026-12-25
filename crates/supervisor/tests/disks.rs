@@ -1,4 +1,4 @@
-use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, WRITEBACK, overlay_options};
+use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, overlay_options, writeback};
 
 /// The kernel reads the options as a comma-separated list: each of the job's root.
 fn options(text: &str) -> Vec<&str> {
@@ -31,7 +31,10 @@ fn the_jobs_disk_asks_for_no_flush() {
 #[test]
 fn files_stay_in_memory_for_a_whole_job_and_writers_still_have_a_limit() {
     let value = |name: &str| -> u64 {
-        let found: Vec<_> = WRITEBACK.iter().filter(|(path, _)| *path == name).collect();
+        let found: Vec<_> = writeback(false)
+            .iter()
+            .filter(|(path, _)| *path == name)
+            .collect();
         assert_eq!(found.len(), 1, "{name}");
         found[0].1.parse().expect("a number")
     };
@@ -43,4 +46,10 @@ fn files_stay_in_memory_for_a_whole_job_and_writers_still_have_a_limit() {
     assert!(SCRATCH_SHARE.parse::<u8>().is_ok_and(|share| share < 100));
     // The longest job a host may allow is 6 hours unless its owner says more; a file's age is in hundredths of a second.
     assert!(value("vm/dirty_expire_centisecs") >= 6 * 3600 * 100);
+}
+
+/// A container with a small limit of its own would fill it with files the disk has not taken.
+#[test]
+fn a_docker_job_keeps_the_kernels_own_writeback() {
+    assert_eq!(writeback(true), []);
 }

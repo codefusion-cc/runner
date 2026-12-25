@@ -10,7 +10,7 @@ use cf_guest_proto::{
     Process as Used, StopReason, Summary, Usage, Workload,
 };
 use cf_supervisor::cache::{self as plan, MOUNT};
-use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, WRITEBACK, overlay_options};
+use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, overlay_options, writeback};
 use cf_supervisor::environment::{find_user, groups_of, workload_environment};
 use cf_supervisor::gate::{self, GateConfig};
 use cf_supervisor::memory;
@@ -269,7 +269,7 @@ fn set_soft_limit(group: &str, bytes: Option<u64>) -> std::io::Result<()> {
 }
 
 /// What a job's tools expect of a machine and a container's root cannot set for itself.
-fn settings() {
+fn settings(docker: bool) {
     for (path, value) in [
         ("net/ipv4/ping_group_range", "0 2147483647"),
         ("net/ipv4/ip_unprivileged_port_start", "0"),
@@ -278,7 +278,7 @@ fn settings() {
         ("vm/max_map_count", "262144"),
     ]
     .into_iter()
-    .chain(WRITEBACK)
+    .chain(writeback(docker).iter().copied())
     {
         let _ = fs::write(format!("/proc/sys/{path}"), value);
     }
@@ -478,7 +478,7 @@ pub fn run(
     unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) };
     limits(&job).map_err(|error| ("limits", error))?;
     wait_for_the_disk(job.limits.memory_bytes, job.docker);
-    settings();
+    settings(job.docker);
 
     let passwd = fs::read_to_string(format!("{ROOT}/etc/passwd")).unwrap_or_default();
     let (uid, gid, home) =
