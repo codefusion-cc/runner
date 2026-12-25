@@ -9132,11 +9132,18 @@ async fn a_slow_look_at_github_holds_up_neither_the_news_nor_a_stop() {
         rig.github.count("/actions/runs") > 0
     })
     .await;
+    let pushed = std::time::Instant::now();
     assert!(rig.outbox.push(started("mac-a-j1")));
     until("the start on the console's page while the look hangs", || {
         rig.console.job_event_ids() == ["mac-a-j1/started"]
     })
     .await;
+    // The look is given up after about 15 s: a start that waited for it comes later than this.
+    assert!(
+        pushed.elapsed() < Duration::from_secs(12),
+        "{:?}",
+        pushed.elapsed()
+    );
     let asked = std::time::Instant::now();
     stop.trigger();
     tokio::time::timeout(Duration::from_secs(15), running)

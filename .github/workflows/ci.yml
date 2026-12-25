@@ -275,14 +275,14 @@ jobs:
   machine:
     # Real machines under KVM, which a GitHub-hosted Linux runner has: the Runner built here with its embedded guest
     # (the kernel and the supervisor of this commit), the newest signed image, and
-    # `cargo xtask it --only firewall,disk-io,disk-left,job-cache`. Two machines behind pasta: each reaches github.com and nothing of the
+    # `cargo xtask it --only firewall,disk-io,disk-left,job-cache`, then `disk-slow` and `cache-slow` on a slowed disk. Two machines behind pasta: each reaches github.com and nothing of the
     # host, takes pasta's MTU from its DHCP, and downloads megabytes whole in frames larger than Ethernet's. A third
     # writes 64 MiB to its work disk: the bytes its monitor's `/proc/<pid>/io` counts reach its state, with the host's
     # disk wait. Two more leave files unwritten: they stay off the host's disk, and give the job its memory back when it
     # needs it. The last two fill a job's cache and find it whole on a copy. No KVM fails the job: nothing here may pass by skipping.
     name: Real machines boot and reach the network (x86_64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -338,10 +338,32 @@ jobs:
           export XDG_RUNTIME_DIR
           for _ in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
           systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only firewall,disk-io,disk-left,job-cache
+      - name: The soft limit, set in a real cgroup
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          systemd-run --user --scope -p Delegate=yes --quiet -- \
+            cargo test --locked -p cf-supervisor --bin supervisor -- --ignored --exact linux::job::tests::setting_the_soft_limit_frees_no_memory_itself | tee target/it/soft-limit.txt
+          grep -q '1 passed' target/it/soft-limit.txt
+      # The same machines on a slow disk, as one is that a whole host's jobs write to: this user may write no faster than
+      # this, and each scenario first sees for itself that the disk is slow.
+      - name: The slow-disk scenarios on real machines
+        timeout-minutes: 20
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          mv target/it/report.txt target/it/report-fast.txt
+          for run in disk-slow=20 cache-slow=5; do
+            sudo systemctl set-property --runtime "user-$(id -u).slice" "IOWriteBandwidthMax=$PWD/target ${run#*=}M"
+            CF_IT_SLOW_DISK_MB=${run#*=} systemd-run --user --scope -p Delegate=yes --quiet -- cargo xtask it --only "${run%=*}"
+            cat target/it/report.txt >> target/it/report-fast.txt
+            rm target/it/report.txt
+          done
       - name: What the machines said
         if: always()
         run: |
-          cat target/it/report.txt 2>/dev/null || true
+          # A scenario that failed left its report beside those of the ones before it.
+          cat target/it/report-fast.txt target/it/report.txt 2>/dev/null || true
           for log in target/it/state/logs/*.console.log target/it/work/*.stderr; do
             [ -e "$log" ] || continue
             echo "== $log"

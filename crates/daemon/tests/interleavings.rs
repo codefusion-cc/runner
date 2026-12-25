@@ -367,7 +367,8 @@ proptest! {
             for runner in model.job_started.difference(&model.job_completed) {
                 w.github(EventKind::Completed, runner, "failed");
             }
-            pass(&w.m, 90);
+            // A guest that hangs is waited for as long as its job's cache may take.
+            pass(&w.m, cf_guest_proto::CACHE_END.as_secs() + 90);
             check(&w, &model)?;
             w.sweep();
             pass(&w.m, RESULT_WAIT.as_secs() + 5);

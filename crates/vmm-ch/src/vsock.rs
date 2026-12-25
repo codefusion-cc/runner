@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_closed_connection_is_refused() {
-        let host = monitor(b"", drop);
+        let host = monitor(b"", hold);
         let why = handshake(&host, 1024, HANDSHAKE).unwrap_err();
         assert!(why.contains("closed"), "{why}");
     }

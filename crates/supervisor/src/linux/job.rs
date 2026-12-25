@@ -6,11 +6,11 @@ use super::net::Network;
 use super::sys::{self, context, say};
 use super::{cache as disk_cache, docker};
 use cf_guest_proto::{
-    CacheEnd, CacheFound, GuestEnd, GuestMessage, HostMessage, Job, OomEvent, Pressure, Process as Used,
-    StopReason, Summary, Usage, Workload,
+    CACHE_END, CacheEnd, CacheFound, GuestEnd, GuestMessage, HostMessage, Job, OomEvent, Pressure,
+    Process as Used, StopReason, Summary, Usage, Workload,
 };
 use cf_supervisor::cache::{self as plan, MOUNT};
-use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, WRITEBACK, overlay_options};
+use cf_supervisor::disks::{SCRATCH_OPTIONS, SCRATCH_SHARE, overlay_options, writeback};
 use cf_supervisor::environment::{find_user, groups_of, workload_environment};
 use cf_supervisor::gate::{self, GateConfig};
 use cf_supervisor::memory;
@@ -18,13 +18,14 @@ use cf_supervisor::oom::{self, Kill};
 use cf_supervisor::outcome::{REPORT_BYTES, workload_end};
 use cf_supervisor::processes::{Process, Table, Tree, parse_stat};
 use cf_supervisor::tell::{self, JobFacts};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -208,24 +209,43 @@ fn limits(job: &Job) -> Result<(), String> {
 }
 
 /// Slows the job down, for as long as the machine runs, where the kernel would stop it for files the disk has not taken
-/// yet ([`memory::soft_limit`]).
-fn wait_for_the_disk(limit: u64) {
+/// yet ([`memory::soft_limit`]), and each container of a Docker job's that has a limit of its own.
+fn wait_for_the_disk(limit: u64, docker: bool) {
     std::thread::spawn(move || {
-        let mut set = None;
+        // The groups that have a soft limit of this thread's.
+        let mut set: HashMap<String, u64> = HashMap::new();
         loop {
-            let stat = fs::read_to_string(format!("{CGROUP}/memory.stat")).unwrap_or_default();
-            let wanted = memory::soft_limit(limit, &stat, set.is_some());
-            if wanted != set {
-                let text = wanted.map_or("max".to_string(), |bytes| bytes.to_string());
-                // Without O_NONBLOCK the kernel frees the job's memory within the write, and nothing lifts the limit
-                // while it waits for the disk.
-                let written = fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(format!("{CGROUP}/memory.high"))
-                    .and_then(|mut file| file.write_all(text.as_bytes()));
-                if written.is_ok() {
-                    set = wanted;
+            let mut groups = vec![(CGROUP.to_string(), limit)];
+            if docker {
+                groups.extend(memory::own_limits(&format!("{CGROUP}/docker"), limit));
+            }
+            // A container that is gone, or whose own limit was lifted.
+            set.retain(|group, bytes| {
+                groups.iter().any(|(known, _)| known == group) || {
+                    if high_of(group).is_ok_and(|high| memory::may_set(&high, Some(*bytes))) {
+                        let _ = set_soft_limit(group, None);
+                    }
+                    false
+                }
+            });
+            for (group, limit) in groups {
+                let now = set.get(&group).copied();
+                // Gone, or not read this once: what is known of it stays for the next look.
+                let Ok(high) = high_of(&group) else {
+                    continue;
+                };
+                // One somebody else set (a container's own) is theirs, before ours or after it.
+                if !memory::may_set(&high, now) {
+                    set.remove(&group);
+                    continue;
+                }
+                let stat = fs::read_to_string(format!("{group}/memory.stat")).unwrap_or_default();
+                let wanted = memory::soft_limit(limit, &stat, now.is_some());
+                if wanted != now && set_soft_limit(&group, wanted).is_ok() {
+                    match wanted {
+                        Some(bytes) => _ = set.insert(group, bytes),
+                        None => _ = set.remove(&group),
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -233,8 +253,23 @@ fn wait_for_the_disk(limit: u64) {
     });
 }
 
+fn high_of(group: &str) -> std::io::Result<String> {
+    fs::read_to_string(format!("{group}/memory.high"))
+}
+
+fn set_soft_limit(group: &str, bytes: Option<u64>) -> std::io::Result<()> {
+    let text = bytes.map_or("max".to_string(), |bytes| bytes.to_string());
+    // Without O_NONBLOCK the kernel frees the group's memory within the write, and nothing lifts the limit while it
+    // waits for the disk, nor looks after the other groups.
+    fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("{group}/memory.high"))
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+}
+
 /// What a job's tools expect of a machine and a container's root cannot set for itself.
-fn settings() {
+fn settings(docker: bool) {
     for (path, value) in [
         ("net/ipv4/ping_group_range", "0 2147483647"),
         ("net/ipv4/ip_unprivileged_port_start", "0"),
@@ -243,7 +278,7 @@ fn settings() {
         ("vm/max_map_count", "262144"),
     ]
     .into_iter()
-    .chain(WRITEBACK)
+    .chain(writeback(docker).iter().copied())
     {
         let _ = fs::write(format!("/proc/sys/{path}"), value);
     }
@@ -442,8 +477,8 @@ pub fn run(
     // SAFETY: sethostname reads `len` bytes of the string we own.
     unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) };
     limits(&job).map_err(|error| ("limits", error))?;
-    wait_for_the_disk(job.limits.memory_bytes);
-    settings();
+    wait_for_the_disk(job.limits.memory_bytes, job.docker);
+    settings(job.docker);
 
     let passwd = fs::read_to_string(format!("{ROOT}/etc/passwd")).unwrap_or_default();
     let (uid, gid, home) =
@@ -632,7 +667,9 @@ pub fn run(
         clean: watch.stop.is_none()
             && daemon.is_none_or(|(_, stopped)| stopped)
             && job_gone(Duration::from_secs(5))
-            && disk_cache::let_go(held, uid, gid),
+            && while_heard(host, events, summary_usage, move || {
+                disk_cache::let_go(held, uid, gid)
+            }),
     });
 
     let mut report = String::new();
@@ -650,6 +687,42 @@ pub fn run(
         wall_ms: watch.started.elapsed().as_millis() as u64,
         cache,
     })
+}
+
+/// Does the last of a job's work on its cache while the host hears from the guest: a slow disk takes minutes for what
+/// the job left unwritten, and a guest that is silent for one is lost to its host, with the result of a job that ended
+/// well. Says what `work` said, or no when it took longer than [`CACHE_END`] or the host stopped the job.
+fn while_heard(
+    host: &Host,
+    events: &Receiver<Event>,
+    usage: Usage,
+    work: impl FnOnce() -> bool + Send + 'static,
+) -> bool {
+    let (done, ended) = channel();
+    let began = Instant::now();
+    std::thread::spawn(move || done.send(work()));
+    loop {
+        match ended.recv_timeout(HEARTBEAT) {
+            Ok(clean) => return clean,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        host.send(&GuestMessage::Heartbeat(usage));
+        if began.elapsed() >= CACHE_END {
+            say(&format!(
+                "the cache was not written out within {} s: it is not kept",
+                CACHE_END.as_secs()
+            ));
+            return false;
+        }
+        for event in events.try_iter() {
+            match event {
+                Event::Host(message) if matches!(*message, HostMessage::Stop(_)) => return false,
+                Event::HostGone => sys::power_off(),
+                Event::Host(_) | Event::Ended(_) => {}
+            }
+        }
+    }
 }
 
 /// Starts the launcher: its id, and where it reports how the container ended.
@@ -951,5 +1024,67 @@ impl<'a> Watch<'a> {
             self.host.send(&GuestMessage::Oom(event.clone()));
             self.oom = Some(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(group: &str) -> u64 {
+        let text = fs::read_to_string(format!("{group}/memory.current")).unwrap();
+        text.trim().parse().unwrap()
+    }
+
+    /// A soft limit far below what the group holds is set at once and frees nothing itself: the write returns with the
+    /// group's files still in memory, so the thread that sets it is never kept waiting for the disk.
+    #[test]
+    #[ignore = "needs a cgroup delegated to this user: systemd-run --user --scope -p Delegate=yes"]
+    fn setting_the_soft_limit_frees_no_memory_itself() {
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let base = format!("/sys/fs/cgroup{}", own.trim().strip_prefix("0::").unwrap());
+        // A group gives its controllers on only while no process is in it.
+        let aside = format!("{base}/aside");
+        fs::create_dir(&aside).unwrap();
+        for pid in fs::read_to_string(format!("{base}/cgroup.procs"))
+            .unwrap()
+            .lines()
+        {
+            fs::write(format!("{aside}/cgroup.procs"), pid).unwrap();
+        }
+        fs::write(format!("{base}/cgroup.subtree_control"), "+memory").unwrap();
+        let group = format!("{base}/soft-limit");
+        fs::create_dir(&group).unwrap();
+
+        // On the disk the tests were built on: a temporary folder may be in memory, whose files stay whatever happens.
+        let file = std::env::current_exe().unwrap().with_extension("soft-limit");
+        let filled = Command::new("sh")
+            .args([
+                "-c",
+                "echo $$ > \"$1/cgroup.procs\" && dd if=/dev/zero of=\"$2\" bs=1M count=200 conv=fsync",
+                "sh",
+            ])
+            .arg(&group)
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(filled.success());
+        let before = held(&group);
+        let set = set_soft_limit(&group, Some(20 << 20));
+        let after = held(&group);
+        let high = fs::read_to_string(format!("{group}/memory.high")).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&group).unwrap();
+
+        set.unwrap();
+        assert_eq!(high.trim(), (20 << 20).to_string());
+        assert!(
+            before > 150 << 20,
+            "the group held only {before} bytes, too few to prove anything"
+        );
+        assert!(
+            after > 150 << 20,
+            "the write freed the group's files: {before} bytes before, {after} after"
+        );
     }
 }

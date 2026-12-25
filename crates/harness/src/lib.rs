@@ -245,7 +245,11 @@ pub fn labels(names: &[&str]) -> Vec<String> {
     names.iter().map(|s| s.to_string()).collect()
 }
 
-/// Waits (in real time) until `condition` holds, for at most eight seconds.
+/// How long a wait lasts before it is given up. Only a failing test takes this long: one that needs 2.5 s alone needed
+/// more than 8 on a busy CI machine.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Waits (in real time) until `condition` holds, for at most [`PATIENCE`].
 pub async fn until(what: &str, condition: impl Fn() -> bool) {
     let held = until_empty(|| if condition() { vec![] } else { vec![()] }).await;
     assert!(held.is_empty(), "gave up waiting for {what}");
@@ -254,7 +258,7 @@ pub async fn until(what: &str, condition: impl Fn() -> bool) {
 /// Waits as [`until`] does until `left` is empty, and says what is still left then: a caller's failure can name it
 /// rather than only what it waited for.
 pub async fn until_empty<T>(left: impl Fn() -> Vec<T>) -> Vec<T> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let deadline = std::time::Instant::now() + PATIENCE;
     loop {
         let now = left();
         if now.is_empty() || std::time::Instant::now() >= deadline {

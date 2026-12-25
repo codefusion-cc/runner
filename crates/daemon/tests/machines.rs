@@ -314,6 +314,9 @@ async fn a_machine_put_away_after_its_job_was_over_does_not_change_how_the_job_e
     let mut w = World::new(1);
     let runner = w.running().await;
     w.github(EventKind::Completed, &runner, "succeeded");
+    // Its guest may still write the job's cache out, for as long as it gives that.
+    pass(&w.m, cf_guest_proto::CACHE_END.as_secs() + 10);
+    assert_eq!(w.parts.vms.stopped(), [], "the cache's time is not over");
     // The Actions runner does not exit by itself: the daemon stops the machine when the time to finish is over.
     pass(&w.m, 200);
     assert_eq!(
@@ -787,8 +790,11 @@ async fn a_job_over_before_its_machine_was_retired_is_reported_as_finished() {
     w.retire(&runner);
     w.registered.remove(&runner);
     w.sweep();
-    // The guest finishes (two minutes at most), and the wait for GitHub's word of the job is over.
-    pass(&w.m, 120 + RESULT_WAIT.as_secs() + 60);
+    // The guest finishes (its cache's time and two minutes at most), and the wait for GitHub's word of the job is over.
+    pass(
+        &w.m,
+        cf_guest_proto::CACHE_END.as_secs() + 120 + RESULT_WAIT.as_secs() + 60,
+    );
     w.assert_nothing_left();
     assert_eq!(w.ends(), [(runner, EndKind::Finished)]);
 }

@@ -89,7 +89,8 @@ impl MachineConfig {
                 // The vm-host answers every look; one that is silent this long hangs.
                 heartbeat: Millis::secs(60),
                 job: millis(vm.longest_life() + Duration::from_secs(60)),
-                finish: millis(vm.done + vm.kill + Duration::from_secs(10)),
+                // GitHub says a job completed before its guest has written its cache out.
+                finish: millis(cf_guest_proto::CACHE_END + vm.done + vm.kill + Duration::from_secs(10)),
                 grace: millis(vm.deadline_grace),
                 stop: millis(vm.stop_slack + vm.kill + Duration::from_secs(5)),
                 kill_again: Millis::secs(10),
