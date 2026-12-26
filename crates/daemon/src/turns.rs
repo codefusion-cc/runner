@@ -1,4 +1,4 @@
-//! Which jobs go first when several wait for room: jobs of the main branch and deploys.
+//! Which jobs go first when several wait for room: jobs of the main branch, of the merges tested for it, and deploys.
 //!
 //! What a job message says about its job before it runs is all there is to go by: its repository, its name, its
 //! workflow file at its ref (`jobWorkflowRef`, `owner/repo/.github/workflows/ci.yml@refs/heads/main`), its run and
@@ -12,13 +12,21 @@ use cf_scaleset::JobBase;
 /// Words in a job's or a workflow file's name that make it a deploy.
 const DEPLOY_WORDS: [&str; 3] = ["deploy", "wdrożeni", "wdrozeni"];
 
+/// Where merges are tested before they become the main branch: the console's merge line and GitHub's merge queue. One
+/// such run holds up every pull request in it and behind it.
+const MERGES: [&str; 2] = [
+    "refs/heads/automerge/batch/",
+    "refs/heads/gh-readonly-queue/main/",
+];
+
 /// Events of a run that, when its ref is not known, count as the main branch's: what a merge or a person starts.
 const MAIN_EVENTS: [&str; 4] = ["push", "workflow_dispatch", "release", "deployment"];
 
-/// The job's place in the line of jobs that wait: urgent when it deploys or runs for the main branch.
+/// The job's place in the line of jobs that wait: urgent when it deploys, runs for the main branch or tests a merge
+/// for it.
 pub fn turn_of(job: &JobBase) -> Turn {
     Turn {
-        urgent: deploys(job) || on_main(job),
+        urgent: deploys(job) || for_main(job),
         repo: job.repository(),
         refusable: false,
         first: false,
@@ -37,11 +45,13 @@ fn deploys(job: &JobBase) -> bool {
     })
 }
 
-/// Whether the job runs for the main branch: by its workflow's ref, or by the run's event when the ref is not the
-/// repository's own or not given.
-fn on_main(job: &JobBase) -> bool {
+/// Whether the job runs for the main branch or for a merge into it: by its workflow's ref, or by the run's event when
+/// the ref is not the repository's own or not given.
+fn for_main(job: &JobBase) -> bool {
     match own_ref(job) {
-        Some(git_ref) => git_ref == "refs/heads/main",
+        Some(git_ref) => {
+            git_ref == "refs/heads/main" || MERGES.iter().any(|merges| git_ref.starts_with(merges))
+        }
         None => MAIN_EVENTS.contains(&job.event_name.as_str()),
     }
 }
@@ -95,6 +105,36 @@ mod tests {
         let upper = job("ACME/Shop/.github/workflows/ci.yml@refs/heads/main", "c", "");
         assert!(turn_of(&upper).urgent, "GitHub's names ignore case");
         assert_eq!(turn_of(&main).repo, "acme/shop");
+    }
+
+    #[test]
+    fn a_merge_tested_for_main_goes_with_main() {
+        for git_ref in [
+            "refs/heads/automerge/batch/171",
+            "refs/heads/gh-readonly-queue/main/pr-12-0a1b",
+        ] {
+            let merge = job(&format!("{CI}@{git_ref}"), "check (4)", "push");
+            assert!(turn_of(&merge).urgent, "{git_ref}");
+        }
+        for git_ref in [
+            "refs/pull/12/merge",
+            "refs/heads/automerge/batches/171",
+            "refs/heads/fix/automerge/batch/171",
+            "refs/heads/gh-readonly-queue/release/pr-12-0a1b",
+            "refs/tags/automerge/batch/171",
+        ] {
+            let other = job(&format!("{CI}@{git_ref}"), "check (4)", "push");
+            assert!(!turn_of(&other).urgent, "{git_ref}");
+        }
+        let called = job(
+            "acme/shared/.github/workflows/check.yml@refs/heads/automerge/batch/171",
+            "check",
+            "pull_request",
+        );
+        assert!(
+            !turn_of(&called).urgent,
+            "another repository's merge says nothing of this one"
+        );
     }
 
     #[test]
