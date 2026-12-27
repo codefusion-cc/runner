@@ -11,7 +11,7 @@ use std::time::Duration;
 use cf_budget::{GIB, Size};
 use cf_daemon::OFFER_STANDS;
 use cf_daemon::testing::pass;
-use cf_daemon::{Claim, SetKey, Slots, Ticket};
+use cf_daemon::{Claim, Hosts, SetKey, Slots, Ticket};
 use proptest::prelude::*;
 use support::world::{REPO, SIZE, World};
 
@@ -526,4 +526,337 @@ fn room_offered_by_no_poll_that_reached_github_does_not_use_up_the_turn() {
         1,
         "GitHub saw one poll offer the room: the second is the set's too, or GitHub never assigns it"
     );
+}
+
+/// Two simulated hours on a host with room for one machine at a time, and what comes in them. Every scale set of
+/// `sizes` has jobs queued all along and polls every 5 seconds, in this order and the other way round in turn. GitHub
+/// hands a set a job once its last two polls both offered room, unless it holds the set's jobs (`held`); a job runs a
+/// minute. `each_round` is called before the polls of each round with its second. How many jobs of each set started,
+/// and the longest time between two starts.
+fn two_hours_of(sizes: &[Size], held: &[usize], each_round: impl Fn(&World, u64)) -> (Vec<usize>, u64) {
+    let mut w = one_free();
+    w.m.set_demand((0..sizes.len()).map(|i| (set(i), true)).collect());
+    let mut polls = vec![(0, 0); sizes.len()];
+    let mut starts = vec![0; sizes.len()];
+    let mut running: Option<(u64, Ticket)> = None;
+    let (mut last, mut longest) = (0, 0);
+    for round in 0..7200 / 5 {
+        let at = round * 5;
+        if let Some((_, ticket)) = running.take_if(|(end, _)| *end <= at) {
+            w.m.release(ticket);
+        }
+        each_round(&w, at);
+        let mut order: Vec<usize> = (0..sizes.len()).collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for i in order {
+            polls[i] = (w.m.offer_room(&set(i), sizes[i], None, Reach::Pool), polls[i].0);
+        }
+        let handed = (0..sizes.len()).find(|i| !held.contains(i) && polls[*i].0.min(polls[*i].1) > 0);
+        if let Some(i) = handed {
+            let Claim::Start(ticket) = w.m.claim(sizes[i], None) else {
+                panic!("a poll offered room for it");
+            };
+            let runner = w.name();
+            w.m.registering(&runner, &set(i).0, set(i).1);
+            running = Some((at + 60, ticket));
+            polls[i] = (0, 0);
+            starts[i] += 1;
+            longest = longest.max(at - last);
+            last = at;
+        }
+        pass(&w.m, 5);
+    }
+    (starts, longest.max(7200 - last))
+}
+
+/// GitHub may hold a queued deploy back from a set that offers it room, for hours. The host's room then goes to the
+/// others after two minutes, for ten: also with three such sets, which share the two minutes.
+#[test]
+fn a_deploy_github_holds_back_leaves_the_room_to_the_others_after_two_minutes() {
+    for deploys in [1, 3] {
+        let mut sizes = vec![Size::Deploy2; deploys];
+        sizes.push(SIZE);
+        let held: Vec<usize> = (0..deploys).collect();
+        let (starts, longest) = two_hours_of(&sizes, &held, |_, _| {});
+        println!("{deploys} held: {starts:?}, {longest} s");
+        assert!(starts[deploys] >= 85, "{deploys} held: {starts:?}");
+        assert!(longest <= 60 + 120 + 15, "{deploys} held: {longest} s");
+    }
+}
+
+/// Held deploys whose queues change every minute share the room with the others at worst: an ordinary set has it for
+/// half the time.
+#[test]
+fn held_deploys_queued_anew_every_minute_leave_the_others_half_the_time() {
+    let sizes = [Size::Deploy2, Size::Deploy2, Size::Deploy2, SIZE];
+    let (starts, longest) = two_hours_of(&sizes, &[0, 1, 2], |w, at| {
+        if at % 60 == 0 {
+            let newest = i64::try_from(at).expect("seconds");
+            let queues = (0..4).map(|i| (set(i), Some((if i == 3 { 0 } else { newest }, 0))));
+            w.m.set_queues(queues.collect());
+        }
+    });
+    println!("{starts:?}, {longest} s");
+    assert!(
+        starts[3] >= 45 && longest <= 60 + 120 + 15,
+        "{starts:?}, {longest} s"
+    );
+}
+
+/// Deploys that do come stay first, all of them, beside a held set too.
+#[test]
+fn deploys_that_come_go_first_all_along_beside_a_held_one() {
+    let (starts, longest) = two_hours_of(&[Size::Deploy2, Size::Deploy2, SIZE], &[1], |_, _| {});
+    println!("{starts:?}, {longest} s");
+    assert!(starts[0] >= 100 && starts[2] == 0, "{starts:?}");
+}
+
+/// A held deploy set goes first again once a newer job is queued for it, and its poll asks again for that; a queue read
+/// again as it was changes nothing.
+#[test]
+fn a_newer_deploy_or_merge_job_queued_lets_its_set_go_first_again() {
+    for size in [Size::Deploy2, Size::Merge2] {
+        let (deploy, other) = (set(0), set(1));
+        let w = one_free();
+        let queues = |newest: i64| {
+            w.m.set_queues(BTreeMap::from([
+                (deploy.clone(), Some((newest, 1))),
+                (other.clone(), Some((1, 1))),
+            ]));
+        };
+        let polls = || {
+            let first = w.m.offer_room(&deploy, size, None, Reach::Pool);
+            (first, w.m.offer_room(&other, SIZE, None, Reach::Pool))
+        };
+        queues(1);
+        for at in 0..24 {
+            assert_eq!(polls(), (1, 0), "{} s", at * 5);
+            pass(&w.m, 5);
+        }
+        assert_eq!(w.m.offer_room(&other, SIZE, None, Reach::Pool), 1, "120 s");
+        assert_eq!(polls(), (0, 1));
+        pass(&w.m, 125);
+        let rung = w.nudges();
+        queues(1);
+        assert_eq!(polls(), (0, 1), "the same jobs");
+        assert_eq!(w.nudges(), rung);
+        queues(2);
+        assert_eq!(w.nudges(), rung + 1, "the polls ask again");
+        assert_eq!(polls(), (1, 0), "a newer one");
+    }
+}
+
+/// The seconds after a deploy or a merge set's listener withdrew its poll are none of its two minutes.
+#[test]
+fn a_withdrawn_deploy_or_merge_poll_uses_up_none_of_its_two_minutes() {
+    for size in [Size::Deploy2, Size::Merge2] {
+        let (deploy, other) = (set(0), set(1));
+        let w = one_free();
+        w.m.set_demand(BTreeMap::from([(deploy.clone(), true), (other.clone(), true)]));
+        for round in 0..10 {
+            assert_eq!(
+                w.m.offer_room(&deploy, size, None, Reach::Pool),
+                1,
+                "round {round}"
+            );
+            assert_eq!(
+                w.m.offer_room(&other, SIZE, None, Reach::Pool),
+                0,
+                "round {round}"
+            );
+            pass(&w.m, 5);
+            w.m.withdraw_offer(&deploy);
+            pass(&w.m, 95);
+        }
+    }
+}
+
+/// A deploy set whose jobs go first too (`[cf-deploy, cf-gate]`) takes no other set's room: held or not, the others
+/// offer all there is.
+#[test]
+fn a_held_deploy_set_put_first_takes_no_room_from_the_others() {
+    let w = one_free();
+    let first = cf_daemon::first::First::new(w.m.clone());
+    w.m.set_demand(BTreeMap::from([(set(0), true), (set(1), true)]));
+    for poll in 0..100 {
+        assert_eq!(
+            first.offer_room(&set(0), Size::Deploy2, None, Reach::Pool),
+            1,
+            "poll {poll}"
+        );
+        assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Pool), 1, "poll {poll}");
+        pass(&w.m, 5);
+    }
+}
+
+/// A held deploy set that goes before nobody still offers the room no other set wants, so GitHub can hand its deploy
+/// over at any look.
+#[test]
+fn a_held_deploy_set_alone_offers_the_room_all_along() {
+    let w = one_free();
+    w.m.set_demand(BTreeMap::from([(set(0), true), (set(1), false)]));
+    for poll in 0..200 {
+        assert_eq!(
+            w.m.offer_room(&set(0), Size::Deploy2, None, Reach::Pool),
+            1,
+            "poll {poll}"
+        );
+        pass(&w.m, 5);
+    }
+}
+
+/// A merge set's capacity is offered before every ordinary set's and after a deploy set's, once a job is known queued.
+#[test]
+fn a_merge_sets_poll_goes_before_ordinary_polls_and_after_a_deploys() {
+    let (ordinary, merge, deploy) = (set(0), set(1), set(2));
+    let w = one_free();
+    assert_eq!(w.m.offer_room(&ordinary, SIZE, None, Reach::Pool), 1);
+    // Its queue unread, or empty: it takes its turn, and an ordinary set keeps the room.
+    assert_eq!(w.m.offer_room(&merge, Size::Merge2, None, Reach::Pool), 0);
+    w.m.set_demand(BTreeMap::from([(merge.clone(), false)]));
+    assert_eq!(w.m.offer_room(&merge, Size::Merge2, None, Reach::Pool), 0);
+    assert_eq!(w.m.offer_room(&ordinary, SIZE, None, Reach::Pool), 1);
+
+    let rung = w.nudges();
+    w.m.set_demand(BTreeMap::from([(merge.clone(), true), (ordinary.clone(), true)]));
+    assert_eq!(w.nudges(), rung + 1, "its poll asks again");
+    for poll in 0..4 {
+        assert_eq!(
+            w.m.offer_room(&merge, Size::Merge2, None, Reach::Pool),
+            1,
+            "poll {poll}"
+        );
+        assert_eq!(
+            w.m.offer_room(&ordinary, SIZE, None, Reach::Pool),
+            0,
+            "poll {poll}"
+        );
+    }
+
+    // A deploy queued beside it goes first, and the merge set gives way.
+    w.m.set_demand(BTreeMap::from([
+        (merge.clone(), true),
+        (deploy.clone(), true),
+        (ordinary.clone(), true),
+    ]));
+    assert_eq!(w.m.offer_room(&deploy, Size::Deploy2, None, Reach::Pool), 1);
+    assert_eq!(w.m.offer_room(&merge, Size::Merge2, None, Reach::Pool), 0);
+    assert_eq!(w.m.offer_room(&ordinary, SIZE, None, Reach::Pool), 0);
+    assert_eq!(w.m.offer_room(&deploy, Size::Deploy2, None, Reach::Pool), 1);
+    // The deploy handed out, the merge set is next.
+    w.m.withdraw_offer(&deploy);
+    w.m.set_demand(BTreeMap::from([(merge.clone(), true), (ordinary.clone(), true)]));
+    assert_eq!(w.m.offer_room(&merge, Size::Merge2, None, Reach::Pool), 1);
+    assert_eq!(w.m.offer_room(&ordinary, SIZE, None, Reach::Pool), 0);
+}
+
+/// GitHub holds a merge job back for good: ordinary jobs work on as beside a held deploy, and deploys that come lose
+/// nothing by it.
+#[test]
+fn a_held_merge_set_gives_way_to_ordinary_jobs_and_costs_deploys_nothing() {
+    let (starts, longest) = two_hours_of(&[Size::Merge2, SIZE], &[0], |_, _| {});
+    println!("held merge, ordinary: {starts:?}, longest without a start {longest} s");
+    assert_eq!(starts[0], 0);
+    assert!(starts[1] >= 90 && longest <= 190, "{starts:?} {longest}");
+    let (alone, _) = two_hours_of(&[Size::Deploy2, SIZE], &[], |_, _| {});
+    let (beside, _) = two_hours_of(&[Size::Deploy2, SIZE, Size::Merge2], &[2], |_, _| {});
+    println!("deploys, ordinary: {alone:?}, beside a held merge {beside:?}");
+    assert_eq!(beside[..2], alone);
+}
+
+/// One lane: a held deploy and held merge sets take the two minutes together, not one after the other.
+#[test]
+fn a_held_deploy_and_held_merge_sets_share_the_two_minutes() {
+    let sizes = [Size::Deploy2, Size::Merge2, Size::Merge2, SIZE];
+    let (starts, longest) = two_hours_of(&sizes, &[0, 1, 2], |_, _| {});
+    println!("three held, ordinary: {starts:?}, longest without a start {longest} s");
+    assert!(starts[3] >= 90 && longest <= 190, "{starts:?} {longest}");
+}
+
+/// Merge jobs that keep coming have the room for as long as they do, but for the deploys, which go first.
+#[test]
+fn merge_jobs_that_come_go_first_all_along_behind_deploys() {
+    let (starts, _) = two_hours_of(&[SIZE, Size::Merge2], &[], |_, _| {});
+    assert!(starts[0] == 0 && starts[1] > 100, "{starts:?}");
+    let (starts, _) = two_hours_of(&[Size::Merge2, Size::Deploy2], &[], |_, _| {});
+    assert!(starts[0] == 0 && starts[1] > 100, "{starts:?}");
+}
+
+/// While the merge sets give way, a deploy just queued goes first at once.
+#[test]
+fn a_deploy_queued_while_a_held_merge_set_gives_way_goes_first() {
+    let (merge, other, deploy) = (set(0), set(1), set(2));
+    let w = one_free();
+    let demand = |deploys: bool| {
+        w.m.set_demand(BTreeMap::from([
+            (merge.clone(), true),
+            (other.clone(), true),
+            (deploy.clone(), deploys),
+        ]));
+    };
+    demand(false);
+    for at in 0..24 {
+        assert_eq!(w.m.offer_room(&merge, Size::Merge2, None, Reach::Pool), 1, "{at}");
+        assert_eq!(w.m.offer_room(&other, SIZE, None, Reach::Pool), 0, "{at}");
+        pass(&w.m, 5);
+    }
+    assert_eq!(w.m.offer_room(&other, SIZE, None, Reach::Pool), 1, "120 s");
+    assert_eq!(w.m.offer_room(&merge, Size::Merge2, None, Reach::Pool), 0);
+    demand(true);
+    assert_eq!(w.m.offer_room(&deploy, Size::Deploy2, None, Reach::Pool), 1);
+    assert_eq!(w.m.offer_room(&other, SIZE, None, Reach::Pool), 0);
+}
+
+/// A merge set served anew as an ordinary one, its repository made public, goes before nobody.
+#[test]
+fn a_merge_set_that_became_ordinary_goes_first_no_more() {
+    let w = one_free();
+    w.m.set_demand(BTreeMap::from([(set(0), true), (set(1), true)]));
+    assert_eq!(w.m.offer_room(&set(0), Size::Merge2, None, Reach::Pool), 1);
+    w.m.withdraw_offer(&set(0));
+    assert_eq!(w.m.offer_room(&set(1), SIZE, None, Reach::Pool), 1);
+    assert_eq!(w.m.offer_room(&set(0), Size::G2, None, Reach::Pool), 0);
+    assert_eq!(
+        w.m.offer_room(&set(1), SIZE, None, Reach::Pool),
+        1,
+        "it keeps its room"
+    );
+}
+
+/// Three deploys 20 minutes apart are each offered here for 35 seconds and go to another host. The fourth, which stays
+/// queued, has its two minutes whole.
+#[test]
+fn deploys_other_hosts_took_leave_a_later_one_its_two_minutes() {
+    let (deploy, other) = (set(0), set(1));
+    let w = one_free();
+    let queues = |newest: Option<i64>| {
+        w.m.set_queues(BTreeMap::from([
+            (deploy.clone(), newest.map(|at| (at, 1))),
+            (other.clone(), Some((1, 1))),
+        ]));
+    };
+    let polls = || {
+        let first = w.m.offer_room(&deploy, Size::Deploy2, None, Reach::Pool);
+        (first, w.m.offer_room(&other, SIZE, None, Reach::Pool))
+    };
+    for k in 1..=3 {
+        queues(Some(k));
+        for _ in 0..7 {
+            assert_eq!(polls(), (1, 0), "deploy {k}");
+            pass(&w.m, 5);
+        }
+        queues(None);
+        for _ in 0..233 {
+            polls();
+            pass(&w.m, 5);
+        }
+    }
+    queues(Some(4));
+    for at in 0..24 {
+        assert_eq!(polls(), (1, 0), "{} s", at * 5);
+        pass(&w.m, 5);
+    }
+    assert_eq!(w.m.offer_room(&other, SIZE, None, Reach::Pool), 1, "120 s");
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use crate::expression::{evaluate, is_pool_expression};
+use crate::expression::{evaluate, evaluate_each, is_conditional_expression, is_pool_expression};
 use crate::size::is_size_label;
 
 /// The label these Actions runners serve for a job that takes its Actions runner from a repository variable (`runs-on:
@@ -43,6 +43,9 @@ pub const MAX_FILE_BYTES: usize = 512 * 1024;
 
 /// The most labels one set may name. A `runs-on` names a handful; a stranger's pull request could name thousands.
 pub const MAX_SET_LABELS: usize = 16;
+
+/// The most sets one `runs-on` may come to.
+const MAX_SETS: usize = 64;
 
 /// The longest label of a set that is served.
 pub const MAX_LABEL_BYTES: usize = 64;
@@ -187,11 +190,14 @@ pub fn self_hosted(files: &BTreeMap<String, Vec<u8>>) -> Vec<LabelSet> {
 /// An expression over `vars.` alone (string literals and functions aside) is a job the console's pool may point at
 /// these Actions runners. It is evaluated with `vars` when it can be (`||` chains of variables and literals); a value
 /// that names a label of these Actions runners stands for that label, any other value, or an expression that cannot be
-/// evaluated, for [`POOL_LABEL`]. One that reads anything else (a matrix value, an input) cannot be known ahead of a
-/// run and is not served. A call to a reusable workflow counts by its `with: runs-on` input, the Actions runner it
-/// passes on. Files that are not valid YAML, or are over 512 KiB, are skipped, since GitHub runs none of their jobs
-/// either; a job of a shape that cannot be read is skipped alone. The result is sorted by key and does not depend on
-/// the order of files.
+/// evaluated, for [`POOL_LABEL`]. One that also asks about its run (`github.ref == …`, `needs.scope.outputs.merge ==
+/// …`) asks for every set it may come to, so that the set of a merge batch's jobs stands before the first batch comes.
+/// A label that is itself a value of the run (a matrix value, an input) cannot be known ahead of it and is not served.
+/// Nor is one whose expression compares by order (`github.run_attempt > 1`) or reads each of a list (`labels.*.name`):
+/// its set is made once a job of it is queued.
+/// A call to a reusable workflow counts by its `with: runs-on` input, the Actions runner it passes on. Files that are
+/// not valid YAML, or are over 512 KiB, are skipped, since GitHub runs none of their jobs either; a job of a shape
+/// that cannot be read is skipped alone. The result is sorted by key and does not depend on the order of files.
 pub fn self_hosted_with(files: &BTreeMap<String, Vec<u8>>, vars: &BTreeMap<String, String>) -> Vec<LabelSet> {
     let mut seen = BTreeSet::new();
     for content in files.values() {
@@ -205,8 +211,8 @@ pub fn self_hosted_with(files: &BTreeMap<String, Vec<u8>>, vars: &BTreeMap<Strin
             continue;
         };
         for job in jobs.values() {
-            if let Some(set) = job.get("runs-on").and_then(|node| label_set(node, vars)) {
-                seen.insert(set);
+            if let Some(node) = job.get("runs-on") {
+                seen.extend(label_sets(node, vars));
             }
             // The reusable workflow runs in this repository, on the Actions runner its input names.
             let uses = job
@@ -218,10 +224,9 @@ pub fn self_hosted_with(files: &BTreeMap<String, Vec<u8>>, vars: &BTreeMap<Strin
                 .and_then(|w| w.get("runs-on"))
                 .and_then(Node::as_str);
             if let (true, Some(input)) = (uses, input)
-                && is_pool_expression(input)
-                && let Some(set) = LabelSet::served(resolve(input, vars))
+                && (is_pool_expression(input) || is_conditional_expression(input))
             {
-                seen.insert(set);
+                seen.extend(served_each([Some(input.to_string())], vars));
             }
         }
     }
@@ -362,32 +367,127 @@ impl<'de> Visitor<'de> for NodeVisitor {
     }
 }
 
-fn label_set(node: &Node, vars: &BTreeMap<String, String>) -> Option<LabelSet> {
-    let labels: Vec<String> = match node {
-        Node::Sequence(items) => items.iter().map(Node::text).collect::<Option<_>>()?,
-        Node::Mapping(map) => {
-            // `runs-on: {group: …, labels: …}`: an Actions runner group is an organization feature these Actions
-            // runners are not in.
-            if map.contains_key("group") {
-                return None;
-            }
-            return label_set(map.get("labels")?, vars);
-        }
-        other => vec![other.text()?],
-    };
+/// The label sets a `runs-on` may ask for: one, or several when an expression in it asks about its run.
+fn label_sets(node: &Node, vars: &BTreeMap<String, String>) -> Vec<LabelSet> {
+    match node {
+        Node::Sequence(items) => served_each(items.iter().map(Node::text), vars),
+        // `runs-on: {group: …, labels: …}`: an Actions runner group is an organization feature these Actions
+        // runners are not in.
+        Node::Mapping(map) => match map.get("labels") {
+            Some(labels) if !map.contains_key("group") => label_sets(labels, vars),
+            _ => Vec::new(),
+        },
+        other => served_each([other.text()], vars),
+    }
+}
 
-    let mut set = Vec::with_capacity(labels.len());
+/// The sets served for these labels of one `runs-on`, its expressions read, whatever its run answers; none when one of
+/// them is no text. A list anybody can write in a pull request may be as long as its file, so no label is read after
+/// every set passed [`MAX_SET_LABELS`], which none is served with, nor after more than that many expressions that ask
+/// about the run; and no more than [`MAX_SETS`] sets are kept.
+fn served_each(
+    labels: impl IntoIterator<Item = Option<String>>,
+    vars: &BTreeMap<String, String>,
+) -> Vec<LabelSet> {
+    let mut sets: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
+    let mut asks = 0;
     for label in labels {
-        if is_pool_expression(&label) {
-            set.extend(resolve(&label, vars));
+        let Some(label) = label else {
+            return Vec::new();
+        };
+        let mut each = if is_pool_expression(&label) {
+            vec![resolve(&label, vars)]
+        } else if is_conditional_expression(&label) {
+            asks += 1;
+            if asks > MAX_SET_LABELS {
+                return Vec::new();
+            }
+            evaluate_each(&label, vars)
         } else {
-            set.push(label);
+            vec![vec![label]]
+        };
+        for more in &mut each {
+            for label in more {
+                *label = label.trim().to_lowercase();
+            }
+        }
+        each.sort_unstable();
+        each.dedup();
+        if sets.len() * each.len() > MAX_SETS {
+            return Vec::new();
+        }
+        if let [more] = each.as_slice() {
+            // As it is for nearly every label: the sets grow where they are.
+            for set in &mut sets {
+                set.extend(more.iter().cloned());
+            }
+        } else {
+            sets = sets
+                .iter()
+                .flat_map(|set| each.iter().map(|more| set.iter().chain(more).cloned().collect()))
+                .collect();
+        }
+        sets.retain(|set| set.len() <= MAX_SET_LABELS);
+        if sets.is_empty() {
+            return Vec::new();
         }
     }
-    LabelSet::served(set)
+    sets.into_iter().filter_map(LabelSet::served).collect()
 }
 
 /// Whether a (lowercase) label is one these Actions runners serve: [`POOL_LABEL`], [`DOCKER_LABEL`] or a size.
 fn is_ours(label: &str) -> bool {
     label == POOL_LABEL || label == DOCKER_LABEL || is_size_label(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many labels of a `runs-on` are read before its sets are known, and the sets.
+    fn read(labels: impl IntoIterator<Item = String>) -> (usize, Vec<LabelSet>) {
+        let mut count = 0;
+        let labels = labels.into_iter().map(|label| {
+            count += 1;
+            Some(label)
+        });
+        let sets = served_each(labels, &BTreeMap::new());
+        (count, sets)
+    }
+
+    #[test]
+    fn a_label_list_is_read_no_further_than_a_set_may_be_long() {
+        let plain = || (0..100_000).map(|k| format!("label-{k}"));
+        assert_eq!(read(plain()), (MAX_SET_LABELS + 1, Vec::new()));
+        // Six labels that ask about the run make 64 sets, each with one label of its own for each.
+        let ask = |k: usize| format!("${{{{ github.ref == 'refs/heads/main' && 'a{k}' || 'b{k}' }}}}");
+        let (count, sets) = read((0..6).map(ask).chain(plain()));
+        assert_eq!((count, sets), (MAX_SET_LABELS + 1, Vec::new()));
+        // Of sets short enough to serve, 64 are kept and 128 are not.
+        let host = |k: usize| format!("${{{{ github.ref == 'refs/heads/main' && 'cf-a{k}' || 'cf-b{k}' }}}}");
+        let hosts = |asks: usize| std::iter::once("cf-2g".to_string()).chain((0..asks).map(host));
+        assert_eq!(read(hosts(6)).1.len(), MAX_SETS);
+        assert_eq!(read(hosts(7)), (8, Vec::new()));
+        // One that asks and always comes to the same makes no set longer: these are counted by themselves.
+        let same = |_| "${{ github.ref == 'refs/heads/main' && 'cf-2g' || 'cf-2g' }}".to_string();
+        assert_eq!(read((0..100_000).map(same)), (MAX_SET_LABELS + 1, Vec::new()));
+        // One label written in many ways is one.
+        let written = (0..100_usize).map(|k| {
+            let bits = "self-hosted".chars().enumerate();
+            let cased: String = bits
+                .map(|(at, c)| {
+                    if k >> at & 1 == 1 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            format!("{}{cased}", " ".repeat(k))
+        });
+        assert_eq!(read(written).1.len(), 1);
+        // At the limit, every label counts.
+        let most = || std::iter::once("cf-2g".to_string()).chain(plain().take(MAX_SET_LABELS - 1));
+        assert_eq!(read(most()).0, MAX_SET_LABELS);
+    }
 }

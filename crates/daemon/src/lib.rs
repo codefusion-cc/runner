@@ -11,6 +11,7 @@ mod adapters;
 pub mod caches;
 #[cfg(test)]
 mod contract_guard;
+mod deploy_first;
 pub mod docker_check;
 mod ends;
 pub mod evidence;

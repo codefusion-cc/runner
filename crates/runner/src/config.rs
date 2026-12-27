@@ -541,7 +541,7 @@ impl Config {
             let Some(size) = Size::from_label(label) else {
                 return Err(format!("vcpus: `{label}` is no size"));
             };
-            if size.is_deploy() {
+            if size.goes_ahead() {
                 return Err(format!(
                     "vcpus: `{label}` has the vCPUs of {}; set those",
                     size.machine().label()
@@ -1590,6 +1590,10 @@ mod tests {
                 );
             }
             assert!(policy.serves_labels(&deploys(&["cf-2g", "cf-container"])));
+            assert!(
+                policy.serves_labels(&deploys(&["cf-merge-2g", "cf-container"])),
+                "a merge job is no deploy: any host that serves its twin serves it"
+            );
         }
     }
 
@@ -1651,6 +1655,16 @@ mod tests {
         assert!(
             error.contains("vcpus: `cf-deploy-4g` has the vCPUs of cf-4g; set those"),
             "{error}"
+        );
+        // A merge size is its twin's machine as well, and no deploy to keep machines for.
+        let error = with(|v| v["vcpus"] = serde_json::json!({"cf-merge-6g": 2})).expect_err("a twin's vCPUs");
+        assert!(
+            error.contains("vcpus: `cf-merge-6g` has the vCPUs of cf-6g; set those"),
+            "{error}"
+        );
+        refused(
+            serde_json::json!({"cf-merge-4g": 1}),
+            "deploy_reserve: `cf-merge-4g` is no deploy label",
         );
     }
 
@@ -1798,7 +1812,15 @@ mod tests {
             Some("first_labels: `cf-ops` is listed twice")
         );
         // A deploy label asks for a size of machine: its jobs go first already.
-        for wrong in ["cf-2g", "cf-deploy", "cf-deploy-4g", "ops", "CF-OPS", ""] {
+        for wrong in [
+            "cf-2g",
+            "cf-deploy",
+            "cf-merge-4g",
+            "cf-deploy-4g",
+            "ops",
+            "CF-OPS",
+            "",
+        ] {
             let refused = set(serde_json::json!([wrong])).err().unwrap_or_default();
             assert!(
                 refused.starts_with(&format!("first_labels: `{wrong}` is no host label")),

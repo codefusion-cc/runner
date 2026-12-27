@@ -13749,4 +13749,362 @@ async fn on_a_host_short_only_of_busy_cores_the_named_deploy_stays_at_github() {
     assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
 }
 
+/// A host of one machine that runs a cf-2g job, with 12 more queued at GitHub and a cf-merge-2g after them. The console
+/// names the merge size to the host, or none. As each job ends the next starts: says which start is the merge job's, of
+/// the first ten.
+async fn start_of_a_merge_job(named: Option<&str>) -> Option<usize> {
+    const BUILD: &[&str] = &["cf-2g"];
+    const MERGE: &[&str] = &["cf-merge-2g"];
+    let rig = Rig::new(1).await;
+    rig.github.set_workflow(
+        REPO,
+        "ci.yml",
+        "on: push\njobs:\n  a:\n    runs-on: cf-2g\n  b:\n    runs-on: cf-merge-2g\n",
+    );
+    rig.service.discover().await;
+    sessions_for(&rig, 2).await;
+    rig.settles("the cf-2g set offers room", || {
+        rig.github.offers_room_to(REPO, BUILD)
+    })
+    .await;
+    rig.github.queue_job(REPO, BUILD, "build");
+    rig.settles("its machine", || rig.standing().len() == 1).await;
+    let mut runner = rig.standing()[0].clone();
+    rig.github.start_job(&runner);
+    rig.settles("full, and no poll offers room", || {
+        rig.machines.room_now() == Some(false) && !rig.github.offers_room(REPO)
+    })
+    .await;
+    for k in 0..12 {
+        rig.github.queue_job(REPO, BUILD, &format!("build {k}"));
+    }
+    let merge = rig.github.queue_job(REPO, MERGE, "batch");
+    rig.console.make_room_for(named);
+    answered_since(&rig, MACHINE).await;
+    if named.is_some() {
+        rig.settles("the merge set offers its place", || {
+            rig.github.offers_room_to(REPO, MERGE)
+        })
+        .await;
+    }
+    for start in 1..=10 {
+        rig.github.github_looks();
+        rig.finish(&runner, "succeeded");
+        rig.settles("the next machine", || {
+            rig.standing().iter().any(|standing| *standing != runner)
+        })
+        .await;
+        let standing = rig.standing();
+        runner = standing.into_iter().find(|next| *next != runner).expect("one");
+        rig.github.start_job(&runner);
+        if rig.github.job_state(merge) == Some(JobState::Running(runner.clone())) {
+            return Some(start);
+        }
+    }
+    assert_eq!(rig.github.job_state(merge), Some(JobState::Available));
+    None
+}
+
+/// On a host the queue keeps full GitHub hands each machine's room to the ended job's own set, so a merge job gets in
+/// only by the place its set offers once the console names its size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_job_gets_into_a_host_the_queue_keeps_full_once_the_console_names_it() {
+    let named = start_of_a_merge_job(Some("cf-merge-2g")).await;
+    assert!(matches!(named, Some(1 | 2)), "{named:?}");
+    assert_eq!(start_of_a_merge_job(None).await, None, "unnamed it waits");
+}
+
+/// Of the jobs a queue read finds for a set, the newest is what may bring its place before the others back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queue_read_says_which_job_of_a_set_is_the_newest() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.queue_job(REPO, &["cf-deploy"], "older");
+    let newest = rig.github.queue_job(REPO, &["cf-deploy"], "newer");
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    rig.service.look_at_queue().await;
+    let sets = rig.service.sets();
+    let deploy = sets
+        .iter()
+        .find(|set| set.labels == ["cf-deploy"])
+        .expect("the deploy set");
+    let read = rig.machines.newest_queued(&(REPO.to_string(), deploy.id));
+    assert_eq!(read.map(|(_, id)| id), Some(newest));
+}
+
+/// What a repository's jobs ask for once its merges use the deploy labels: three lists from variables, which a run takes
+/// when its first job says a merge waits for it, each beside an ordinary set.
+const MERGE_WORKFLOW: &str = r#"
+on: push
+jobs:
+  light:
+    runs-on: ${{ needs.scope.outputs.merge == 'true' && vars.MERGE_LIGHT && fromJSON(vars.MERGE_LIGHT) || 'cf-2g' }}
+    steps: []
+  heavy:
+    runs-on: ${{ needs.scope.outputs.merge == 'true' && vars.MERGE_HEAVY && fromJSON(vars.MERGE_HEAVY) || 'cf-4g' }}
+    steps: []
+  build:
+    runs-on: ${{ fromJSON(needs.scope.outputs.merge == 'true' && vars.MERGE_LIST || '["cf-4g","cf-linux"]') }}
+    steps: []
+"#;
+
+/// A shared host of these labels that serves [`MERGE_WORKFLOW`], room for two cf-4g machines.
+async fn with_merge_lists(host_labels: &[&str]) -> Rig {
+    let mut rig = Rig::new(4).await;
+    let host_labels: Vec<String> = host_labels.iter().map(|label| (*label).into()).collect();
+    rig.configure(move |config| {
+        config.policy.deploy_sets = true;
+        config.policy.host_labels.clone_from(&host_labels);
+        config.policy.first_labels = vec!["cf-gate".into()];
+    })
+    .await;
+    rig.github.set_workflow(REPO, "ci.yml", MERGE_WORKFLOW);
+    for (name, list) in [
+        ("MERGE_LIGHT", r#"["cf-deploy","cf-gate"]"#),
+        ("MERGE_HEAVY", r#"["cf-deploy-4g","cf-gate"]"#),
+        ("MERGE_LIST", r#"["cf-deploy-4g","cf-linux","cf-gate"]"#),
+    ] {
+        rig.github.set_variable(REPO, name, list);
+    }
+    rig
+}
+
+/// Each list a run may take from a variable has a scale set before a job asks for it, beside the ordinary ones and with
+/// the machine its size label names. A host without `cf-linux` leaves the sets that ask for it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_label_lists_a_merge_may_take_have_their_sets_and_a_mac_keeps_off_cf_linux() {
+    let both: &[(&str, Size)] = &[
+        ("cf-2g", Size::G2),
+        ("cf-4g", Size::G4),
+        ("cf-deploy", Size::Deploy2),
+        ("cf-deploy,cf-gate", Size::Deploy2),
+        ("cf-deploy-4g", Size::Deploy4),
+        ("cf-deploy-4g,cf-gate", Size::Deploy4),
+    ];
+    let linux: &[(&str, Size)] = &[
+        ("cf-4g,cf-linux", Size::G4),
+        ("cf-deploy-4g,cf-gate,cf-linux", Size::Deploy4),
+    ];
+    for (host, more) in [("cf-linux", linux), ("cf-macos", &[])] {
+        let rig = with_merge_lists(&[host, "cf-gate"]).await;
+        rig.service.discover().await;
+        let mut want: Vec<(String, Size)> = both
+            .iter()
+            .chain(more)
+            .map(|(labels, size)| ((*labels).to_string(), *size))
+            .collect();
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut sets: Vec<(String, Size)> = rig
+            .service
+            .sets()
+            .into_iter()
+            .map(|set| (set.labels.join(","), set.size))
+            .collect();
+        sets.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(sets, want, "{host}");
+        assert_eq!(rig.service.discovery_error(), None, "{host}");
+        let settings = rig.machines.settings();
+        for (deploy, twin) in [(Size::Deploy2, Size::G2), (Size::Deploy4, Size::G4)] {
+            assert_eq!(deploy.vm_bytes(), twin.vm_bytes());
+            assert_eq!(settings.vcpus_of(deploy), settings.vcpus_of(twin));
+        }
+    }
+}
+
+/// The merge labels a run may take by a variable have their sets beside the ordinary ones, each with its own size. A
+/// host without `cf-linux` leaves the list that asks for it alone. A public repository's are ordinary jobs: a fork's
+/// pull request could name the label and go before every one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_labels_have_their_sets_and_go_before_nobody_in_a_public_repository() {
+    const JOBS: &str = r#"
+on: push
+jobs:
+  light:
+    runs-on: ${{ needs.scope.outputs.merge == 'true' && vars.MERGE_LIGHT || 'cf-2g' }}
+    steps: []
+  build:
+    runs-on: ${{ fromJSON(needs.scope.outputs.merge == 'true' && vars.MERGE_LIST || '["cf-4g","cf-linux"]') }}
+    steps: []
+"#;
+    for host in ["cf-linux", "cf-macos"] {
+        let mut rig = Rig::new(4).await;
+        rig.configure(move |config| config.policy.host_labels = vec![host.into()])
+            .await;
+        rig.github.add_repo(OPEN, false);
+        for repo in [REPO, OPEN] {
+            rig.github.set_workflow(repo, "ci.yml", JOBS);
+            rig.github.set_variable(repo, "MERGE_LIGHT", "cf-merge-2g");
+            rig.github
+                .set_variable(repo, "MERGE_LIST", r#"["cf-merge-4g","cf-linux"]"#);
+        }
+        rig.service.discover().await;
+        let sizes = |repo: &str| -> Vec<(String, Size)> {
+            let sets = rig.service.sets().into_iter().filter(|set| set.repo == repo);
+            let mut sizes: Vec<_> = sets.map(|set| (set.labels.join(","), set.size)).collect();
+            sizes.sort_by(|a, b| a.0.cmp(&b.0));
+            sizes
+        };
+        let of = |light: Size, list: Size| -> Vec<(String, Size)> {
+            let all = [
+                ("cf-2g", Size::G2),
+                ("cf-4g,cf-linux", Size::G4),
+                ("cf-linux,cf-merge-4g", list),
+                ("cf-merge-2g", light),
+            ];
+            let served = all
+                .iter()
+                .filter(|(labels, _)| host == "cf-linux" || !labels.contains("linux"));
+            served
+                .map(|(labels, size)| ((*labels).to_string(), *size))
+                .collect()
+        };
+        assert_eq!(sizes(REPO), of(Size::Merge2, Size::Merge4), "{host}");
+        assert_eq!(sizes(OPEN), of(Size::G2, Size::G4), "{host}, public");
+        assert_eq!(rig.service.discovery_error(), None, "{host}");
+        // One made private, then public again, is served as what it is at the next look.
+        for (private, want) in [
+            (true, of(Size::Merge2, Size::Merge4)),
+            (false, of(Size::G2, Size::G4)),
+        ] {
+            rig.github.set_private(OPEN, private);
+            rig.service.discover().await;
+            assert_eq!(sizes(OPEN), want, "{host}, private: {private}");
+        }
+    }
+}
+
+/// A fork's queued merge job puts no merge set first on a private repository; the repository's own does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forks_queued_merge_job_makes_no_demand() {
+    let rig = Rig::new(2).await;
+    rig.github.set_workflow(
+        REPO,
+        "batch.yml",
+        "on: push\njobs:\n  a:\n    runs-on: cf-merge-2g\n  b:\n    runs-on: cf-merge-4g\n",
+    );
+    let fork = rig
+        .github
+        .queue_job_at(REPO, &["cf-merge-2g"], "quick", "refs/pull/7/merge");
+    rig.github.from_fork(fork);
+    rig.github
+        .queue_job_at(REPO, &["cf-merge-4g"], "quick", "refs/pull/8/merge");
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    rig.service.look_at_queue().await;
+    let key = |label: &str| {
+        let set = rig
+            .github
+            .scale_sets()
+            .into_iter()
+            .find(|set| set.labels == [label])
+            .expect("the merge set");
+        (REPO.to_string(), set.id)
+    };
+    assert_eq!(
+        rig.machines.queued(&key("cf-merge-2g")),
+        Some(false),
+        "the fork's"
+    );
+    assert_eq!(
+        rig.machines.queued(&key("cf-merge-4g")),
+        Some(true),
+        "the branch's"
+    );
+}
+
+/// A merge job's machine is its twin's in every report and record: a console and a Runner that know no merge size, one
+/// rolled back to say, read a cf-4g. A Runner started again keeps the machine and its job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_jobs_machine_is_reported_and_kept_as_its_twins() {
+    let mut rig = Rig::new(4).await;
+    rig.github.set_workflow(
+        REPO,
+        "ci.yml",
+        "on: push\njobs:\n  a:\n    runs-on: cf-merge-4g\n    steps: []\n",
+    );
+    rig.service.discover().await;
+    sessions_for(&rig, 1).await;
+    let job = rig.github.queue_job(REPO, &["cf-merge-4g"], "batch");
+    rig.settles("a machine for the merge job", || {
+        rig.github.github_looks();
+        rig.standing().len() == 1
+    })
+    .await;
+    let runner = rig.standing()[0].clone();
+    rig.github.start_job(&runner);
+    let sizes = |report: &Value| -> (Vec<Value>, Vec<Value>) {
+        let of = |list: &str| {
+            report["status"][list]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|entry| entry["size"].clone())
+                .collect()
+        };
+        (of("runners"), of("sizes"))
+    };
+    let said = sizes(&rig.report());
+    assert_eq!(said.0, [json!("cf-4g")], "the machine");
+    assert!(
+        said.1
+            .iter()
+            .all(|size| !size.as_str().expect("a label").contains("merge")),
+        "{:?}",
+        said.1
+    );
+    rig.restart().await;
+    assert_eq!(rig.standing(), std::slice::from_ref(&runner), "kept");
+    assert_eq!(sizes(&rig.report()).0, [json!("cf-4g")]);
+    assert_eq!(rig.github.job_state(job), Some(JobState::Running(runner)));
+}
+
+/// A variable changes while a job of its old list is queued: a host with room keeps the very set the job waits for. A
+/// full one closes it, since it reads no queue, and makes it again once it has room; the job runs then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_queued_before_its_variable_changed_keeps_a_set_where_there_is_room() {
+    let old = ["cf-deploy", "cf-gate"];
+    for full in [false, true] {
+        let rig = with_merge_lists(&["cf-linux", "cf-gate"]).await;
+        let floor = rig.parts.settings.away.floor_bytes;
+        let leave = |bytes: u64| {
+            rig.machines
+                .with_host(|host| host.set(|reading| reading.available_bytes = floor + bytes));
+        };
+        rig.service.discover().await;
+        sessions_for(&rig, 8).await;
+        let id = || {
+            let sets = rig.github.scale_sets();
+            sets.iter().find(|set| set.labels == old).map(|set| set.id)
+        };
+        let before = id().expect("the old list's set");
+        leave(1 << 29);
+        rig.settles("no poll offers room", || {
+            let sets = rig.github.scale_sets();
+            sets.iter().all(|set| set.capacity == (Some(0), Some(0)))
+        })
+        .await;
+        let job = rig.github.queue_job(REPO, &old, "check");
+        let has_room = || rig.machines.snapshot().room(Size::G2).fits();
+        if !full {
+            leave(64 << 30);
+            rig.settles("room again", has_room).await;
+        }
+        rig.github
+            .set_variable(REPO, "MERGE_LIGHT", r#"["cf-deploy","cf-ops"]"#);
+        rig.service.discover().await;
+        assert_eq!(id(), (!full).then_some(before), "full: {full}");
+        leave(64 << 30);
+        rig.settles("room again", has_room).await;
+        rig.service.look_at_queue().await;
+        rig.settles("a machine for the job", || {
+            rig.github.github_looks();
+            rig.standing().len() == 1
+        })
+        .await;
+        rig.github.start_job(&rig.standing()[0]);
+        assert!(matches!(rig.github.job_state(job), Some(JobState::Running(_))));
+    }
+}
+
 mod central_queue;

@@ -24,7 +24,7 @@
 //! - A slot's memory is given back once: a second [`Budget::release`] is an error and changes nothing.
 //! - A job GitHub assigned without asking ([`Budget::assign`]) is never dropped and never started against the
 //!   rules above, the person being there excepted: it waits for the Mac to have room, first in line. Among the
-//!   jobs that wait, main-branch and deploy jobs go first, repositories take turns, and none waits past
+//!   jobs that wait, deploys, merge jobs and main-branch jobs go first, repositories take turns, and none waits past
 //!   [`DEFER_LIMIT`] behind a later one ([`Budget::line`]).
 //!   [`Status`] names every slot with how it came to be ([`Origin`]) and every waiting job with what keeps it.
 //!
@@ -51,7 +51,7 @@ pub use level::{Hold, Level, Trouble};
 pub use settings::{
     DEFER_LIMIT, DiskShort, HOLD_WAIT, Limits, Mode, Profile, Sandbox, Settings, SettingsError,
 };
-pub use size::Size;
+pub use size::{Kind, Size};
 
 /// One mebibyte. The plan's "MB" and "GB" are these: a 16 GB Mac reports 16 × 2^30 bytes.
 pub const MIB: u64 = 1 << 20;

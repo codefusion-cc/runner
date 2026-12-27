@@ -77,6 +77,10 @@ async fn the_machines_wait_reaches_the_budget_and_stops_a_machine_past_the_cpus_
     for deploy in Size::DEPLOY {
         assert_eq!(snapshot.room(deploy).why, None, "{deploy:?}");
     }
+    // A merge job is held to the wait as an ordinary one is.
+    for merge in Size::MERGE {
+        assert_eq!(snapshot.room(merge).why, Some("cpus-waiting"), "{merge:?}");
+    }
 
     // The wait falls under the limit of 40% but not 5 points under it: the host stays closed.
     pass(&w.m, 8);

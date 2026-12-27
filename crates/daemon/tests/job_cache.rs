@@ -152,6 +152,37 @@ async fn deploy_sizes_never_receive_the_repository_disk() {
     ends(&mut w, &next, "failed", "push", ON_MAIN);
 }
 
+/// A merge size's machine is its twin's in this too: it starts from the repository's disk and, on a push to main,
+/// writes it. A pull request's run on one never does.
+#[tokio::test]
+async fn merge_sizes_get_the_repository_disk_as_their_twins_do() {
+    let Some(dir) = cache_folder() else { return };
+    let mut w = World::with_cache(8, dir.path(), 100 << 30);
+    let mut kept = b"main 0".to_vec();
+    let first = job(&mut w).await;
+    std::fs::write(copy_of_last_start(&w), &kept).unwrap();
+    ends(&mut w, &first, "succeeded", "push", ON_MAIN);
+    for size in cf_budget::Size::MERGE {
+        let quick = w.start_sized(size).await;
+        assert_eq!(&head(&copy_of_last_start(&w))[..kept.len()], kept, "{size:?}");
+        std::fs::write(copy_of_last_start(&w), b"a pull request's").unwrap();
+        ends(&mut w, &quick, "succeeded", "pull_request", ON_MAIN);
+
+        let batch = w.start_sized(size).await;
+        assert_eq!(
+            &head(&copy_of_last_start(&w))[..kept.len()],
+            kept,
+            "{size:?}: the pull request's writes are gone"
+        );
+        kept = format!("main {}", size.index()).into_bytes();
+        std::fs::write(copy_of_last_start(&w), &kept).unwrap();
+        ends(&mut w, &batch, "succeeded", "push", ON_MAIN);
+    }
+    let next = job(&mut w).await;
+    assert_eq!(head(&copy_of_last_start(&w)), kept, "the last push wrote it");
+    ends(&mut w, &next, "failed", "push", ON_MAIN);
+}
+
 #[tokio::test]
 async fn a_successful_push_to_main_keeps_its_copy_and_the_next_job_starts_from_it() {
     let Some((dir, mut w)) = caching() else { return };

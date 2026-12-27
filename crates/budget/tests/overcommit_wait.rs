@@ -713,6 +713,9 @@ fn a_deploy_starts_past_the_cpus_while_the_wait_keeps_a_cf_4g_out() {
     assert_eq!(rig.budget.fits(now, Size::G4), Err(wait));
     assert_eq!(rig.budget.fits(now, Size::Deploy4), Ok(()));
     let status = rig.budget.status(now);
+    // A merge job is a test: on CPUs it has to wait for it would go red, so it waits as the cf-4g does.
+    assert_eq!(rig.budget.fits(now, Size::Merge4), Err(wait));
+    assert_eq!(status.free_merges, [0; 3]);
     // The deploys fill the 16 vCPUs booked: four of 2, two of 4.
     assert_eq!((status.free.of(Size::G4), status.free_deploys), (0, [4, 2]));
     let (_, why) = waits(rig.budget.assign(now, Size::G4));

@@ -117,7 +117,8 @@ A configuration file says what the Mac is:
   Until then nothing starts past it and room is made for it; after, other jobs start beside it while it keeps its
   place in line and starts first once room comes. 0 holds nothing; above 300, GitHub takes the job back anyway. A
   job put first (`first_labels`) holds a host that does not overcommit its CPUs until it fits, and a deploy
-  (`cf-deploy`, `cf-deploy-4g`) holds every host until it fits: `hold_seconds` does not apply to it. On a host that
+  (`cf-deploy`, `cf-deploy-4g`) holds every host until it fits: `hold_seconds` does not apply to it, nor to
+  a merge job (`cf-merge-4g` and the like). On a host that
   overcommits, a deploy that lacks only CPUs holds nobody, as any job there. Once jobs of one size
   have been passed for 10 minutes, room is made for that size again until one starts, for 30 minutes at most, then
   none for 30 minutes. Its place still counts in what the host offers GitHub then, though it is past 10 minutes. A
@@ -394,6 +395,12 @@ once the Runner has read that a deploy is queued.
 Until then its offer costs the other sets no room, so a repository whose queue is not read, or cannot be, is always
 offered up to one machine more than there is room for: a deploy and another job assigned at once leave one waiting.
 
+GitHub may hold a queued deploy back though a host offers it room. Once the host's deploy and merge sets went first for
+two minutes and were handed none, they stop going before the others for ten minutes, so the host works on. A set that
+GitHub hands a job goes first again at once, and one whose newest deploy has not had two minutes itself does after two.
+The two minutes count anew once none went first for two minutes, so deploys that other hosts took cost a later one
+nothing; several within two minutes of each other share them.
+
 Every shared host whose jobs run in machines, and that `only_labels` keeps for no other labels, serves both labels for
 every private repository it serves, whether a workflow names them yet or not. A public repository gets neither: a
 fork's pull request could name them and go ahead of every job. Its workflows or queue naming one is a problem line in
@@ -409,6 +416,18 @@ a host while the fleet updates:
 ```yaml
 runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'cf-2g' }}
 ```
+
+`cf-merge-2g`, `cf-merge-4g` and `cf-merge-6g` are machines of `cf-2g`, `cf-4g` and `cf-6g` in everything, the cache
+disk too, but their jobs go before ordinary ones and behind deploys, and their sets offer room as a deploy's do. They
+are for few and short jobs that others wait for: a queue of them that never empties leaves ordinary jobs only what they
+do not take. In a public repository they go before nobody. Name them only once every host runs a Runner that knows them,
+and with a console that names their sizes to a host (`makeRoomFor`): on a host the queue keeps full, a merge job waits
+without it.
+
+A `runs-on` may also ask about its run (`needs.scope.outputs.merge == 'true' && fromJSON(vars.X) || 'cf-2g'`): every
+label set it can come to stands before a run asks for it, ordinary sizes too. A variable that holds a list needs
+`fromJSON`. When a variable changes, a job already queued keeps its old labels: a host with room keeps their set until
+30 minutes after the last such job, a full one makes it again once it has room.
 
 Set `CI_RUNNER_DEPLOY` to `cf-deploy` only once every host runs a Runner that knows the labels. A job on a label no host
 serves waits at GitHub, and an older Runner reads `cf-deploy` as a host label it does not have.

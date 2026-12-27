@@ -6,7 +6,7 @@ use crate::level::{Watch, disk_low, person_there, profile_for, under_stop};
 use crate::settings::KeptRoom;
 use crate::{
     CPU_WAIT_FRESH, CPU_WAIT_READINGS, CPU_WAIT_SETTLE, CPU_WINDOW, DEFER_LIMIT, HOLD_WAIT, Hold,
-    HostReading, Level, Millis, Now, Profile, Settings, SettingsError, Size, Trouble,
+    HostReading, Kind, Level, Millis, Now, Profile, Settings, SettingsError, Size, Trouble,
 };
 
 /// What decides an assigned job's place in line besides when it came ([`Budget::assign_in_turn`]).
@@ -46,12 +46,15 @@ struct Waiter {
 }
 
 impl Status {
-    /// How many more slots of `size`, a machine size or a deploy size, would fit now.
+    /// How many more slots of `size`, a machine size or a twin of one, would fit now.
     pub fn free_of(&self, size: Size) -> u32 {
-        match Size::DEPLOY.iter().position(|deploy| *deploy == size) {
-            Some(at) => self.free_deploys[at],
-            None => self.free.of(size),
-        }
+        let of = |sizes: &[Size], free: &[u32]| {
+            let at = sizes.iter().position(|other| *other == size)?;
+            free.get(at).copied()
+        };
+        of(&Size::DEPLOY, &self.free_deploys)
+            .or_else(|| of(&Size::MERGE, &self.free_merges))
+            .unwrap_or_else(|| self.free.of(size))
     }
 }
 
@@ -263,12 +266,12 @@ pub struct Observed {
 }
 
 /// How many more slots of each machine size would fit now, each size counted alone, in the order of [`Size::ALL`].
-/// A deploy size's are [`Status::free_of`] and [`Budget::free_of`].
+/// A twin's are [`Status::free_of`] and [`Budget::free_of`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Free(pub [u32; 4]);
 
 impl Free {
-    /// How many more slots of this machine size would fit if no other size were claimed; 0 for a deploy size.
+    /// How many more slots of this machine size would fit if no other size were claimed; 0 for a twin.
     pub fn of(&self, size: Size) -> u32 {
         self.0.get(size.index()).copied().unwrap_or(0)
     }
@@ -302,6 +305,8 @@ pub struct Status {
     pub free: Free,
     /// What would fit now of each deploy size, in the order of [`Size::DEPLOY`].
     pub free_deploys: [u32; 2],
+    /// What would fit now of each merge size, in the order of [`Size::MERGE`].
+    pub free_merges: [u32; 3],
     /// The machines kept for deploys ([`Settings::deploy_reserve`]), one entry a deploy size that keeps any.
     pub kept: Vec<Kept>,
     /// On a host that overcommits its CPUs, how long the running machines' vCPUs waited for the host's as of the
@@ -526,7 +531,8 @@ fn admit_kept(
 
 /// Whether a start of `size` past the CPUs waits for the machines' wait for them ([`Settings::overcommit_wait_percent`]):
 /// not a job put first ([`Turn::first`]), which is short and goes first, nor a deploy ([`Size::is_deploy`]), which
-/// must not wait behind the CI jobs whose wait closes the host. The busy share bounds both as it bounds every start.
+/// must not wait behind the CI jobs whose wait closes the host. A merge job is judged as any other: its tests go red
+/// on CPUs it has to wait for. The busy share bounds both as it bounds every start.
 /// Every [`CpuRoom`] that carries a wait is built by [`Budget::cpu_room`], which asks this; the rooms that ask only
 /// whether something other than the CPUs says no ([`Budget::lacks_only_cpus`], [`Budget::holds_up`]) carry none.
 fn judged_on_wait(size: Size, first: bool) -> bool {
@@ -975,15 +981,16 @@ impl Budget {
     }
 
     /// The jobs that wait, in the order they start: first those put first ([`Turn::first`]), oldest first; then the
-    /// deploys ([`Size::is_deploy`]), among themselves in the order below; then those of the size room is made for
+    /// deploys ([`Size::is_deploy`]), then the merge jobs ([`Size::is_merge`]), each among themselves in the order below;
+    /// then those of the size room is made for
     /// ([`Budget::make_room`]); then those that waited [`DEFER_LIMIT`] or longer, oldest first; then the urgent ones
     /// ([`Turn::urgent`]); then the rest. Within the urgent ones and within the rest, the repository that started a
     /// job least recently goes first, then the job that came first. A job the settings have since ruled out is not
     /// in it: it holds nobody up.
     ///
-    /// No job waits for ever while room is made for no size and no job put first keeps coming: each one that waits
+    /// No job waits for ever while room is made for no size and no job put first, deploy or merge job keeps coming: each one that waits
     /// reaches the group of the overdue after [`DEFER_LIMIT`], and nothing that comes later goes before it then but a
-    /// job put first, unless the host itself keeps it
+    /// job put first, a deploy or a merge job, unless the host itself keeps it
     /// out ([`Budget::holds_up`]): then those behind start while it keeps its place, and it holds them up again
     /// once only our jobs are in its way. Room is made for as long as the caller says.
     pub fn line(&self, now: Now) -> Vec<SlotId> {
@@ -1001,17 +1008,19 @@ impl Budget {
                 let overdue = now.elapsed.since(waiter.since) >= DEFER_LIMIT;
                 let made = self.making_room == Some(waiter.size);
                 let repo = Some(last.get(&waiter.turn.repo).copied());
-                let (kind, within, repo) = match (waiter.turn.first, waiter.size.is_deploy(), made, overdue) {
-                    (true, ..) => (0, 0, None),
-                    // The deploys, among themselves in the usual order.
-                    (false, true, _, true) => (1, 0, None),
-                    (false, true, _, false) => (1, if waiter.turn.urgent { 1 } else { 2 }, repo),
-                    (false, false, true, _) => (2, 0, None),
-                    (false, false, false, true) => (3, 0, None),
-                    (false, false, false, false) if waiter.turn.urgent => (4, 0, repo),
-                    (false, false, false, false) => (5, 0, repo),
+                // The usual order, the deploys' and the merge jobs' among themselves too.
+                let (within, repo) = match (overdue, waiter.turn.urgent) {
+                    (true, _) => (1, None),
+                    (false, true) => (2, repo),
+                    (false, false) => (3, repo),
                 };
-                (kind, within, repo, index)
+                match (waiter.turn.first, waiter.size.kind()) {
+                    (true, _) => (0, 0, None, index),
+                    (false, Kind::Deploy) => (1, within, repo, index),
+                    (false, Kind::Merge) => (2, within, repo, index),
+                    (false, Kind::Ordinary) if made => (3, 0, None, index),
+                    (false, Kind::Ordinary) => (3, within, repo, index),
+                }
             })
             .map(|(at, _)| at)
         {
@@ -1311,7 +1320,7 @@ impl Budget {
         Free(Size::ALL.map(|size| self.free_beside_of(now, offered, size)))
     }
 
-    /// How many more slots of `size`, a machine size or a deploy size, would fit now: [`Budget::free`] of one size.
+    /// How many more slots of `size`, a machine size or a twin of one, would fit now: [`Budget::free`] of one size.
     pub fn free_of(&self, now: Now, size: Size) -> u32 {
         self.free_beside_of(now, &[], size)
     }
@@ -1393,6 +1402,7 @@ impl Budget {
             reading,
             free: self.free(now),
             free_deploys: Size::DEPLOY.map(|size| self.free_of(now, size)),
+            free_merges: Size::MERGE.map(|size| self.free_of(now, size)),
             kept: self.kept_status(),
         }
     }
@@ -1558,12 +1568,15 @@ impl Budget {
     /// [`Budget::in_turn`] with a slot of each of `beside` about to start, the slot of `size` among them: none may
     /// take the memory a job that waits for CPUs alone needs ([`Budget::holds_up`]).
     fn in_turn_beside(&self, now: Now, size: Size, beside: &[Size]) -> Result<(), Refusal> {
-        if size.is_deploy() {
-            // A deploy takes the first turn: only the jobs put first and the deploys that wait go before it. A job
-            // behind it that waits for CPUs alone keeps none of its memory from it: once the CPUs come, the deploy,
-            // ahead in line, would start first and take that memory anyway, so holding it back gains that job nothing.
+        if size.goes_ahead() {
+            // Only the jobs put first and the deploys that wait go before a deploy, and before a merge job those and the
+            // merge jobs that wait. A job behind that waits for CPUs alone keeps none of its memory from it: once the
+            // CPUs come, the one ahead in line would start first and take that memory anyway, so holding it back gains
+            // that job nothing.
             return self
-                .held_up_by(now, beside, |waiter| waiter.turn.first || waiter.size.is_deploy())
+                .held_up_by(now, beside, |waiter| {
+                    waiter.turn.first || waiter.size.kind() >= size.kind()
+                })
                 .map_or(Ok(()), Err);
         }
         self.made_for(size)?;
@@ -1582,19 +1595,21 @@ impl Budget {
     /// Whether a slot of `size` may be granted while room is made ([`Budget::make_room`]).
     fn made_for(&self, size: Size) -> Result<(), Refusal> {
         match self.making_room {
-            // Room made for another size holds back no deploy: it takes the first turn.
-            Some(made) if made != size && !size.is_deploy() => Err(Refusal::MakingRoom { size: made }),
+            // Room made for another size holds back no deploy and no merge job: they go before it.
+            Some(made) if made != size && !size.goes_ahead() => Err(Refusal::MakingRoom { size: made }),
             _ => Ok(()),
         }
     }
 
     /// What whoever comes after the waiting jobs is told: how many of them go first, before a slot of `size`, or
     /// of any size. A job the settings have since made impossible goes before nobody, so it does not count; nor
-    /// does one of another size when room is made for `size` ([`Budget::make_room`]): that size is first in line.
-    /// Nor does one that the host itself keeps out ([`Budget::holds_up`]).
+    /// does one of another size when room is made for `size` ([`Budget::make_room`]): that size is first in line, but
+    /// for the merge jobs. Nor does one that the host itself keeps out ([`Budget::holds_up`]).
     fn assigned_first(&self, now: Now, size: Option<Size>, beside: &[Size]) -> Option<Refusal> {
         let made = size.filter(|&size| self.making_room == Some(size));
-        self.held_up_by(now, beside, |waiter| made.is_none_or(|made| waiter.size == made))
+        self.held_up_by(now, beside, |waiter| {
+            made.is_none_or(|made| waiter.size == made || waiter.size.is_merge())
+        })
     }
 
     /// How many of the waiting jobs that `counts` takes go first, before the slots of `beside` (none: any slot):
@@ -1618,9 +1633,9 @@ impl Budget {
     /// keeps its place and starts as soon as it fits; once the host gives back enough that only our jobs are in
     /// its way, it holds everyone up again until they end.
     ///
-    /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host, but a deploy
-    /// ([`Size::is_deploy`]) on every host, and one put first ([`Turn::first`]) on a host that does not overcommit its
-    /// CPUs: it holds it until it fits. Nor, deploys too, on a host that overcommits its CPUs
+    /// A job that does not fit now holds up nobody once it waited [`Settings::hold_wait`], on any host, but a deploy or
+    /// a merge job ([`Size::goes_ahead`]) on every host, and one put first ([`Turn::first`]) on a host that does not
+    /// overcommit its CPUs: it holds it until it fits. Nor, those too, on a host that overcommits its CPUs
     /// ([`Settings::overcommits`]), while all it lacks is CPUs, however long it waited: the memory it needs is there
     /// now, and the cores it waits for come and go with what the jobs do, not with ours ending. Slots of `beside` that
     /// would take the memory it needs do not go before it, for the hold and at least [`HOLD_WAIT`]: it would then lack
@@ -1647,7 +1662,7 @@ impl Budget {
                     return false;
                 }
             } else if waited >= self.settings.hold_wait
-                && !(waiter.size.is_deploy() || (waiter.turn.first && !self.settings.overcommits()))
+                && !(waiter.size.goes_ahead() || (waiter.turn.first && !self.settings.overcommits()))
             {
                 return false;
             }
