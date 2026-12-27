@@ -335,7 +335,7 @@ fn host_labels(key: &str, labels: &[String]) -> Result<(), String> {
 }
 
 fn first_labels() -> Vec<String> {
-    vec!["cf-ops".into(), "cf-gate".into()]
+    vec!["cf-ops".into(), cf_workflows::GATE_LABEL.into()]
 }
 
 fn labels() -> Vec<String> {
@@ -766,6 +766,17 @@ impl Config {
     /// kernel, and a trusted host keeps to its own runner group.
     pub fn serves_deploys(&self) -> bool {
         self.sandbox == Sandbox::Vm && self.class != Class::Trusted
+    }
+
+    /// The host labels this host serves: its own ([`Config::labels`]), and `cf-gate` on every shared host, so the jobs
+    /// a whole run waits for start wherever there is room and no host's file has to name it. A host kept for some
+    /// labels ([`Config::only_labels`]), as a container host is, still leaves them to the rest.
+    pub fn host_labels(&self) -> Vec<String> {
+        let mut labels = self.labels.clone();
+        if self.class != Class::Trusted && !labels.iter().any(|label| label == cf_workflows::GATE_LABEL) {
+            labels.push(cf_workflows::GATE_LABEL.into());
+        }
+        labels
     }
 
     /// A trusted host's rules, defaults where the file names none; none on a shared host.
@@ -1793,6 +1804,34 @@ mod tests {
                 refused.starts_with(&format!("first_labels: `{wrong}` is no host label")),
                 "{refused}"
             );
+        }
+    }
+
+    /// The jobs a whole run waits for start on any shared host, whose file need not name the label. A host kept for
+    /// other labels leaves them to the rest, and a trusted host keeps to its own runner group.
+    #[test]
+    fn every_shared_host_serves_cf_gate_jobs_and_puts_them_first() {
+        use cf_workflows::LabelSet;
+        let policy = |config: Result<Config, String>| crate::service::serve_policy(&config.expect("config"));
+        let gate = LabelSet::new(["cf-2g", "cf-gate"]);
+        for shared in [
+            policy(with(|_| ())),
+            policy(with(|v| v["labels"] = serde_json::json!([]))),
+            policy(with(|v| v["labels"] = serde_json::json!(["cf-gate"]))),
+        ] {
+            assert!(shared.serves_labels(&gate));
+            assert!(cf_daemon::first::goes_first(&shared.first_labels, gate.labels()));
+            let named = shared.host_labels.iter().filter(|label| *label == "cf-gate");
+            assert_eq!(named.count(), 1, "{:?}", shared.host_labels);
+            assert!(!shared.serves_labels(&LabelSet::new(["cf-2g", "cf-studio"])));
+        }
+        let kept = policy(with(|v| {
+            v["labels"] = serde_json::json!(["cf-ops"]);
+            v["only_labels"] = serde_json::json!(["cf-ops"]);
+        }));
+        let trusted = policy(trusted_with(|_| {}));
+        for other in [kept, policy(with(container)), trusted] {
+            assert!(!other.serves_labels(&gate), "{:?}", other.host_labels);
         }
     }
 

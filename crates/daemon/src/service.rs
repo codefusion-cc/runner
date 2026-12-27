@@ -363,6 +363,9 @@ struct Serving {
 /// Why a public repository gets no deploy set, and the report's line for one whose workflows or queue name one.
 const PUBLIC_DEPLOYS: &str = "deploy jobs run for private repositories only";
 
+/// The same of `cf-gate` ([`cf_workflows::GATE_LABEL`]), whose jobs go before every other one too.
+const PUBLIC_GATE: &str = "cf-gate jobs run for private repositories only";
+
 /// The label sets of the deploy sizes, which every served private repository has: `[cf-deploy]` and
 /// `[cf-deploy-4g]`.
 fn deploy_sets() -> impl Iterator<Item = LabelSet> {
@@ -2054,8 +2057,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                             newest: (job.created, job.id),
                         },
                     )),
-                    Err(Some(PUBLIC_DEPLOYS)) => {
-                        let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                    Err(Some(why @ (PUBLIC_DEPLOYS | PUBLIC_GATE))) => {
+                        let line = format!("{name}: {why}");
                         if !queue.problems.contains(&line) {
                             queue.problems.push(line);
                         }
@@ -2123,6 +2126,10 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         {
             // A public repository's deploy set would take a fork's pull request too, ahead of every other job.
             return Err(Some(PUBLIC_DEPLOYS));
+        }
+        if !repo.private && set.labels().iter().any(|label| label == cf_workflows::GATE_LABEL) {
+            // So would a set of the label every shared host has and starts first.
+            return Err(Some(PUBLIC_GATE));
         }
         // `cf-docker` alone is a machine of the size `self-hosted` means.
         let size = Size::of_labels(set.labels().iter().map(String::as_str))
@@ -2596,8 +2603,8 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 for (set, named) in asked.into_iter().map(|set| (set, true)).chain(deploys) {
                     let size = match self.size_here(&repo, &set, &settings) {
                         Ok(size) => size,
-                        Err(Some(PUBLIC_DEPLOYS)) if named => {
-                            let line = format!("{name}: {PUBLIC_DEPLOYS}");
+                        Err(Some(why @ (PUBLIC_DEPLOYS | PUBLIC_GATE))) if named => {
+                            let line = format!("{name}: {why}");
                             if !problems.contains(&line) {
                                 problems.push(line);
                             }
