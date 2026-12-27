@@ -21,6 +21,7 @@ use cf_lifecycle::{BreakerLimits, Effect, End, Event, Limits, Phase, Slot, Start
 use cf_vmhost::{JobRequest, JobState, OutOfMemory, Stage};
 
 use crate::caches::{self, CacheStore};
+use crate::deploy_first::DeployFirst;
 use crate::docker_check::{self, DockerCheck};
 use crate::ends::{EndKind, machine_end};
 use crate::evidence::Evidence;
@@ -481,6 +482,10 @@ struct Inner<H> {
     first_sets: BTreeSet<SetKey>,
     /// The scale sets of a deploy size that offered room: one whose deploys were just queued asks again at once.
     deploy_sets: BTreeSet<SetKey>,
+    /// Which of them go before the others.
+    deploy_first: DeployFirst,
+    /// The newest job queued for each scale set, as the queue was last read: when it was queued, and its ID.
+    newest: BTreeMap<SetKey, (i64, i64)>,
     /// For which size room is made.
     making: Making,
     /// The slots of the jobs of a capped kind (Docker, macOS); one given back leaves at the next count.
@@ -605,6 +610,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 demand: BTreeMap::new(),
                 first_sets: BTreeSet::new(),
                 deploy_sets: BTreeSet::new(),
+                deploy_first: DeployFirst::default(),
+                newest: BTreeMap::new(),
                 making: Making::default(),
                 capped: BTreeMap::new(),
                 caches: config
@@ -815,7 +822,32 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     /// Which scale sets have jobs queued at GitHub, by scale set, as the queue was just read: they go first when the
     /// machine's room is offered ([`Slots::offer_room`]). One not named counts as having some.
     pub fn set_demand(&self, demand: BTreeMap<SetKey, bool>) {
-        let mut inner = self.lock();
+        let queues = demand
+            .into_iter()
+            .map(|(id, wants)| (id, wants.then_some((0, 0))));
+        self.set_queues(queues.collect());
+    }
+
+    /// [`Machines::set_demand`] with the newest job queued for each scale set, none where none is: when it was queued,
+    /// in seconds since 1970, and its ID.
+    pub fn set_queues(&self, queues: BTreeMap<SetKey, Option<(i64, i64)>>) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let mut deploy_anew = false;
+        for (id, newest) in &queues {
+            let Some(newest) = newest else {
+                inner.newest.remove(id);
+                continue;
+            };
+            let before = inner.newest.insert(id.clone(), *newest);
+            if before.is_none_or(|before| before < *newest) && inner.deploy_sets.contains(id) {
+                deploy_anew |= inner.deploy_first.queued_anew(id);
+            }
+        }
+        let demand: BTreeMap<SetKey, bool> = queues
+            .into_iter()
+            .map(|(id, newest)| (id, newest.is_some()))
+            .collect();
         // A scale set whose jobs were just queued need not wait for the turn of one without: the polls ask again.
         let queued_now = demand
             .iter()
@@ -829,8 +861,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 && (inner.first_sets.contains(id) || inner.deploy_sets.contains(id))
         });
         inner.demand = demand;
-        drop(inner);
-        if (queued_now && others_offer) || first_queued {
+        drop(guard);
+        if (queued_now && others_offer) || first_queued || deploy_anew {
             self.ring();
         }
     }
@@ -2620,6 +2652,8 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         // The poll this one replaces offers nothing any more, nor does one that has surely ended, nor waits a scale
         // set that no longer asks.
         let before = inner.standing.remove(set);
+        inner.deploy_first.look(now.elapsed);
+        inner.deploy_first.poll_ended(set);
         let fresh = |at: SystemTime| wall.duration_since(at).unwrap_or(Duration::ZERO) < OFFER_STANDS;
         inner.standing.retain(|_, standing| fresh(standing.at));
         inner.passed_over.retain(|_, passed| fresh(passed.asked));
@@ -2631,27 +2665,32 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         // A scale set with jobs queued takes no notice of the room offered to those without: they had none queued
         // when it was offered.
         let mine = wants(set);
-        // A deploy set with no deploy known queued costs no other size its room: such a set gets a job seldom, and a
-        // job queued for another set now would wait for the next read of the queue.
-        let idle_deploy = |id: &SetKey| {
-            !size.is_deploy() && inner.deploy_sets.contains(id) && inner.demand.get(id) != Some(&true)
+        // A deploy set with a deploy queued goes first, but not for ever while GitHub hands it none.
+        let deploys_first = |id: &SetKey| {
+            inner.deploy_sets.contains(id)
+                && inner.demand.get(id) == Some(&true)
+                && inner.deploy_first.may(id, now.elapsed)
         };
+        // A deploy set with no deploy known queued costs no other size its room: such a set gets a job seldom, and a
+        // job queued for another set now would wait for the next read of the queue. Nor does one GitHub hands none.
+        let idle_deploy =
+            |id: &SetKey| !size.is_deploy() && inner.deploy_sets.contains(id) && !deploys_first(id);
         let counts = |id: &SetKey| id != set && (!mine || wants(id)) && !idle_deploy(id);
         // A deploy set's poll with a deploy queued goes before every other: it takes no notice of the room offered to
         // sets of other sizes, which wait behind it in line if GitHub hands them a job too. One whose queue is unread
         // takes its turn as any set does, or an idle one would keep a full host from every other size.
-        let deploy = size.is_deploy() && inner.demand.get(set) == Some(&true);
-        let ahead = |other: Size| !deploy || other.is_deploy();
+        let deploy = deploys_first(set);
+        let ahead = |id: &SetKey| !deploy || deploys_first(id);
         let mut others: Vec<Size> = inner
             .standing
             .iter()
-            .filter(|&(id, standing)| counts(id) && ahead(standing.size))
+            .filter(|&(id, _)| counts(id) && ahead(id))
             .map(|(_, standing)| standing.size)
             .collect();
         let behind: Vec<Size> = inner
             .standing
             .iter()
-            .filter(|&(id, standing)| counts(id) && !ahead(standing.size))
+            .filter(|&(id, _)| counts(id) && !ahead(id))
             .map(|(_, standing)| standing.size)
             .collect();
         // Those passed over before go first, but not before a poll offered room twice: GitHub counts the smaller of
@@ -2664,7 +2703,7 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
                     .passed_over
                     .iter()
                     .filter(|&(id, passed)| {
-                        counts(id) && ahead(passed.size) && since.is_none_or(|since| passed.since < since)
+                        counts(id) && ahead(id) && since.is_none_or(|since| passed.since < since)
                     })
                     .map(|(_, passed)| passed.size),
             );
@@ -2695,6 +2734,9 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
             return 0;
         }
         inner.passed_over.remove(set);
+        if deploy {
+            inner.deploy_first.offers(set, now.elapsed);
+        }
         // Room a deploy takes from polls of other sizes in flight: they end, and ask again beside it.
         let crowded = before.is_none() && !behind.is_empty() && {
             let mut all = others.clone();
@@ -2726,6 +2768,9 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
 
     fn withdraw_offer(&self, set: &SetKey) {
         let mut inner = self.lock();
+        let now = inner.host.now().elapsed;
+        inner.deploy_first.look(now);
+        inner.deploy_first.poll_ended(set);
         inner.standing.remove(set);
         inner.passed_over.remove(set);
     }
@@ -2784,7 +2829,13 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
             probe: false,
         };
         self.store.save(&record);
-        self.lock().intents.insert(name.to_string(), (record, false));
+        let mut inner = self.lock();
+        let set = (repo.to_string(), scale_set_id);
+        if inner.deploy_sets.contains(&set) {
+            let now = inner.host.now().elapsed;
+            inner.deploy_first.handed(&set, now);
+        }
+        inner.intents.insert(name.to_string(), (record, false));
     }
 
     fn not_registered(&self, name: &str) {

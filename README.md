@@ -394,6 +394,10 @@ once the Runner has read that a deploy is queued.
 Until then its offer costs the other sets no room, so a repository whose queue is not read, or cannot be, is always
 offered up to one machine more than there is room for: a deploy and another job assigned at once leave one waiting.
 
+GitHub may hold a queued deploy back though a host offers it room. After two minutes in which it hands over none, the
+host's deploy sets stop going before the others for ten minutes, so the host works on. A set that GitHub hands a job
+goes first again at once, and one with a newer deploy queued after two minutes.
+
 Every shared host whose jobs run in machines, and that `only_labels` keeps for no other labels, serves both labels for
 every private repository it serves, whether a workflow names them yet or not. A public repository gets neither: a
 fork's pull request could name them and go ahead of every job. Its workflows or queue naming one is a problem line in
@@ -409,6 +413,11 @@ a host while the fleet updates:
 ```yaml
 runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'cf-2g' }}
 ```
+
+A `runs-on` may also ask about its run (`needs.scope.outputs.merge == 'true' && fromJSON(vars.X) || 'cf-2g'`): every
+label set it can come to stands before a run asks for it, ordinary sizes too. A variable that holds a list needs
+`fromJSON`. When a variable changes, a job already queued keeps its old labels: a host with room keeps their set until
+30 minutes after the last such job, a full one makes it again once it has room.
 
 Set `CI_RUNNER_DEPLOY` to `cf-deploy` only once every host runs a Runner that knows the labels. A job on a label no host
 serves waits at GitHub, and an older Runner reads `cf-deploy` as a host label it does not have.

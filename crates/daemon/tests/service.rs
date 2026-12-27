@@ -13749,4 +13749,131 @@ async fn on_a_host_short_only_of_busy_cores_the_named_deploy_stays_at_github() {
     assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
 }
 
+/// What a repository's jobs ask for once its merges use the deploy labels: three lists from variables, which a run takes
+/// when its first job says a merge waits for it, each beside an ordinary set.
+const MERGE_WORKFLOW: &str = r#"
+on: push
+jobs:
+  light:
+    runs-on: ${{ needs.scope.outputs.merge == 'true' && vars.MERGE_LIGHT && fromJSON(vars.MERGE_LIGHT) || 'cf-2g' }}
+    steps: []
+  heavy:
+    runs-on: ${{ needs.scope.outputs.merge == 'true' && vars.MERGE_HEAVY && fromJSON(vars.MERGE_HEAVY) || 'cf-4g' }}
+    steps: []
+  build:
+    runs-on: ${{ fromJSON(needs.scope.outputs.merge == 'true' && vars.MERGE_LIST || '["cf-4g","cf-linux"]') }}
+    steps: []
+"#;
+
+/// A shared host of these labels that serves [`MERGE_WORKFLOW`], room for two cf-4g machines.
+async fn with_merge_lists(host_labels: &[&str]) -> Rig {
+    let mut rig = Rig::new(4).await;
+    let host_labels: Vec<String> = host_labels.iter().map(|label| (*label).into()).collect();
+    rig.configure(move |config| {
+        config.policy.deploy_sets = true;
+        config.policy.host_labels.clone_from(&host_labels);
+        config.policy.first_labels = vec!["cf-gate".into()];
+    })
+    .await;
+    rig.github.set_workflow(REPO, "ci.yml", MERGE_WORKFLOW);
+    for (name, list) in [
+        ("MERGE_LIGHT", r#"["cf-deploy","cf-gate"]"#),
+        ("MERGE_HEAVY", r#"["cf-deploy-4g","cf-gate"]"#),
+        ("MERGE_LIST", r#"["cf-deploy-4g","cf-linux","cf-gate"]"#),
+    ] {
+        rig.github.set_variable(REPO, name, list);
+    }
+    rig
+}
+
+/// Each list a run may take from a variable has a scale set before a job asks for it, beside the ordinary ones and with
+/// the machine its size label names. A host without `cf-linux` leaves the sets that ask for it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_label_lists_a_merge_may_take_have_their_sets_and_a_mac_keeps_off_cf_linux() {
+    let both: &[(&str, Size)] = &[
+        ("cf-2g", Size::G2),
+        ("cf-4g", Size::G4),
+        ("cf-deploy", Size::Deploy2),
+        ("cf-deploy,cf-gate", Size::Deploy2),
+        ("cf-deploy-4g", Size::Deploy4),
+        ("cf-deploy-4g,cf-gate", Size::Deploy4),
+    ];
+    let linux: &[(&str, Size)] = &[
+        ("cf-4g,cf-linux", Size::G4),
+        ("cf-deploy-4g,cf-gate,cf-linux", Size::Deploy4),
+    ];
+    for (host, more) in [("cf-linux", linux), ("cf-macos", &[])] {
+        let rig = with_merge_lists(&[host, "cf-gate"]).await;
+        rig.service.discover().await;
+        let mut want: Vec<(String, Size)> = both
+            .iter()
+            .chain(more)
+            .map(|(labels, size)| ((*labels).to_string(), *size))
+            .collect();
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut sets: Vec<(String, Size)> = rig
+            .service
+            .sets()
+            .into_iter()
+            .map(|set| (set.labels.join(","), set.size))
+            .collect();
+        sets.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(sets, want, "{host}");
+        assert_eq!(rig.service.discovery_error(), None, "{host}");
+        let settings = rig.machines.settings();
+        for (deploy, twin) in [(Size::Deploy2, Size::G2), (Size::Deploy4, Size::G4)] {
+            assert_eq!(deploy.vm_bytes(), twin.vm_bytes());
+            assert_eq!(settings.vcpus_of(deploy), settings.vcpus_of(twin));
+        }
+    }
+}
+
+/// A variable changes while a job of its old list is queued: a host with room keeps the very set the job waits for. A
+/// full one closes it, since it reads no queue, and makes it again once it has room; the job runs then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_queued_before_its_variable_changed_keeps_a_set_where_there_is_room() {
+    let old = ["cf-deploy", "cf-gate"];
+    for full in [false, true] {
+        let rig = with_merge_lists(&["cf-linux", "cf-gate"]).await;
+        let floor = rig.parts.settings.away.floor_bytes;
+        let leave = |bytes: u64| {
+            rig.machines
+                .with_host(|host| host.set(|reading| reading.available_bytes = floor + bytes));
+        };
+        rig.service.discover().await;
+        sessions_for(&rig, 8).await;
+        let id = || {
+            let sets = rig.github.scale_sets();
+            sets.iter().find(|set| set.labels == old).map(|set| set.id)
+        };
+        let before = id().expect("the old list's set");
+        leave(1 << 29);
+        rig.settles("no poll offers room", || {
+            let sets = rig.github.scale_sets();
+            sets.iter().all(|set| set.capacity == (Some(0), Some(0)))
+        })
+        .await;
+        let job = rig.github.queue_job(REPO, &old, "check");
+        let has_room = || rig.machines.snapshot().room(Size::G2).fits();
+        if !full {
+            leave(64 << 30);
+            rig.settles("room again", has_room).await;
+        }
+        rig.github
+            .set_variable(REPO, "MERGE_LIGHT", r#"["cf-deploy","cf-ops"]"#);
+        rig.service.discover().await;
+        assert_eq!(id(), (!full).then_some(before), "full: {full}");
+        leave(64 << 30);
+        rig.settles("room again", has_room).await;
+        rig.service.look_at_queue().await;
+        rig.settles("a machine for the job", || {
+            rig.github.github_looks();
+            rig.standing().len() == 1
+        })
+        .await;
+        rig.github.start_job(&rig.standing()[0]);
+        assert!(matches!(rig.github.job_state(job), Some(JobState::Running(_))));
+    }
+}
+
 mod central_queue;

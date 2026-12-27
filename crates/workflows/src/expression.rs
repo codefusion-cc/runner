@@ -72,12 +72,28 @@ fn is_ident(b: u8) -> bool {
 /// `${{ vars.CI_RUNNER || 'ubuntu-latest' }}`, `${{ toJSON(vars.CI_RUNNER_SMALL) }}`. Function names are allowed;
 /// contexts other than `vars` (matrix, inputs, github, env, ...) are not.
 pub(crate) fn is_pool_expression(label: &str) -> bool {
-    let Some(inner) = whole(label) else { return false };
-    let Some(body) = without_literals(inner) else {
-        return false;
-    };
+    contexts(label).is_some_and(|(vars, run)| vars && !run)
+}
+
+/// Whether a label is one whole expression that also asks about the run it is for:
+/// `${{ startsWith(github.ref, 'refs/heads/automerge/batch/') && vars.CI_RUNNER_MERGE || 'cf-4g' }}`.
+/// Its contexts are `vars` and those of [`RUN_CONTEXTS`]; what it comes to is known only once a run asks
+/// ([`evaluate_each`]).
+pub(crate) fn is_conditional_expression(label: &str) -> bool {
+    contexts(label).is_some_and(|(_, run)| run)
+}
+
+/// The contexts of a `runs-on` that only its run knows: with `vars`, all GitHub allows there.
+const RUN_CONTEXTS: [&str; 5] = ["github", "needs", "strategy", "matrix", "inputs"];
+
+/// Whether a label that is one whole expression reads `vars`, and whether it reads one of [`RUN_CONTEXTS`]; `None` for a
+/// label that is no expression or reads another context.
+fn contexts(label: &str) -> Option<(bool, bool)> {
+    let inner = whole(label)?;
+    let body = without_literals(inner)?;
     let bytes = body.as_bytes();
     let mut uses_vars = false;
+    let mut uses_run = false;
     let mut i = 0;
     while i < bytes.len() {
         if !is_ident_start(bytes[i]) {
@@ -97,12 +113,17 @@ pub(crate) fn is_pool_expression(label: &str) -> bool {
             // a function: toJSON, fromJSON, format
         } else if name == "vars" {
             uses_vars = true;
+        } else if RUN_CONTEXTS.contains(&name.as_str()) {
+            uses_run = true;
         } else if !matches!(name.as_str(), "true" | "false" | "null") {
-            return false;
+            return None;
         }
     }
-    uses_vars
+    Some((uses_vars, uses_run))
 }
+
+/// The most questions about its run an expression is read with: each doubles what it may come to.
+pub(crate) const MAX_CONDITIONS: usize = 6;
 
 /// The deepest nesting of parentheses and calls that is read: GitHub's own expressions are shallow, and a hostile one
 /// must not exhaust the stack.
@@ -121,7 +142,25 @@ pub(crate) type Value = serde_json::Value;
 /// `None` when the expression cannot be read, or its value is empty or anything else: a list of anything but
 /// strings names none of these Actions runners.
 pub(crate) fn evaluate(label: &str, vars: &BTreeMap<String, String>) -> Option<Vec<String>> {
-    match value(whole(label)?, vars)? {
+    labels_of(value(whole(label)?, vars)?)
+}
+
+/// What an expression that asks about its run ([`is_conditional_expression`]) may come to, each as [`evaluate`] says
+/// it: with every answer to every question it asks. A question is a comparison, or a call of `startsWith`, `endsWith`
+/// or `contains`, or one of [`RUN_CONTEXTS`] read by itself. None when it asks more than [`MAX_CONDITIONS`] or cannot
+/// be read.
+pub(crate) fn evaluate_each(label: &str, vars: &BTreeMap<String, String>) -> Vec<Vec<String>> {
+    let Some(tokens) = whole(label).and_then(tokens) else {
+        return Vec::new();
+    };
+    (0..1u32 << MAX_CONDITIONS)
+        .filter_map(|answers| labels_of(value_of(&tokens, vars, Some(answers))?))
+        .collect()
+}
+
+/// An expression's value as labels ([`evaluate`]).
+fn labels_of(value: Value) -> Option<Vec<String>> {
+    match value {
         Value::String(text) => {
             let text = text.trim();
             (!text.is_empty()).then(|| vec![unquote_json(text)])
@@ -149,12 +188,19 @@ pub(crate) fn evaluate(label: &str, vars: &BTreeMap<String, String>) -> Option<V
 /// One leniency: `fromJSON` of a text that is not JSON is that text, where GitHub fails the job. Read so, the job
 /// asks for the scale set its author meant.
 pub(crate) fn value(inner: &str, vars: &BTreeMap<String, String>) -> Option<Value> {
-    let tokens = tokens(inner)?;
+    value_of(&tokens(inner)?, vars, None)
+}
+
+/// [`value`] of an expression's tokens, with the answers to what it asks of its run when it may ask
+/// ([`Parser::answers`]).
+fn value_of(tokens: &[Token], vars: &BTreeMap<String, String>, answers: Option<u32>) -> Option<Value> {
     let mut parser = Parser {
-        tokens: &tokens,
+        tokens,
         at: 0,
         vars,
         skipped: 0,
+        answers,
+        asked: 0,
     };
     let value = parser.or(0)?;
     (parser.at == tokens.len()).then_some(value)
@@ -283,9 +329,25 @@ struct Parser<'a> {
     /// the result. GitHub does not evaluate a skipped operand, so a comparison or call in it that cannot be evaluated
     /// does not make the whole unread; it still has to parse.
     skipped: usize,
+    /// The answers to what the expression asks of its run, one bit a question in the order they are written; none when
+    /// it may ask nothing, as an expression over variables alone.
+    answers: Option<u32>,
+    /// How many questions were asked so far.
+    asked: usize,
 }
 
 impl Parser<'_> {
+    /// The answer to one question about the run, which what was asked since `before` is part of: all of it is one. A
+    /// skipped operand asks nothing.
+    fn answer(&mut self, before: usize) -> Option<Value> {
+        if self.skipped > 0 {
+            return Some(Value::Null);
+        }
+        let answers = self.answers.filter(|_| before < MAX_CONDITIONS)?;
+        self.asked = before + 1;
+        Some(Value::Bool(answers >> before & 1 == 1))
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.at)
     }
@@ -345,6 +407,7 @@ impl Parser<'_> {
 
     /// `a == b` and `a != b`, left to right.
     fn equality(&mut self, depth: usize) -> Option<Value> {
+        let before = self.asked;
         let mut left = self.not(depth)?;
         loop {
             let negated = match self.peek() {
@@ -354,6 +417,10 @@ impl Parser<'_> {
             };
             self.at += 1;
             let right = self.not(depth)?;
+            if self.asked > before {
+                left = self.answer(before)?;
+                continue;
+            }
             left = match equal(&left, &right) {
                 Some(same) => Value::Bool(same != negated),
                 None if self.skipped > 0 => Value::Null,
@@ -391,6 +458,18 @@ impl Parser<'_> {
                 "false" => Some(Value::Bool(false)),
                 "null" => Some(Value::Null),
                 "vars" => self.variable(),
+                run if self.answers.is_some() && RUN_CONTEXTS.contains(&run) => {
+                    self.properties()?;
+                    self.answer(self.asked)
+                }
+                "startswith" | "endswith" | "contains"
+                    if self.answers.is_some() && self.peek() == Some(&Token::Open) =>
+                {
+                    self.at += 1;
+                    let before = self.asked;
+                    self.arguments(depth + 1)?;
+                    self.answer(before)
+                }
                 _ if self.peek() == Some(&Token::Open) => {
                     self.at += 1;
                     let args = self.arguments(depth + 1)?;
@@ -402,6 +481,25 @@ impl Parser<'_> {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Every `.NAME` and `['NAME']` after one of [`RUN_CONTEXTS`], one at least.
+    fn properties(&mut self) -> Option<()> {
+        let start = self.at;
+        loop {
+            match self.peek() {
+                Some(Token::Dot) => {
+                    self.at += 1;
+                    matches!(self.next()?, Token::Word(_)).then_some(())?;
+                }
+                Some(Token::OpenIndex) => {
+                    self.at += 1;
+                    matches!(self.next()?, Token::Literal(_)).then_some(())?;
+                    self.expect(&Token::CloseIndex)?;
+                }
+                _ => return (self.at > start).then_some(()),
+            }
         }
     }
 

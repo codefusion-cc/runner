@@ -2726,12 +2726,12 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             })
             .collect();
         // The room the polls offer goes first to the scale sets with jobs queued.
-        shared.machines.set_demand(
+        shared.machines.set_queues(
             views
                 .iter()
                 .filter_map(|view| {
                     let set = sets.iter().find(|set| set.name == view.name)?;
-                    (set.id != 0).then_some(((set.repo.clone(), set.id), !view.queued.is_empty()))
+                    (set.id != 0).then(|| ((set.repo.clone(), set.id), view.queued.last().copied()))
                 })
                 .collect(),
         );

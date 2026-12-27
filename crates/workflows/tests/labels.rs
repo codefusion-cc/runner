@@ -1067,3 +1067,142 @@ fn cf_macos_gpu_is_a_host_label_that_asks_for_a_macos_machine_and_nothing_else_d
     // GitHub's own macOS labels stay another platform's; ours is no such label.
     assert!(LabelSet::served(["cf-6g", "macos-gpu"]).is_none());
 }
+
+fn one_job(runs_on: &str) -> BTreeMap<String, Vec<u8>> {
+    files(&[("ci.yml", &format!("jobs:\n  a:\n    runs-on: {runs_on}\n"))])
+}
+
+const MERGE_LIGHT: &str = "${{ needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_LIGHT && fromJSON(vars.CI_RUNNER_MERGE_LIGHT) || vars.CI_RUNNER_LIGHT || 'cf-2g' }}";
+const MERGE_HEAVY: &str = "${{ needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_HEAVY && fromJSON(vars.CI_RUNNER_MERGE_HEAVY) || vars.CI_RUNNER_HEAVY || 'cf-4g' }}";
+const MERGE_LIST: &str = "${{ fromJSON(needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_LIST || vars.CI_RUNNER_HEAVY_LIST || '[\"self-hosted\",\"cf-4g\",\"cf-linux\"]') }}";
+
+// added: the jobs a merge waits for take their labels, a list, from a variable when an earlier job says so. Each list
+// and the ordinary labels beside it are asked for, so both sets stand before the first merge comes.
+#[test]
+fn a_label_list_a_run_may_choose_is_asked_for_beside_the_ordinary_labels() {
+    let set = vars(&[
+        ("CI_RUNNER_MERGE_LIGHT", r#"["cf-deploy","cf-gate"]"#),
+        ("CI_RUNNER_MERGE_HEAVY", r#"["cf-deploy-4g","cf-gate"]"#),
+        ("CI_RUNNER_MERGE_LIST", r#"["cf-deploy-4g","cf-linux","cf-gate"]"#),
+        ("CI_RUNNER_LIGHT", "cf-2g"),
+    ]);
+    for (line, ordinary, merge, gb) in [
+        (MERGE_LIGHT, "cf-2g", "cf-deploy,cf-gate", 2),
+        (MERGE_HEAVY, "cf-4g", "cf-deploy-4g,cf-gate", 4),
+        (
+            MERGE_LIST,
+            "cf-4g,cf-linux,self-hosted",
+            "cf-deploy-4g,cf-gate,cf-linux",
+            4,
+        ),
+    ] {
+        let mut both = [ordinary, merge];
+        both.sort_unstable();
+        let asked = self_hosted_with(&one_job(line), &set);
+        assert_eq!(keys(&asked), both, "{line}");
+        assert!(asked.iter().all(|set| size_gb(set) == Ok(gb)), "{line}");
+        assert_eq!(
+            keys(&self_hosted_with(&one_job(line), &vars(&[]))),
+            [ordinary],
+            "no variable, no set for it: {line}"
+        );
+    }
+    // A list read without `fromJSON` is one label no host has, at GitHub too.
+    let unread = "${{ needs.plan.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_LIGHT || 'cf-2g' }}";
+    assert_eq!(keys(&self_hosted_with(&one_job(unread), &set)), ["cf-2g"]);
+    // The input of a reusable workflow, and a job that asks for its matrix value too.
+    let call = files(&[(
+        "ci.yml",
+        &format!(
+            "jobs:\n  a:\n    uses: o/r/.github/workflows/x.yml@main\n    with:\n      runs-on: {MERGE_LIGHT}\n"
+        ),
+    )]);
+    assert_eq!(
+        keys(&self_hosted_with(&call, &set)),
+        ["cf-2g", "cf-deploy,cf-gate"]
+    );
+    let shard = "${{ matrix.shard == 'build' && 'cf-4g' || startsWith(github.ref, 'refs/heads/release') && 'cf-6g' || 'cf-2g' }}";
+    assert_eq!(
+        keys(&self_hosted_with(&one_job(shard), &set)),
+        ["cf-2g", "cf-4g", "cf-6g"]
+    );
+}
+
+// added: what the reader leaves to the queue: more questions than it answers, another context, no label of ours.
+#[test]
+fn a_runs_on_that_asks_too_much_or_of_another_context_names_only_what_can_be_read() {
+    let six = vars(&[("M", "cf-6g")]);
+    let asks = |n: usize| {
+        let questions: Vec<String> = (0..n).map(|k| format!("github.actor != 'a{k}'")).collect();
+        one_job(&format!(
+            "${{{{ {} && vars.M || 'cf-4g' }}}}",
+            questions.join(" && ")
+        ))
+    };
+    assert_eq!(keys(&self_hosted_with(&asks(6), &six)), ["cf-4g", "cf-6g"]);
+    assert_eq!(
+        keys(&self_hosted_with(&asks(7), &six)),
+        ["cf-4g"],
+        "the seventh question has no answer"
+    );
+    let any: Vec<String> = (0..7).map(|k| format!("github.actor == 'a{k}'")).collect();
+    let any = one_job(&format!("${{{{ ({}) && vars.M || 'cf-4g' }}}}", any.join(" || ")));
+    assert_eq!(
+        keys(&self_hosted_with(&any, &six)),
+        ["cf-6g"],
+        "what only the seventh decides is not read"
+    );
+    for unread in [
+        "${{ env.OS == 'x' && vars.M || 'cf-4g' }}",
+        "${{ matrix.os }}",
+        "${{ inputs.runner || vars.M && matrix.os }}",
+        "${{ fromJSON(needs.scope.outputs.labels) }}",
+        "${{ github.run_attempt > 1 && vars.M || 'cf-4g' }}",
+        "${{ github.ref == 'x' && 'ubuntu-latest' || 'macos-15' }}",
+    ] {
+        assert_eq!(
+            keys(&self_hosted_with(&one_job(unread), &six)),
+            Vec::<String>::new(),
+            "{unread}"
+        );
+    }
+}
+
+/// A `runs-on` list as long as a file may be asks for no set, and costs the other jobs of its file nothing. One that
+/// repeats a label is as short as its distinct labels.
+#[test]
+fn a_label_list_as_long_as_its_file_is_no_set_and_leaves_the_other_jobs() {
+    let head = "on: push\njobs:\n  small:\n    runs-on: cf-2g\n  long:\n    runs-on:\n      - cf-4g\n";
+    let ask = "      - ${{ github.ref == 'refs/heads/main' && 'cf-4g' || 'self-hosted' }}\n";
+    let fill = |head: String, label: &dyn Fn(usize) -> String| {
+        let mut text = head;
+        for k in 0.. {
+            let line = format!("      - {}\n", label(k));
+            if text.len() + line.len() > cf_workflows::MAX_FILE_BYTES {
+                break;
+            }
+            text.push_str(&line);
+        }
+        assert!(text.len() > cf_workflows::MAX_FILE_BYTES - 100);
+        text
+    };
+    let sets = |text: String| -> Vec<Vec<String>> {
+        let files = BTreeMap::from([("ci.yml".to_string(), text.into_bytes())]);
+        self_hosted(&files)
+            .iter()
+            .map(|set| set.labels().to_vec())
+            .collect()
+    };
+    let small = || vec!["cf-2g".to_string()];
+    let distinct = |k: usize| format!("l{k}");
+    assert_eq!(sets(fill(head.to_string(), &distinct)), [small()]);
+    assert_eq!(
+        sets(fill(format!("{head}{}", ask.repeat(6)), &distinct)),
+        [small()]
+    );
+    let same = |_| "CF-4g".to_string();
+    assert_eq!(
+        sets(fill(head.to_string(), &same)),
+        [small(), vec!["cf-4g".to_string()]]
+    );
+}
