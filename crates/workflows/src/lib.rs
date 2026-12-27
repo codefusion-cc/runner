@@ -11,7 +11,7 @@ mod labels;
 mod size;
 
 pub use labels::{
-    DOCKER_LABEL, HOST_LABEL_RULE, LabelSet, MACOS_GPU_LABEL, MAX_FILE_BYTES, MAX_LABEL_BYTES,
+    DOCKER_LABEL, GATE_LABEL, HOST_LABEL_RULE, LabelSet, MACOS_GPU_LABEL, MAX_FILE_BYTES, MAX_LABEL_BYTES,
     MAX_SET_LABELS, POOL_LABEL, TRUSTED_LABEL, is_host_label, is_trusted_label, self_hosted,
     self_hosted_with,
 };

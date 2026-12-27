@@ -4002,6 +4002,44 @@ async fn a_runner_started_again_while_the_limit_is_used_up_serves_its_deploy_set
     assert_eq!(served(&rig), [set_name(&["cf-2g", "self-hosted"])]);
 }
 
+/// Every shared host has `cf-gate` and starts its jobs first, so a public repository gets no such set: a fork's pull
+/// request could name the label and go before every other job. It is told so, once, and a private one is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_repository_gets_no_cf_gate_set_and_is_told() {
+    const GATE_WORKFLOW: &str = "on: push\njobs:\n  plan:\n    runs-on: [cf-2g, cf-gate]\n    steps: []\n";
+    const PUBLIC_GATE: &str = "org/open: cf-gate jobs run for private repositories only";
+    let gate = vec!["cf-2g".to_string(), "cf-gate".into()];
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| {
+        config.policy.host_labels = vec!["cf-linux".into(), "cf-gate".into()];
+        config.policy.first_labels = vec!["cf-gate".into()];
+    })
+    .await;
+    rig.github.add_repo(OPEN, false);
+    for repo in [OPEN, REPO] {
+        rig.github.set_workflow(repo, "ci.yml", WORKFLOW);
+        rig.github.set_workflow(repo, "gate.yml", GATE_WORKFLOW);
+    }
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    assert!(
+        labels_served(&rig, REPO).contains(&gate),
+        "{:?}",
+        labels_served(&rig, REPO)
+    );
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_GATE).count(), 1, "{error}");
+
+    // No workflow names it now, but such a job is queued there by a branch of its own.
+    rig.github.set_workflow(OPEN, "gate.yml", WORKFLOW);
+    under_way_elsewhere(&rig, OPEN, &["cf-2g", "cf-gate"]);
+    rig.service.discover().await;
+    assert_eq!(labels_served(&rig, OPEN), build_only());
+    let error = rig.service.discovery_error().unwrap_or_default();
+    assert_eq!(error.matches(PUBLIC_GATE).count(), 1, "{error}");
+}
+
 /// The labels of each set the Runner serves of `repo`, sorted.
 fn labels_served(rig: &Rig, repo: &str) -> Vec<Vec<String>> {
     let mut sets: Vec<Vec<String>> = rig

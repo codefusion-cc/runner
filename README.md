@@ -106,7 +106,11 @@ A configuration file says what the Mac is:
   is always free for `runs-on: [cf-2g, cf-ops]`, and the tests go elsewhere).
 - Optional: `macos` (`{"store": "/Volumes/External/codefusion-runner/macos", "image": "v1",
   "image_sha256": "<sha256>"}`) for macOS jobs, below.
-- Optional: `first_labels` (`["cf-ops"]`): host labels whose jobs go first. A job that asks for one starts before
+- Optional: `first_labels` (`["cf-ops", "cf-gate"]`): host labels whose jobs go first. `cf-ops` is for a host's
+  plan and apply, `cf-gate` for the seconds a whole CI run waits for: the job that chooses what runs and the one that
+  gives the verdict. Every shared host that `only_labels` keeps for nothing else serves `cf-gate` for its private
+  repositories, named in `labels` or not; a public repository gets none, as a fork's pull request could name it and go
+  first. A job that asks for one starts before
   every job in line and, when the host's slots are full, on one machine beyond `max_machines` and the memory and CPU
   caps. It never stops a running job and never takes the memory the Mac keeps for itself. `[]` turns it off.
 - Optional: `hold_seconds` (120; 0 to 300): how long a job GitHub assigned that cannot start yet holds the host.

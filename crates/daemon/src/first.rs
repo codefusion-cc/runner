@@ -1,5 +1,6 @@
-//! Scale sets whose jobs go first: those that ask for a label of the Runner's `first_labels` (`cf-ops` unless the
-//! settings say otherwise), short and light jobs such as the plan and apply of a host's infrastructure.
+//! Scale sets whose jobs go first: those that ask for a label of the Runner's `first_labels` (`cf-ops` and
+//! `cf-gate` unless the settings say otherwise), short and light jobs such as the plan and apply of a host's
+//! infrastructure, or the seconds a whole CI run waits for: the choice of its jobs and its verdict.
 //!
 //! On a host whose slots other repositories' jobs keep full, such a job waited behind them for hours (the Mac host,
 //! 2026-11-30: one to three hours, every slot taken by jobs GitHub had assigned, which go first). Now its scale set

@@ -15,6 +15,9 @@ pub const POOL_LABEL: &str = "self-hosted";
 /// the size its other labels name (4 GB with none). Served only for the repositories a Runner is told to give
 /// Docker; a variable may name it (`CI_RUNNER_DOCKER=cf-docker`), like a size label.
 pub const DOCKER_LABEL: &str = "cf-docker";
+/// The host label of the jobs of seconds a whole CI run waits for, as `[cf-2g, cf-gate]`: every shared host has it,
+/// named in its file or not, and such jobs go first (the Runner's `first_labels`).
+pub const GATE_LABEL: &str = "cf-gate";
 
 /// The host label of a job that runs in a macOS machine with the Mac's GPU (Virtualization.framework's paravirtual
 /// Metal device) instead of a Linux one: WebGL and other GPU work that a Linux guest only emulates. A host offers it
