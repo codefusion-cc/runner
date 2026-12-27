@@ -9,10 +9,14 @@
 //! - at once, when GitHub hands it a job: its deploys come;
 //! - when a newer job is queued for it, [`HOLD_WAIT`] after the rest began at the earliest, so that the others have the
 //!   room for half the time however often held queues change.
+//!
+//! The merge sets (`cf-merge-4g` and the like) go first the same way, behind the deploy sets and with them as one lane
+//! ([`GoFirst`]): what the deploy sets used of the two minutes the merge sets do not have. But no merge set ends the
+//! precedence of the deploys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cf_budget::{HOLD_WAIT, Millis};
+use cf_budget::{HOLD_WAIT, Kind, Millis};
 
 use crate::traits::SetKey;
 
@@ -110,6 +114,62 @@ impl DeployFirst {
     }
 }
 
+/// Which deploy and merge sets go first: [`DeployFirst`] for the deploy sets by themselves, and for both as one lane,
+/// which says it for the merge sets.
+#[derive(Debug, Default)]
+pub(crate) struct GoFirst {
+    deploys: DeployFirst,
+    lane: DeployFirst,
+}
+
+impl GoFirst {
+    /// The clocks a set of this kind is counted on.
+    fn of(&mut self, kind: Kind) -> impl Iterator<Item = &mut DeployFirst> {
+        let deploys = (kind == Kind::Deploy).then_some(&mut self.deploys);
+        deploys.into_iter().chain([&mut self.lane])
+    }
+
+    /// [`DeployFirst::look`].
+    pub(crate) fn look(&mut self, now: Millis) {
+        self.deploys.look(now);
+        self.lane.look(now);
+    }
+
+    /// [`DeployFirst::may`]; never for an ordinary set.
+    pub(crate) fn may(&self, id: &SetKey, kind: Kind, now: Millis) -> bool {
+        match kind {
+            Kind::Deploy => self.deploys.may(id, now),
+            Kind::Merge => self.lane.may(id, now),
+            Kind::Ordinary => false,
+        }
+    }
+
+    /// [`DeployFirst::poll_ended`].
+    pub(crate) fn poll_ended(&mut self, id: &SetKey) {
+        self.deploys.poll_ended(id);
+        self.lane.poll_ended(id);
+    }
+
+    /// [`DeployFirst::offers`].
+    pub(crate) fn offers(&mut self, id: &SetKey, kind: Kind, now: Millis) {
+        self.of(kind).for_each(|first| first.offers(id, now));
+    }
+
+    /// [`DeployFirst::handed`].
+    pub(crate) fn handed(&mut self, id: &SetKey, kind: Kind, now: Millis) {
+        self.of(kind).for_each(|first| first.handed(id, now));
+    }
+
+    /// [`DeployFirst::queued_anew`].
+    pub(crate) fn queued_anew(&mut self, id: &SetKey, kind: Kind) -> bool {
+        let mut anew = false;
+        for first in self.of(kind) {
+            anew |= first.queued_anew(id);
+        }
+        anew
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +217,39 @@ mod tests {
             for eight in seconds.windows(480) {
                 let first = eight.iter().filter(|first| **first).count();
                 prop_assert!(first <= 255, "{first} s of 480 with {sets} sets");
+            }
+        }
+    }
+
+    proptest! {
+        /// Whatever merge sets do, held or handed jobs, no deploy set's place changes by it.
+        #[test]
+        fn no_merge_set_changes_when_a_deploy_set_goes_first(
+            steps in prop::collection::vec((0usize..4, 0u8..8), 100..500),
+        ) {
+            let (mut with, mut without) = (GoFirst::default(), GoFirst::default());
+            for (at, &(i, what)) in (0u64..).step_by(5).zip(&steps) {
+                let (id, now) = (set(i), Millis::secs(at));
+                let kind = if i < 2 { Kind::Deploy } else { Kind::Merge };
+                for (first, sees) in [(&mut with, true), (&mut without, kind == Kind::Deploy)] {
+                    first.look(now);
+                    if !sees {
+                        continue;
+                    }
+                    first.poll_ended(&id);
+                    match what {
+                        0 => first.handed(&id, kind, now),
+                        1 => {
+                            first.queued_anew(&id, kind);
+                        }
+                        _ if first.may(&id, kind, now) => first.offers(&id, kind, now),
+                        _ => {}
+                    }
+                }
+                for deploy in [set(0), set(1)] {
+                    let may = |first: &GoFirst| first.may(&deploy, Kind::Deploy, now);
+                    prop_assert_eq!(may(&with), may(&without), "{} s", at);
+                }
             }
         }
     }

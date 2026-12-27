@@ -24,7 +24,7 @@
 //! set's poll can show it, so on a host the queue keeps full a deploy waiting at GitHub never gets in. So a deploy size
 //! gets its place in line whatever sizes the host runs, one at a time, and on a host that overcommits its CPUs also
 //! when only the vCPUs our machines book keep it out; on a headless host, as for any size, only when the console names
-//! it.
+//! it. All of that goes for a merge size (`cf-merge-4g` and the like) too.
 //!
 //! A Mac decides alone only for the scale sets no headless host serves ([`Reach::Alone`]: a host label such as
 //! `cf-macos`, or macOS machines). The others' jobs ([`Reach::Pool`]) a host of the pool may run at once, so for them
@@ -94,10 +94,10 @@ pub struct Making {
     /// Until when no room is made after room that could not be made was given up.
     resting: Option<Millis>,
     /// Since when each size's polls have found no room.
-    starved: [Option<Millis>; 6],
+    starved: [Option<Millis>; Size::EVERY.len()],
     /// Since when jobs of each size have been passed, across their places in line and GitHub's take-backs, deploy sizes
     /// too, in the order of [`Size::EVERY`].
-    passed: [Option<Passed>; 6],
+    passed: [Option<Passed>; Size::EVERY.len()],
     /// The size the console named this host to make room for: on a headless host, and on a Mac for the scale sets a
     /// headless host serves too ([`Reach::Pool`]), the only one it offers a place for.
     named: Option<Size>,
@@ -242,9 +242,9 @@ impl Making {
                 let mut line = status.waiting.iter().filter(|waiter| !waiter.never).peekable();
                 let first = match line.peek() {
                     Some(first) if held_back(budget.settings(), first.why) => line.find(|waiter| {
-                        // A deploy that waits holds the host by itself, first in line: room made for it would add a
-                        // hold only once GitHub took it back, when nothing is here to hold for.
-                        !waiter.size.is_deploy()
+                        // A deploy or a merge job that waits holds the host by itself, first in line: room made for it
+                        // would add a hold only once GitHub took it back, when nothing is here to hold for.
+                        !waiter.size.goes_ahead()
                             && may_make(budget.settings(), named, waiter.size, Reach::Alone)
                             && worth(budget.settings(), &status, waiter.size)
                             && (!overdue(budget.settings(), waiter) || again[waiter.size.index()])
@@ -332,7 +332,7 @@ impl Making {
         // those come back as our machines end, and once here it goes first in line for them. Not one kept out by how
         // busy the cores are or how long machines wait for them: our machines ending need not bring those back.
         let held =
-            held_back(settings, Some(why)) || (size.is_deploy() && matches!(why, Refusal::Cpus { .. }));
+            held_back(settings, Some(why)) || (size.goes_ahead() && matches!(why, Refusal::Cpus { .. }));
         if !starved || self.rests(now) || !held || budget.slots() == 0 {
             return false;
         }
@@ -341,7 +341,7 @@ impl Making {
         // ([`Making::check`]), and the next freed room is its own. Another job of the size goes to the next host. The
         // place is by size, across scale sets: a deploy of one repository that waits withholds it from another
         // repository's deploy set of the same size, so deploys of one size get in one at a time on each host.
-        if size.is_deploy() && status.waiting.iter().any(|waiter| waiter.size == size) {
+        if size.goes_ahead() && status.waiting.iter().any(|waiter| waiter.size == size) {
             return false;
         }
         // A job of another size that waits has room made for it already ([`Making::check`]), unless it is one to make
@@ -433,7 +433,7 @@ fn held_back(settings: &Settings, why: Option<Refusal>) -> bool {
 /// deploy already in line here, which goes first, takes it.
 fn worth(settings: &Settings, status: &Status, size: Size) -> bool {
     !status.slots.is_empty()
-        && (size.is_deploy()
+        && (size.goes_ahead()
             || status
                 .slots
                 .iter()

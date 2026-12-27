@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use cf_budget::{
-    Assigned, Budget, Grant, Hold, Host, HostReading, Level, Millis, Now, Settings, Size, SlotId, Status,
-    Turn, Usage,
+    Assigned, Budget, Grant, Hold, Host, HostReading, Kind, Level, Millis, Now, Settings, Size, SlotId,
+    Status, Turn, Usage,
 };
 use cf_console_client::JobRef;
 use cf_ghapp::Clock;
@@ -21,7 +21,7 @@ use cf_lifecycle::{BreakerLimits, Effect, End, Event, Limits, Phase, Slot, Start
 use cf_vmhost::{JobRequest, JobState, OutOfMemory, Stage};
 
 use crate::caches::{self, CacheStore};
-use crate::deploy_first::DeployFirst;
+use crate::deploy_first::GoFirst;
 use crate::docker_check::{self, DockerCheck};
 use crate::ends::{EndKind, machine_end};
 use crate::evidence::Evidence;
@@ -262,6 +262,8 @@ pub struct Snapshot {
     pub cache_events: Vec<caches::CacheEvent>,
     /// The same of each deploy size, in the order of [`Size::DEPLOY`].
     pub deploy_rooms: [SizeRoom; 2],
+    /// The same of each merge size, in the order of [`Size::MERGE`].
+    pub merge_rooms: [SizeRoom; 3],
 }
 
 /// A job GitHub assigned that waits in line for room ([`Snapshot::line`]).
@@ -289,7 +291,10 @@ impl Snapshot {
 
     /// What one more machine of every size meets, in the order of [`Size::EVERY`].
     pub fn every_room(&self) -> impl Iterator<Item = &SizeRoom> {
-        self.rooms.iter().chain(&self.deploy_rooms)
+        self.rooms
+            .iter()
+            .chain(&self.deploy_rooms)
+            .chain(&self.merge_rooms)
     }
 
     /// What keeps one more machine of this size from starting although the Mac takes jobs and has slots left, in
@@ -336,11 +341,11 @@ const SAY_AGAIN_AFTER: Millis = Millis::mins(1);
 
 /// How many polls of different answers a size has: one for each [`Reach`], since only a scale set of
 /// [`Reach::Alone`] is offered a place in line on a Mac without the console naming its size.
-const LANES: usize = 12;
+const LANES: usize = 2 * Size::EVERY.len();
 
 /// Where the polls of `size` by scale sets of `reach` are kept in [`Offer`].
 fn lane(size: Size, reach: Reach) -> usize {
-    size.index() + if reach.pool() { 6 } else { 0 }
+    size.index() + if reach.pool() { Size::EVERY.len() } else { 0 }
 }
 
 /// Every lane of [`Offer`], with its size and reach.
@@ -369,12 +374,12 @@ struct Offer {
     /// When a look last told the listeners.
     told: Option<Millis>,
     /// What the log last said keeps a machine of each size from starting on the open Mac; nothing while one fits.
-    short: [Option<&'static str>; 6],
+    short: [Option<&'static str>; Size::EVERY.len()],
     /// The sizes, by reach ([`lane`]), whose last poll offered a place in line, which the log said.
     place: [bool; LANES],
     /// When the log last said so, which stays when a machine fits again: it is what [`SAY_AGAIN_AFTER`] counts
     /// from.
-    said: [Option<Millis>; 6],
+    said: [Option<Millis>; Size::EVERY.len()],
 }
 
 /// Room for one job of `size` a scale set's poll offered GitHub at `at`, the last of `polls` in a row that did (none
@@ -480,10 +485,11 @@ struct Inner<H> {
     demand: BTreeMap<SetKey, bool>,
     /// The scale sets whose jobs go first ([`crate::first::First`]) that asked for room.
     first_sets: BTreeSet<SetKey>,
-    /// The scale sets of a deploy size that offered room: one whose deploys were just queued asks again at once.
-    deploy_sets: BTreeSet<SetKey>,
+    /// The scale sets of a deploy or a merge size that offered room, with what their jobs are for: one whose jobs were
+    /// just queued asks again at once.
+    ahead_sets: BTreeMap<SetKey, Kind>,
     /// Which of them go before the others.
-    deploy_first: DeployFirst,
+    go_first: GoFirst,
     /// The newest job queued for each scale set, as the queue was last read: when it was queued, and its ID.
     newest: BTreeMap<SetKey, (i64, i64)>,
     /// For which size room is made.
@@ -609,8 +615,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 passed_over: BTreeMap::new(),
                 demand: BTreeMap::new(),
                 first_sets: BTreeSet::new(),
-                deploy_sets: BTreeSet::new(),
-                deploy_first: DeployFirst::default(),
+                ahead_sets: BTreeMap::new(),
+                go_first: GoFirst::default(),
                 newest: BTreeMap::new(),
                 making: Making::default(),
                 capped: BTreeMap::new(),
@@ -833,15 +839,17 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
     pub fn set_queues(&self, queues: BTreeMap<SetKey, Option<(i64, i64)>>) {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let mut deploy_anew = false;
+        let mut ahead_anew = false;
         for (id, newest) in &queues {
             let Some(newest) = newest else {
                 inner.newest.remove(id);
                 continue;
             };
             let before = inner.newest.insert(id.clone(), *newest);
-            if before.is_none_or(|before| before < *newest) && inner.deploy_sets.contains(id) {
-                deploy_anew |= inner.deploy_first.queued_anew(id);
+            if before.is_none_or(|before| before < *newest)
+                && let Some(&kind) = inner.ahead_sets.get(id)
+            {
+                ahead_anew |= inner.go_first.queued_anew(id, kind);
             }
         }
         let demand: BTreeMap<SetKey, bool> = queues
@@ -854,15 +862,15 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             .any(|(id, &wants)| wants && inner.demand.get(id) != Some(&true));
         let others_offer = inner.standing.keys().any(|id| demand.get(id) == Some(&false));
         // A scale set whose jobs go first offers its own room only while it has jobs queued: its poll asks again.
-        // So does a deploy set, which goes before the others only while it has jobs queued.
+        // So does a deploy or a merge set, which goes before the others only while it has jobs queued.
         let first_queued = demand.iter().any(|(id, &wants)| {
             wants
                 && inner.demand.get(id) != Some(&true)
-                && (inner.first_sets.contains(id) || inner.deploy_sets.contains(id))
+                && (inner.first_sets.contains(id) || inner.ahead_sets.contains_key(id))
         });
         inner.demand = demand;
         drop(guard);
-        if (queued_now && others_offer) || first_queued || deploy_anew {
+        if (queued_now && others_offer) || first_queued || ahead_anew {
             self.ring();
         }
     }
@@ -1842,7 +1850,8 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
             runner_id: None,
             scale_set_id,
             repo: repo.to_string(),
-            size: Some(size.label().to_string()),
+            // A Runner from before merge sizes would end a machine whose size it does not know.
+            size: Some(size.started().label().to_string()),
             docker: request.docker,
             cache_copy: None,
             macos: request.guest == cf_vmhost::GuestKind::MacOs,
@@ -2113,6 +2122,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         let budget = inner.budget.status(now);
         let rooms = Size::ALL.map(|size| Self::room(&inner, now, &budget, size));
         let deploy_rooms = Size::DEPLOY.map(|size| Self::room(&inner, now, &budget, size));
+        let merge_rooms = Size::MERGE.map(|size| Self::room(&inner, now, &budget, size));
         let open = budget.level == Level::Open;
         let reason = budget.closed_by.map_or("", |r| r.name()).to_string();
         Snapshot {
@@ -2183,6 +2193,7 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
                 .collect(),
             rooms,
             deploy_rooms,
+            merge_rooms,
             budget,
             caches: inner
                 .caches
@@ -2644,16 +2655,18 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
     fn offer_room(&self, set: &SetKey, size: Size, kind: Option<Capped>, reach: Reach) -> usize {
         let open = self.open_slots(size, reach);
         let mut inner = self.lock();
-        if size.is_deploy() && !inner.deploy_sets.contains(set) {
-            inner.deploy_sets.insert(set.clone());
+        if !size.goes_ahead() {
+            inner.ahead_sets.remove(set);
+        } else if !inner.ahead_sets.contains_key(set) {
+            inner.ahead_sets.insert(set.clone(), size.kind());
         }
         let now = inner.host.now();
         let wall = self.clock.now();
         // The poll this one replaces offers nothing any more, nor does one that has surely ended, nor waits a scale
         // set that no longer asks.
         let before = inner.standing.remove(set);
-        inner.deploy_first.look(now.elapsed);
-        inner.deploy_first.poll_ended(set);
+        inner.go_first.look(now.elapsed);
+        inner.go_first.poll_ended(set);
         let fresh = |at: SystemTime| wall.duration_since(at).unwrap_or(Duration::ZERO) < OFFER_STANDS;
         inner.standing.retain(|_, standing| fresh(standing.at));
         inner.passed_over.retain(|_, passed| fresh(passed.asked));
@@ -2665,22 +2678,23 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
         // A scale set with jobs queued takes no notice of the room offered to those without: they had none queued
         // when it was offered.
         let mine = wants(set);
-        // A deploy set with a deploy queued goes first, but not for ever while GitHub hands it none.
-        let deploys_first = |id: &SetKey| {
-            inner.deploy_sets.contains(id)
-                && inner.demand.get(id) == Some(&true)
-                && inner.deploy_first.may(id, now.elapsed)
+        // What a set goes before now: a deploy set with a deploy queued before every other, then a merge set with a job
+        // queued, but neither for ever while GitHub hands it none.
+        let kind_of = |id: &SetKey| inner.ahead_sets.get(id).copied().unwrap_or(Kind::Ordinary);
+        let place = |id: &SetKey| match kind_of(id) {
+            kind if inner.demand.get(id) == Some(&true) && inner.go_first.may(id, kind, now.elapsed) => kind,
+            _ => Kind::Ordinary,
         };
-        // A deploy set with no deploy known queued costs no other size its room: such a set gets a job seldom, and a
-        // job queued for another set now would wait for the next read of the queue. Nor does one GitHub hands none.
-        let idle_deploy =
-            |id: &SetKey| !size.is_deploy() && inner.deploy_sets.contains(id) && !deploys_first(id);
-        let counts = |id: &SetKey| id != set && (!mine || wants(id)) && !idle_deploy(id);
-        // A deploy set's poll with a deploy queued goes before every other: it takes no notice of the room offered to
-        // sets of other sizes, which wait behind it in line if GitHub hands them a job too. One whose queue is unread
-        // takes its turn as any set does, or an idle one would keep a full host from every other size.
-        let deploy = deploys_first(set);
-        let ahead = |id: &SetKey| !deploy || deploys_first(id);
+        // A deploy or a merge set with no job known queued costs the sets behind it no room: such a set gets a job
+        // seldom, and a job queued for another set now would wait for the next read of the queue. Nor does one GitHub
+        // hands none.
+        let idle_ahead = |id: &SetKey| kind_of(id) > size.kind() && place(id) == Kind::Ordinary;
+        let counts = |id: &SetKey| id != set && (!mine || wants(id)) && !idle_ahead(id);
+        // A poll that goes first takes no notice of the room offered to sets behind it, which wait behind it in line if
+        // GitHub hands them a job too. One whose queue is unread takes its turn as any set does, or an idle one would
+        // keep a full host from every other size.
+        let mine_at = place(set);
+        let ahead = |id: &SetKey| place(id) >= mine_at;
         let mut others: Vec<Size> = inner
             .standing
             .iter()
@@ -2734,10 +2748,10 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
             return 0;
         }
         inner.passed_over.remove(set);
-        if deploy {
-            inner.deploy_first.offers(set, now.elapsed);
+        if mine_at > Kind::Ordinary {
+            inner.go_first.offers(set, mine_at, now.elapsed);
         }
-        // Room a deploy takes from polls of other sizes in flight: they end, and ask again beside it.
+        // Room a deploy or a merge job takes from polls of other sizes in flight: they end, and ask again beside it.
         let crowded = before.is_none() && !behind.is_empty() && {
             let mut all = others.clone();
             all.extend(&behind);
@@ -2769,8 +2783,8 @@ impl<H: Host + Send, V: Vms> Slots for Machines<H, V> {
     fn withdraw_offer(&self, set: &SetKey) {
         let mut inner = self.lock();
         let now = inner.host.now().elapsed;
-        inner.deploy_first.look(now);
-        inner.deploy_first.poll_ended(set);
+        inner.go_first.look(now);
+        inner.go_first.poll_ended(set);
         inner.standing.remove(set);
         inner.passed_over.remove(set);
     }
@@ -2831,9 +2845,9 @@ impl<H: Host + Send, V: Vms> Hosts for Machines<H, V> {
         self.store.save(&record);
         let mut inner = self.lock();
         let set = (repo.to_string(), scale_set_id);
-        if inner.deploy_sets.contains(&set) {
+        if let Some(&kind) = inner.ahead_sets.get(&set) {
             let now = inner.host.now().elapsed;
-            inner.deploy_first.handed(&set, now);
+            inner.go_first.handed(&set, kind, now);
         }
         inner.intents.insert(name.to_string(), (record, false));
     }

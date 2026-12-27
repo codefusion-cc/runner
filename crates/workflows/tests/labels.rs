@@ -1206,3 +1206,56 @@ fn a_label_list_as_long_as_its_file_is_no_set_and_leaves_the_other_jobs() {
         [small(), vec!["cf-4g".to_string()]]
     );
 }
+
+/// The merge sizes, `cf-merge-2g` and the like: sizes of machine, never labels a host of its own must have.
+#[test]
+fn a_merge_label_is_a_size_of_its_twin_and_no_host_label() {
+    for (label, gb) in [("cf-merge-2g", 2), ("cf-merge-4g", 4), ("CF-MERGE-6G", 6)] {
+        let set = LabelSet::new([label]);
+        assert_eq!(size_gb(&set), Ok(gb), "{label}");
+        assert_eq!(set.host_labels().count(), 0, "{label}");
+        let yaml = format!("jobs:\n  a:\n    runs-on: {label}\n");
+        assert_eq!(
+            keys(&self_hosted(&files(&[("ci.yml", &yaml)]))),
+            [label.to_lowercase()]
+        );
+    }
+    assert!(
+        size_gb(&LabelSet::new(["cf-merge-4g", "cf-4g"])).is_err(),
+        "a merge size and its twin are two sizes"
+    );
+    assert!(size_gb(&LabelSet::new(["cf-merge-4g", "cf-deploy-4g"])).is_err());
+}
+
+/// The lines of a ci.yml whose first job says whether its run holds up a merge, one with its matrix value as well: no
+/// label they name is lost, merge or ordinary, with the variables set or not.
+#[test]
+fn the_lines_of_a_ci_that_asks_its_scope_job_keep_every_label_they_name() {
+    let light = "${{ needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_LIGHT || vars.CI_RUNNER_LIGHT || 'cf-2g' }}";
+    let heavy = "${{ needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_HEAVY || 'cf-4g' }}";
+    let list = "${{ fromJSON(needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_HEAVY_LIST || vars.CI_RUNNER_HEAVY_LIST || '[\"self-hosted\",\"cf-4g\",\"cf-linux\"]') }}";
+    let matrix = "${{ matrix.shard == 'ci-runner' && needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_HEAVY || matrix.shard == 'ci-runner' && 'cf-4g' || needs.scope.outputs.merge == 'true' && vars.CI_RUNNER_MERGE_LIGHT || 'cf-2g' }}";
+    let set = vars(&[
+        ("CI_RUNNER_MERGE_LIGHT", "cf-merge-2g"),
+        ("CI_RUNNER_MERGE_HEAVY", "cf-merge-4g"),
+        ("CI_RUNNER_MERGE_HEAVY_LIST", r#"["cf-merge-4g","cf-linux"]"#),
+    ]);
+    let all_four = &["cf-2g", "cf-4g", "cf-merge-2g", "cf-merge-4g"][..];
+    for (line, unset, with) in [
+        (light, &["cf-2g"][..], &["cf-2g", "cf-merge-2g"][..]),
+        (heavy, &["cf-4g"], &["cf-4g", "cf-merge-4g"]),
+        (
+            list,
+            &["cf-4g,cf-linux,self-hosted"],
+            &["cf-4g,cf-linux,self-hosted", "cf-linux,cf-merge-4g"],
+        ),
+        (matrix, &["cf-2g", "cf-4g"], all_four),
+    ] {
+        assert_eq!(
+            keys(&self_hosted_with(&one_job(line), &vars(&[]))),
+            unset,
+            "{line}"
+        );
+        assert_eq!(keys(&self_hosted_with(&one_job(line), &set)), with, "{line}");
+    }
+}

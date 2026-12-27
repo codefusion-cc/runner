@@ -13828,6 +13828,153 @@ async fn the_label_lists_a_merge_may_take_have_their_sets_and_a_mac_keeps_off_cf
     }
 }
 
+/// The merge labels a run may take by a variable have their sets beside the ordinary ones, each with its own size. A
+/// host without `cf-linux` leaves the list that asks for it alone. A public repository's are ordinary jobs: a fork's
+/// pull request could name the label and go before every one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_labels_have_their_sets_and_go_before_nobody_in_a_public_repository() {
+    const JOBS: &str = r#"
+on: push
+jobs:
+  light:
+    runs-on: ${{ needs.scope.outputs.merge == 'true' && vars.MERGE_LIGHT || 'cf-2g' }}
+    steps: []
+  build:
+    runs-on: ${{ fromJSON(needs.scope.outputs.merge == 'true' && vars.MERGE_LIST || '["cf-4g","cf-linux"]') }}
+    steps: []
+"#;
+    for host in ["cf-linux", "cf-macos"] {
+        let mut rig = Rig::new(4).await;
+        rig.configure(move |config| config.policy.host_labels = vec![host.into()])
+            .await;
+        rig.github.add_repo(OPEN, false);
+        for repo in [REPO, OPEN] {
+            rig.github.set_workflow(repo, "ci.yml", JOBS);
+            rig.github.set_variable(repo, "MERGE_LIGHT", "cf-merge-2g");
+            rig.github
+                .set_variable(repo, "MERGE_LIST", r#"["cf-merge-4g","cf-linux"]"#);
+        }
+        rig.service.discover().await;
+        let sizes = |repo: &str| -> Vec<(String, Size)> {
+            let sets = rig.service.sets().into_iter().filter(|set| set.repo == repo);
+            let mut sizes: Vec<_> = sets.map(|set| (set.labels.join(","), set.size)).collect();
+            sizes.sort_by(|a, b| a.0.cmp(&b.0));
+            sizes
+        };
+        let of = |light: Size, list: Size| -> Vec<(String, Size)> {
+            let all = [
+                ("cf-2g", Size::G2),
+                ("cf-4g,cf-linux", Size::G4),
+                ("cf-linux,cf-merge-4g", list),
+                ("cf-merge-2g", light),
+            ];
+            let served = all
+                .iter()
+                .filter(|(labels, _)| host == "cf-linux" || !labels.contains("linux"));
+            served
+                .map(|(labels, size)| ((*labels).to_string(), *size))
+                .collect()
+        };
+        assert_eq!(sizes(REPO), of(Size::Merge2, Size::Merge4), "{host}");
+        assert_eq!(sizes(OPEN), of(Size::G2, Size::G4), "{host}, public");
+        assert_eq!(rig.service.discovery_error(), None, "{host}");
+        // One made private, then public again, is served as what it is at the next look.
+        for (private, want) in [
+            (true, of(Size::Merge2, Size::Merge4)),
+            (false, of(Size::G2, Size::G4)),
+        ] {
+            rig.github.set_private(OPEN, private);
+            rig.service.discover().await;
+            assert_eq!(sizes(OPEN), want, "{host}, private: {private}");
+        }
+    }
+}
+
+/// A fork's queued merge job puts no merge set first on a private repository; the repository's own does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forks_queued_merge_job_makes_no_demand() {
+    let rig = Rig::new(2).await;
+    rig.github.set_workflow(
+        REPO,
+        "batch.yml",
+        "on: push\njobs:\n  a:\n    runs-on: cf-merge-2g\n  b:\n    runs-on: cf-merge-4g\n",
+    );
+    let fork = rig
+        .github
+        .queue_job_at(REPO, &["cf-merge-2g"], "quick", "refs/pull/7/merge");
+    rig.github.from_fork(fork);
+    rig.github
+        .queue_job_at(REPO, &["cf-merge-4g"], "quick", "refs/pull/8/merge");
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    rig.service.look_at_queue().await;
+    let key = |label: &str| {
+        let set = rig
+            .github
+            .scale_sets()
+            .into_iter()
+            .find(|set| set.labels == [label])
+            .expect("the merge set");
+        (REPO.to_string(), set.id)
+    };
+    assert_eq!(
+        rig.machines.queued(&key("cf-merge-2g")),
+        Some(false),
+        "the fork's"
+    );
+    assert_eq!(
+        rig.machines.queued(&key("cf-merge-4g")),
+        Some(true),
+        "the branch's"
+    );
+}
+
+/// A merge job's machine is its twin's in every report and record: a console and a Runner that know no merge size, one
+/// rolled back to say, read a cf-4g. A Runner started again keeps the machine and its job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_jobs_machine_is_reported_and_kept_as_its_twins() {
+    let mut rig = Rig::new(4).await;
+    rig.github.set_workflow(
+        REPO,
+        "ci.yml",
+        "on: push\njobs:\n  a:\n    runs-on: cf-merge-4g\n    steps: []\n",
+    );
+    rig.service.discover().await;
+    sessions_for(&rig, 1).await;
+    let job = rig.github.queue_job(REPO, &["cf-merge-4g"], "batch");
+    rig.settles("a machine for the merge job", || {
+        rig.github.github_looks();
+        rig.standing().len() == 1
+    })
+    .await;
+    let runner = rig.standing()[0].clone();
+    rig.github.start_job(&runner);
+    let sizes = |report: &Value| -> (Vec<Value>, Vec<Value>) {
+        let of = |list: &str| {
+            report["status"][list]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|entry| entry["size"].clone())
+                .collect()
+        };
+        (of("runners"), of("sizes"))
+    };
+    let said = sizes(&rig.report());
+    assert_eq!(said.0, [json!("cf-4g")], "the machine");
+    assert!(
+        said.1
+            .iter()
+            .all(|size| !size.as_str().expect("a label").contains("merge")),
+        "{:?}",
+        said.1
+    );
+    rig.restart().await;
+    assert_eq!(rig.standing(), std::slice::from_ref(&runner), "kept");
+    assert_eq!(sizes(&rig.report()).0, [json!("cf-4g")]);
+    assert_eq!(rig.github.job_state(job), Some(JobState::Running(runner)));
+}
+
 /// A variable changes while a job of its old list is queued: a host with room keeps the very set the job waits for. A
 /// full one closes it, since it reads no queue, and makes it again once it has room; the job runs then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

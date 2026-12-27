@@ -1180,7 +1180,7 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             github: shared.kept_said.lock().expect("kept said").clone(),
             sizes: snapshot
                 .every_room()
-                .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
+                .filter(|room| self.says_room_of(room.size))
                 .map(|room| StatusSize {
                     size: room.size.label().to_string(),
                     free: room.free,
@@ -1715,17 +1715,18 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
         let shared = &self.shared;
         let machine = &shared.config.machine;
 
-        // Listeners first, so a set one made at GitHub before it stopped is listed below and deleted with the rest.
+        // Listeners first, so a set one made at GitHub before it stopped is listed below and deleted with the rest. One
+        // whose size changed is served anew: a merge set of a repository made public goes before nobody any more.
         let unwanted: Vec<String> = shared
             .serving
             .lock()
             .expect("serving")
             .iter()
             .filter(|(name, serving)| {
-                let repo = &serving.state.lock().expect("set").repo;
-                !wanted.contains_key(*name)
-                    && !unread.contains(repo)
-                    && only.is_none_or(|only| only.contains(repo))
+                let state = serving.state.lock().expect("set");
+                wanted.get(*name).is_none_or(|want| want.size != state.size)
+                    && !unread.contains(&state.repo)
+                    && only.is_none_or(|only| only.contains(&state.repo))
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2018,14 +2019,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             for job in waiting.jobs {
                 let set = job.set;
                 let set_name = scale_set_name(machine, name, &set);
-                // A fork's job too: it runs on main's sets. But it never puts a deploy set first: a deploy holds the
-                // repository's deploy tokens, and no stranger's job may go before every other one for them.
-                let fork_deploy = job.from_fork
-                    && set
-                        .labels()
-                        .iter()
-                        .any(|label| cf_workflows::is_deploy_label(label));
-                if !job.queued.is_empty() && !fork_deploy {
+                // A fork's job too: it runs on main's sets. But it never puts a deploy or a merge set first: a deploy
+                // holds the repository's deploy tokens, and no stranger's job may go before every other one.
+                let fork_ahead = job.from_fork
+                    && set.labels().iter().any(|label| {
+                        cf_workflows::is_deploy_label(label) || cf_workflows::is_merge_label(label)
+                    });
+                if !job.queued.is_empty() && !fork_ahead {
                     let queued = queue
                         .queued
                         .jobs
@@ -2079,6 +2079,13 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             queued.jobs.sort_unstable();
         }
         queue
+    }
+
+    /// Whether the reports list the room of `size`: a host that serves no deploy sets says nothing of them, and none
+    /// says it of a merge size, whose room is its twin's. The console takes a size for the number of its label, which
+    /// `cf-merge-4g` has none of, and would count it as a smaller one than any.
+    fn says_room_of(&self, size: Size) -> bool {
+        !size.is_merge() && (self.shared.config.policy.deploy_sets || !size.is_deploy())
     }
 
     /// The size of the machines this host serves a repository's label set with, or why it serves none: none when
@@ -2138,7 +2145,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
             .ok_or(None)?;
         // Not offered to GitHub at all: a job nobody here can run is left to the other Macs.
         settings.can_run(size).map_err(|refusal| Some(refusal.name()))?;
-        Ok(size)
+        // A public repository's merge job is one of its twin's size: a fork's pull request could name the label too, and
+        // no stranger's job goes before every ordinary one.
+        Ok(if repo.private { size } else { size.started() })
     }
 
     /// The repositories of a kept list as they may be served now, and the names of those whose sets close. Every one
@@ -3345,10 +3354,9 @@ impl<H: Host + Send + 'static, V: Vms + 'static> Service<H, V> {
                 idle_with_jobs_waiting_seconds,
                 idle_with_jobs_waiting_reason: idle_with_jobs_waiting_reason
                     .map(|reason| cut(reason, STATUS_TEXT_MAX)),
-                // A host that serves no deploy sets says nothing of them.
                 sizes: snapshot
                     .every_room()
-                    .filter(|room| shared.config.policy.deploy_sets || !room.size.is_deploy())
+                    .filter(|room| self.says_room_of(room.size))
                     .map(|room| SizeStatus {
                         size: room.size.label().to_string(),
                         free: room.free.map_or(-1, i64::from),

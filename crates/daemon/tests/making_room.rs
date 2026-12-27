@@ -948,36 +948,38 @@ async fn a_job_in_line_of_a_size_the_settings_no_longer_run_lacks_what_the_sizes
     w.m.withdraw(cf6g);
 }
 
-/// A cf-deploy-4g job on a Mac that cf-2g jobs keep full holds the Mac by itself, first in line, with no room made for
+/// A cf-deploy-4g or cf-merge-4g job on a Mac that cf-2g jobs keep full holds the Mac by itself, first in line, with no room made for
 /// it: the cf-2g jobs that keep coming wait, and it starts once the machine beside it ends.
 #[tokio::test]
-async fn a_cf_deploy_4g_that_waits_holds_the_mac_first_in_line() {
-    let log = Log::start();
-    let settings = mac16();
-    let mut w = World::on(settings.clone());
-    let runner = w.running_sized(Size::G2).await;
-    let held = settings.host_bytes(Size::G2);
-    // Room for one more cf-2g machine beside the one still to take its memory, and not for a cf-4g one.
-    let available = settings.away.floor_bytes + 2 * held + GIB / 2;
-    w.m.with_host(|host| host.set(|r| r.available_bytes = available));
-    pass(&w.m, 1);
-    assert_eq!(w.m.open_slots(Size::G2, Reach::Alone), 1);
+async fn a_deploy_or_a_merge_job_that_waits_holds_the_mac_first_in_line() {
+    for size in [Size::Deploy4, Size::Merge4] {
+        let log = Log::start();
+        let settings = mac16();
+        let mut w = World::on(settings.clone());
+        let runner = w.running_sized(Size::G2).await;
+        let held = settings.host_bytes(Size::G2);
+        // Room for one more cf-2g machine beside the one still to take its memory, and not for a cf-4g one.
+        let available = settings.away.floor_bytes + 2 * held + GIB / 2;
+        w.m.with_host(|host| host.set(|r| r.available_bytes = available));
+        pass(&w.m, 1);
+        assert_eq!(w.m.open_slots(Size::G2, Reach::Alone), 1);
 
-    let (deploy, why) = waits(w.m.claim(Size::Deploy4, None));
-    assert_eq!(why, "memory");
-    pass(&w.m, 1);
-    assert_eq!(
-        w.m.reserve(Size::G2).map_err(|e| e.0),
-        Err("assigned-first".into())
-    );
-    assert!(polls(&w, Size::G2, 60).iter().all(|offered| *offered == 0));
-    assert!(log.lines("smaller ones keep taking").is_empty(), "room was made");
+        let (ahead, why) = waits(w.m.claim(size, None));
+        assert_eq!(why, "memory");
+        pass(&w.m, 1);
+        assert_eq!(
+            w.m.reserve(Size::G2).map_err(|e| e.0),
+            Err("assigned-first".into())
+        );
+        assert!(polls(&w, Size::G2, 60).iter().all(|offered| *offered == 0));
+        assert!(log.lines("smaller ones keep taking").is_empty(), "room was made");
 
-    w.parts.vms.end(job_name(&runner), End::Ok);
-    w.github(EventKind::Completed, &runner, "succeeded");
-    w.m.with_host(|host| host.set(|r| r.available_bytes = available + held));
-    pass(&w.m, 2);
-    assert!(w.m.ready(deploy), "the deploy got the room");
+        w.parts.vms.end(job_name(&runner), End::Ok);
+        w.github(EventKind::Completed, &runner, "succeeded");
+        w.m.with_host(|host| host.set(|r| r.available_bytes = available + held));
+        pass(&w.m, 2);
+        assert!(w.m.ready(ahead), "{size:?} got the room");
+    }
 }
 
 // A Mac decides alone only for the scale sets no headless host serves: a host label (`cf-macos` and the like) or
@@ -1937,37 +1939,39 @@ async fn on_a_host_that_overcommits_and_is_full_by_memory_the_named_deploy_takes
 // waits first in line, past its hold, and starts when a machine ends and gives its vCPUs back, before its set's next
 // job.
 #[tokio::test]
-async fn on_a_host_that_overcommits_and_is_full_by_booked_vcpus_the_named_deploy_gets_its_place_and_the_cores()
- {
-    let (w, runners) = overcommitted_by_cpus(4, 0).await;
-    assert_eq!(w.m.snapshot().room(Size::Deploy4).why, Some("cpus"));
-    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "not named");
-    w.m.make_room_for(Some(Size::Deploy4));
-    assert_eq!(deploy_offer(&w, Size::Deploy4), (1, true), "named");
-    let deploy = assigned(&w, Size::Deploy4);
-    pass(&w.m, 10 * 60);
-    assert_eq!(deploy_offer(&w, Size::Deploy4), (0, false), "one place");
-    let refill = assigned(&w, Size::G4);
-    pass(&w.m, 60);
-    assert!(!w.m.ready(refill), "nothing passes it while the vCPUs are booked");
-    machine_ends(&w, &runners[0]);
-    let mut first = None;
-    for second in 0..120 {
-        pass(&w.m, 1);
-        match (w.m.ready(deploy), w.m.ready(refill)) {
-            (true, _) => {
-                first = Some(("deploy", second));
-                break;
+async fn on_a_host_that_overcommits_and_is_full_by_booked_vcpus_a_named_deploy_or_merge_size_gets_its_place()
+{
+    for size in [Size::Deploy4, Size::Merge4] {
+        let (w, runners) = overcommitted_by_cpus(4, 0).await;
+        assert_eq!(w.m.snapshot().room(size).why, Some("cpus"));
+        assert_eq!(deploy_offer(&w, size), (0, false), "not named");
+        w.m.make_room_for(Some(size));
+        assert_eq!(deploy_offer(&w, size), (1, true), "named");
+        let ahead = assigned(&w, size);
+        pass(&w.m, 10 * 60);
+        assert_eq!(deploy_offer(&w, size), (0, false), "one place");
+        let refill = assigned(&w, Size::G4);
+        pass(&w.m, 60);
+        assert!(!w.m.ready(refill), "nothing passes it while the vCPUs are booked");
+        machine_ends(&w, &runners[0]);
+        let mut first = None;
+        for second in 0..120 {
+            pass(&w.m, 1);
+            match (w.m.ready(ahead), w.m.ready(refill)) {
+                (true, _) => {
+                    first = Some(("it", second));
+                    break;
+                }
+                (false, true) => {
+                    first = Some(("its set's next job", second));
+                    break;
+                }
+                _ => {}
             }
-            (false, true) => {
-                first = Some(("its set's next job", second));
-                break;
-            }
-            _ => {}
         }
+        assert_eq!(first.map(|(who, _)| who), Some("it"), "{size:?} {first:?}");
+        w.m.withdraw(refill);
     }
-    assert_eq!(first.map(|(who, _)| who), Some("deploy"), "{first:?}");
-    w.m.withdraw(refill);
 }
 
 // added: the same host short only of cores to spare, its vCPUs not all booked, offers a named deploy no place: cores
@@ -2179,5 +2183,47 @@ proptest! {
             }
             Ok(())
         })?;
+    }
+}
+
+/// A merge size gets the place a deploy gets: on a full headless host, whatever sizes it runs, only when the
+/// console names it. The merge job GitHub hands there takes the next room, before the ended machine's set's next job,
+/// and a deploy that comes meanwhile goes before it.
+#[tokio::test]
+async fn a_named_merge_size_gets_its_place_and_the_next_room_and_a_deploy_goes_before_it() {
+    for size in Size::MERGE {
+        let twin = size.started();
+        let (w, runners) = {
+            let mut w = World::on(gcp_settings());
+            let mut runners = Vec::new();
+            for _ in 0..3 {
+                runners.push(w.running_sized(Size::G4).await);
+            }
+            pass(&w.m, 1);
+            (w, runners)
+        };
+        assert!(w.m.snapshot().room(size).why.is_some(), "{size:?}: full");
+        assert_eq!(deploy_offer(&w, size), (0, false), "{size:?}: not named");
+        w.m.make_room_for(Some(size));
+        assert_eq!(deploy_offer(&w, size), (1, true), "{size:?}: named");
+        assert!(!deploy_offer(&w, twin).1, "{size:?}: its twin is not named");
+        let merge = assigned(&w, size);
+        assert_eq!(deploy_offer(&w, size), (0, false), "{size:?}: one place");
+        let refill = assigned(&w, Size::G4);
+        if size == Size::Merge6 {
+            // One machine's end leaves too little for it: nothing smaller takes that room.
+            machine_ends(&w, &runners[0]);
+            assert!(!w.m.ready(merge) && !w.m.ready(refill));
+            machine_ends(&w, &runners[1]);
+            assert!(w.m.ready(merge), "the second leaves enough");
+        } else {
+            let deploy = assigned(&w, Size::Deploy4);
+            machine_ends(&w, &runners[0]);
+            assert!(w.m.ready(deploy), "{size:?}: the deploy first");
+            assert!(!w.m.ready(merge) && !w.m.ready(refill));
+            machine_ends(&w, &runners[1]);
+            assert!(w.m.ready(merge), "{size:?}: then the merge job");
+        }
+        assert!(!w.m.ready(refill), "{size:?}: the ordinary job still waits");
     }
 }
