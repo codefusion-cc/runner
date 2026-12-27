@@ -1155,6 +1155,7 @@ fn a_runs_on_that_asks_too_much_or_of_another_context_names_only_what_can_be_rea
     for unread in [
         "${{ env.OS == 'x' && vars.M || 'cf-4g' }}",
         "${{ matrix.os }}",
+        "[cf-2g, \"${{ toJSON(needs.a.outputs.l) }}\"]",
         "${{ inputs.runner || vars.M && matrix.os }}",
         "${{ fromJSON(needs.scope.outputs.labels) }}",
         "${{ github.run_attempt > 1 && vars.M || 'cf-4g' }}",

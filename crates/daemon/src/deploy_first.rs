@@ -7,14 +7,18 @@
 //! others no room, as one with nothing queued. One goes first again before that:
 //!
 //! - at once, when GitHub hands it a job: its deploys come;
-//! - when a newer job is queued for it, [`HOLD_WAIT`] after the rest began at the earliest, so that the others have the
-//!   room for half the time however often held queues change.
+//! - when a newer job is queued for it, in the rest or before it, that has not gone first for [`HOLD_WAIT`] itself;
+//!   but [`HOLD_WAIT`] after the rest began at the earliest.
+//!
+//! The time counts anew once none of them went first for [`HOLD_WAIT`]: a deploy offered here for a moment and taken by
+//! another host costs a later one nothing. So between two turns of [`HOLD_WAIT`] at most the others have the room for
+//! [`HOLD_WAIT`] at least, half the time, however often held queues change.
 //!
 //! The merge sets (`cf-merge-4g` and the like) go first the same way, behind the deploy sets and with them as one lane
 //! ([`GoFirst`]): what the deploy sets used of the two minutes the merge sets do not have. But no merge set ends the
 //! precedence of the deploys.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use cf_budget::{HOLD_WAIT, Kind, Millis};
 
@@ -42,13 +46,15 @@ pub(crate) struct DeployFirst {
     tried: BTreeMap<SetKey, Tried>,
     /// How long any of them offered room first without a job for one, as of the last look.
     waited: Millis,
+    /// Until when one of them last did.
+    last: Millis,
     looked: Millis,
     /// Since when they go before nobody.
     rests: Option<Millis>,
     /// The sets GitHub handed a job, and when.
     handed: BTreeMap<SetKey, Millis>,
-    /// The sets a newer job was queued for in a rest and that have not gone first since.
-    changed: BTreeSet<SetKey>,
+    /// The sets a newer job was queued for, and how long each offered room first since.
+    changed: BTreeMap<SetKey, Millis>,
 }
 
 impl DeployFirst {
@@ -61,20 +67,30 @@ impl DeployFirst {
         }
         let from = std::mem::replace(&mut self.looked, now);
         let mut longest = Millis(0);
-        for tried in self.tried.values_mut() {
+        for (id, tried) in &mut self.tried {
             let Some(at) = tried.at else { continue };
-            let passed = now.min(at.plus(POLL)).since(from.max(at));
+            let until = now.min(at.plus(POLL));
+            let passed = until.since(from.max(at));
             tried.waited = tried.waited.plus(passed);
             longest = longest.max(passed);
+            self.last = self.last.max(until);
+            if let Some(first) = self.changed.get_mut(id) {
+                *first = first.plus(passed);
+            }
         }
         self.waited = self.waited.plus(longest);
+        if now.since(self.last) >= HOLD_WAIT {
+            // The others had the room for as long.
+            self.waited = Millis(0);
+            self.tried.clear();
+        }
         if self.waited < HOLD_WAIT {
             return;
         }
         // One whose jobs come keeps its place until it waited that long itself.
         let (tried, handed) = (&self.tried, &mut self.handed);
         handed.retain(|id, _| tried.get(id).is_none_or(|tried| tried.waited < HOLD_WAIT));
-        self.changed.retain(|id| !self.tried.contains_key(id));
+        self.changed.retain(|_, first| *first < HOLD_WAIT);
         self.tried.retain(|id, _| self.handed.contains_key(id));
         self.waited = Millis(0);
         self.rests = Some(now);
@@ -83,7 +99,7 @@ impl DeployFirst {
     /// Whether this deploy set, which has a deploy queued, goes before the others now.
     pub(crate) fn may(&self, id: &SetKey, now: Millis) -> bool {
         self.rests.is_none_or(|since| {
-            self.handed.contains_key(id) || (self.changed.contains(id) && now.since(since) >= HOLD_WAIT)
+            self.handed.contains_key(id) || (self.changed.contains_key(id) && now.since(since) >= HOLD_WAIT)
         })
     }
 
@@ -110,7 +126,7 @@ impl DeployFirst {
 
     /// A newer job is queued for this set. Says whether that may let it go first again.
     pub(crate) fn queued_anew(&mut self, id: &SetKey) -> bool {
-        self.rests.is_some() && self.changed.insert(id.clone())
+        self.changed.insert(id.clone(), Millis(0)).is_none() && self.rests.is_some()
     }
 }
 
@@ -180,43 +196,50 @@ mod tests {
     }
 
     /// Held deploy sets, whatever they ask and whenever a job is queued for one, and however often the host has no room
-    /// in between, as seconds in which one of them goes first and offers room: at most four minutes and the seconds
-    /// between polls of any eight.
+    /// in between, as seconds in which one of them goes first and offers room. A poll nobody asks again stands no
+    /// longer than [`POLL`].
     fn first_seconds(sets: usize, steps: &[(usize, bool, bool)]) -> Vec<bool> {
         let mut deploys = DeployFirst::default();
-        let mut offering = vec![false; sets];
+        let mut offered = vec![None; sets];
         let mut seconds = Vec::new();
-        let mut at = 0;
-        for &(i, room, anew) in steps {
+        for (at, &(i, room, anew)) in (0u64..).step_by(5).zip(steps) {
             let (id, now) = (set(i % sets), Millis::secs(at));
             if anew {
                 deploys.queued_anew(&id);
             }
             deploys.look(now);
             deploys.poll_ended(&id);
-            offering[i % sets] = room && deploys.may(&id, now);
-            if offering[i % sets] {
+            offered[i % sets] = (room && deploys.may(&id, now)).then_some(now);
+            if offered[i % sets].is_some() {
                 deploys.offers(&id, now);
             }
-            for (i, offers) in offering.iter_mut().enumerate() {
-                *offers &= deploys.may(&set(i), now);
-            }
-            seconds.extend([offering.contains(&true); 5]);
-            at += 5;
+            let offers = (0..sets).any(|i| {
+                offered[i].is_some_and(|since| now.since(since) < POLL) && deploys.may(&set(i), now)
+            });
+            seconds.extend([offers; 5]);
         }
         seconds
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+
+        /// They go first for [`HOLD_WAIT`] at most between two spells of [`HOLD_WAIT`] at least in which none does. So
+        /// any stretch of four times that has them first for half of it at most: a third turn begins only after two
+        /// spells. The looks here fall on the seconds the clocks count, so no turn runs over.
         #[test]
         fn held_deploy_sets_together_leave_the_others_half_the_time(
             sets in 1usize..5,
-            steps in prop::collection::vec((0usize..5, prop::bool::weighted(0.9), prop::bool::weighted(0.3)), 200..600),
+            steps in prop::collection::vec(
+                (0usize..5, prop::bool::weighted(0.9), prop::bool::weighted(0.3)),
+                200..600,
+            ),
         ) {
+            let hold = usize::try_from(HOLD_WAIT.0 / 1000).expect("seconds");
             let seconds = first_seconds(sets, &steps);
-            for eight in seconds.windows(480) {
-                let first = eight.iter().filter(|first| **first).count();
-                prop_assert!(first <= 255, "{first} s of 480 with {sets} sets");
+            for stretch in seconds.windows(4 * hold) {
+                let first = stretch.iter().filter(|first| **first).count();
+                prop_assert!(first <= 2 * hold, "{first} s with {sets} sets");
             }
         }
     }
@@ -399,5 +422,88 @@ mod tests {
         deploys.offers(&set(0), Millis::secs(0));
         deploys.look(Millis::secs(3600));
         assert!(deploys.may(&set(0), Millis::secs(3600)), "70 s");
+    }
+
+    /// A deploy offered here for `offered` seconds from `at` on, in polls of 5 seconds, that another host took then.
+    /// Says for how many of them it went first.
+    fn taken_elsewhere(deploys: &mut DeployFirst, id: &SetKey, at: u64, offered: u64) -> u64 {
+        deploys.queued_anew(id);
+        let mut first = 0;
+        for at in (at..at + offered).step_by(5) {
+            deploys.look(Millis::secs(at));
+            deploys.poll_ended(id);
+            if deploys.may(id, Millis::secs(at)) {
+                deploys.offers(id, Millis::secs(at));
+                first += 5;
+            }
+        }
+        deploys.look(Millis::secs(at + offered));
+        deploys.poll_ended(id);
+        first
+    }
+
+    /// Deploys that other hosts took use up none of the time of one that comes two minutes later.
+    #[test]
+    fn deploys_other_hosts_took_cost_a_later_one_nothing() {
+        for (apart, first) in [(1200, 120), (155, 120), (154, 15)] {
+            let mut deploys = DeployFirst::default();
+            for k in 0..3 {
+                assert_eq!(
+                    taken_elsewhere(&mut deploys, &set(0), k * apart, 35),
+                    35,
+                    "{apart}"
+                );
+            }
+            assert_eq!(
+                taken_elsewhere(&mut deploys, &set(0), 3 * apart, 120),
+                first,
+                "{apart}"
+            );
+        }
+    }
+
+    /// Nor does a job handed to another set meanwhile bring that time back.
+    #[test]
+    fn a_job_handed_to_another_set_brings_no_old_time_back() {
+        let mut deploys = DeployFirst::default();
+        for at in [0, 1200, 2400] {
+            taken_elsewhere(&mut deploys, &set(0), at, 35);
+        }
+        assert_eq!(taken_on(&mut deploys, &set(0), 3600, 3620), 20);
+        deploys.handed(&set(1), Millis::secs(3620));
+        assert_eq!(taken_on(&mut deploys, &set(0), 3620, 3900), 100, "120 in all");
+    }
+
+    /// Deploys in quick succession use up the two minutes together; the newest, which did not have them itself, waits
+    /// behind the others for two, not ten.
+    #[test]
+    fn a_deploy_queued_before_the_rest_began_goes_first_again_after_two_minutes() {
+        let mut deploys = DeployFirst::default();
+        for k in 0..3 {
+            taken_elsewhere(&mut deploys, &set(0), k * 60, 35);
+        }
+        assert_eq!(
+            taken_elsewhere(&mut deploys, &set(0), 180, 135),
+            15,
+            "until 195 s"
+        );
+        assert!(!deploys.may(&set(0), Millis::secs(314)));
+        assert!(deploys.may(&set(0), Millis::secs(315)));
+        // It uses up what is left of its own two minutes and the lane's, and then is a held one: ten.
+        assert_eq!(taken_on(&mut deploys, &set(0), 315, 720), 120);
+    }
+
+    /// The seconds from `at` to `until` in which this set, which asks every 5, goes first.
+    fn taken_on(deploys: &mut DeployFirst, id: &SetKey, at: u64, until: u64) -> u64 {
+        let mut first = 0;
+        for at in (at..until).step_by(5) {
+            deploys.look(Millis::secs(at));
+            deploys.poll_ended(id);
+            if deploys.may(id, Millis::secs(at)) {
+                deploys.offers(id, Millis::secs(at));
+                first += 5;
+            }
+        }
+        first
     }
 }

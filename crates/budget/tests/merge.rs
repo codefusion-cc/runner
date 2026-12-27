@@ -169,3 +169,15 @@ fn room_made_for_an_ordinary_size_holds_no_merge_job_back() {
     assert_eq!((free(Size::G2), free(Size::Merge2)), (0, 2));
     starts(budget.assign(secs(60), Size::Merge2));
 }
+
+/// A merge job that fits does not start past a deploy that waits for more room: it would take a piece of it.
+#[test]
+fn a_merge_job_that_fits_waits_behind_a_deploy_that_does_not() {
+    let mut budget = open(host(6));
+    let running = starts(budget.assign(secs(60), Size::G4)).slot;
+    let deploy = assigned(&mut budget, 60, Size::Deploy4, "acme/shop");
+    let first = Err(Refusal::AssignedFirst { waiting: 1 });
+    assert_eq!(budget.fits(secs(60), Size::Merge2), first, "2 GB are free");
+    let merge = assigned(&mut budget, 60, Size::Merge2, "acme/shop");
+    assert_eq!(after_end(&mut budget, running, 61), [deploy, merge]);
+}

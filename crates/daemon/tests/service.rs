@@ -13749,6 +13749,90 @@ async fn on_a_host_short_only_of_busy_cores_the_named_deploy_stays_at_github() {
     assert_eq!(full.rig.github.job_state(full.deploy), Some(JobState::Available));
 }
 
+/// A host of one machine that runs a cf-2g job, with 12 more queued at GitHub and a cf-merge-2g after them. The console
+/// names the merge size to the host, or none. As each job ends the next starts: says which start is the merge job's, of
+/// the first ten.
+async fn start_of_a_merge_job(named: Option<&str>) -> Option<usize> {
+    const BUILD: &[&str] = &["cf-2g"];
+    const MERGE: &[&str] = &["cf-merge-2g"];
+    let rig = Rig::new(1).await;
+    rig.github.set_workflow(
+        REPO,
+        "ci.yml",
+        "on: push\njobs:\n  a:\n    runs-on: cf-2g\n  b:\n    runs-on: cf-merge-2g\n",
+    );
+    rig.service.discover().await;
+    sessions_for(&rig, 2).await;
+    rig.settles("the cf-2g set offers room", || {
+        rig.github.offers_room_to(REPO, BUILD)
+    })
+    .await;
+    rig.github.queue_job(REPO, BUILD, "build");
+    rig.settles("its machine", || rig.standing().len() == 1).await;
+    let mut runner = rig.standing()[0].clone();
+    rig.github.start_job(&runner);
+    rig.settles("full, and no poll offers room", || {
+        rig.machines.room_now() == Some(false) && !rig.github.offers_room(REPO)
+    })
+    .await;
+    for k in 0..12 {
+        rig.github.queue_job(REPO, BUILD, &format!("build {k}"));
+    }
+    let merge = rig.github.queue_job(REPO, MERGE, "batch");
+    rig.console.make_room_for(named);
+    answered_since(&rig, MACHINE).await;
+    if named.is_some() {
+        rig.settles("the merge set offers its place", || {
+            rig.github.offers_room_to(REPO, MERGE)
+        })
+        .await;
+    }
+    for start in 1..=10 {
+        rig.github.github_looks();
+        rig.finish(&runner, "succeeded");
+        rig.settles("the next machine", || {
+            rig.standing().iter().any(|standing| *standing != runner)
+        })
+        .await;
+        let standing = rig.standing();
+        runner = standing.into_iter().find(|next| *next != runner).expect("one");
+        rig.github.start_job(&runner);
+        if rig.github.job_state(merge) == Some(JobState::Running(runner.clone())) {
+            return Some(start);
+        }
+    }
+    assert_eq!(rig.github.job_state(merge), Some(JobState::Available));
+    None
+}
+
+/// On a host the queue keeps full GitHub hands each machine's room to the ended job's own set, so a merge job gets in
+/// only by the place its set offers once the console names its size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_job_gets_into_a_host_the_queue_keeps_full_once_the_console_names_it() {
+    let named = start_of_a_merge_job(Some("cf-merge-2g")).await;
+    assert!(matches!(named, Some(1 | 2)), "{named:?}");
+    assert_eq!(start_of_a_merge_job(None).await, None, "unnamed it waits");
+}
+
+/// Of the jobs a queue read finds for a set, the newest is what may bring its place before the others back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queue_read_says_which_job_of_a_set_is_the_newest() {
+    let mut rig = Rig::new(2).await;
+    rig.configure(|config| config.policy.deploy_sets = true).await;
+    rig.github.queue_job(REPO, &["cf-deploy"], "older");
+    let newest = rig.github.queue_job(REPO, &["cf-deploy"], "newer");
+    rig.service.discover().await;
+    sessions_for(&rig, 3).await;
+    rig.service.look_at_queue().await;
+    let sets = rig.service.sets();
+    let deploy = sets
+        .iter()
+        .find(|set| set.labels == ["cf-deploy"])
+        .expect("the deploy set");
+    let read = rig.machines.newest_queued(&(REPO.to_string(), deploy.id));
+    assert_eq!(read.map(|(_, id)| id), Some(newest));
+}
+
 /// What a repository's jobs ask for once its merges use the deploy labels: three lists from variables, which a run takes
 /// when its first job says a merge waits for it, each beside an ordinary set.
 const MERGE_WORKFLOW: &str = r#"

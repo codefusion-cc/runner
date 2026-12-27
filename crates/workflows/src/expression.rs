@@ -155,6 +155,8 @@ pub(crate) fn evaluate_each(label: &str, vars: &BTreeMap<String, String>) -> Vec
     };
     (0..1u32 << MAX_CONDITIONS)
         .filter_map(|answers| labels_of(value_of(&tokens, vars, Some(answers))?))
+        // An answer itself is no label: it stands for a value only the run knows.
+        .filter(|labels| !labels.iter().any(|label| label == "true" || label == "false"))
         .collect()
 }
 

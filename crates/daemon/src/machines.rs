@@ -882,6 +882,12 @@ impl<H: Host + Send, V: Vms> Machines<H, V> {
         self.lock().demand.get(set).copied()
     }
 
+    /// The newest job the queue's last read found for this scale set ([`Machines::set_queues`]).
+    #[doc(hidden)]
+    pub fn newest_queued(&self, set: &SetKey) -> Option<(i64, i64)> {
+        self.lock().newest.get(set).copied()
+    }
+
     /// Takes new jobs or not, as the console or the person asks. The polls in flight are told, since each still
     /// offers GitHub the slot the Mac had when it began.
     pub fn pause(&self, paused: bool) {

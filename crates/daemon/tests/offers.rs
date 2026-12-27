@@ -824,3 +824,39 @@ fn a_merge_set_that_became_ordinary_goes_first_no_more() {
         "it keeps its room"
     );
 }
+
+/// Three deploys 20 minutes apart are each offered here for 35 seconds and go to another host. The fourth, which stays
+/// queued, has its two minutes whole.
+#[test]
+fn deploys_other_hosts_took_leave_a_later_one_its_two_minutes() {
+    let (deploy, other) = (set(0), set(1));
+    let w = one_free();
+    let queues = |newest: Option<i64>| {
+        w.m.set_queues(BTreeMap::from([
+            (deploy.clone(), newest.map(|at| (at, 1))),
+            (other.clone(), Some((1, 1))),
+        ]));
+    };
+    let polls = || {
+        let first = w.m.offer_room(&deploy, Size::Deploy2, None, Reach::Pool);
+        (first, w.m.offer_room(&other, SIZE, None, Reach::Pool))
+    };
+    for k in 1..=3 {
+        queues(Some(k));
+        for _ in 0..7 {
+            assert_eq!(polls(), (1, 0), "deploy {k}");
+            pass(&w.m, 5);
+        }
+        queues(None);
+        for _ in 0..233 {
+            polls();
+            pass(&w.m, 5);
+        }
+    }
+    queues(Some(4));
+    for at in 0..24 {
+        assert_eq!(polls(), (1, 0), "{} s", at * 5);
+        pass(&w.m, 5);
+    }
+    assert_eq!(w.m.offer_room(&other, SIZE, None, Reach::Pool), 1, "120 s");
+}

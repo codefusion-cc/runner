@@ -395,9 +395,11 @@ once the Runner has read that a deploy is queued.
 Until then its offer costs the other sets no room, so a repository whose queue is not read, or cannot be, is always
 offered up to one machine more than there is room for: a deploy and another job assigned at once leave one waiting.
 
-GitHub may hold a queued deploy back though a host offers it room. After two minutes in which it hands over none, the
-host's deploy and merge sets stop going before the others for ten minutes, so the host works on. A set that GitHub
-hands a job goes first again at once, and one with a newer deploy queued after two minutes.
+GitHub may hold a queued deploy back though a host offers it room. Once the host's deploy and merge sets went first for
+two minutes and were handed none, they stop going before the others for ten minutes, so the host works on. A set that
+GitHub hands a job goes first again at once, and one whose newest deploy has not had two minutes itself does after two.
+The two minutes count anew once none went first for two minutes, so deploys that other hosts took cost a later one
+nothing; several within two minutes of each other share them.
 
 Every shared host whose jobs run in machines, and that `only_labels` keeps for no other labels, serves both labels for
 every private repository it serves, whether a workflow names them yet or not. A public repository gets neither: a
@@ -418,7 +420,9 @@ runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'cf-2g' }}
 `cf-merge-2g`, `cf-merge-4g` and `cf-merge-6g` are machines of `cf-2g`, `cf-4g` and `cf-6g` in everything, the cache
 disk too, but their jobs go before ordinary ones and behind deploys, and their sets offer room as a deploy's do. They
 are for few and short jobs that others wait for: a queue of them that never empties leaves ordinary jobs only what they
-do not take. In a public repository they go before nobody. Name them only once every host runs a Runner that knows them.
+do not take. In a public repository they go before nobody. Name them only once every host runs a Runner that knows them,
+and with a console that names their sizes to a host (`makeRoomFor`): on a host the queue keeps full, a merge job waits
+without it.
 
 A `runs-on` may also ask about its run (`needs.scope.outputs.merge == 'true' && fromJSON(vars.X) || 'cf-2g'`): every
 label set it can come to stands before a run asks for it, ordinary sizes too. A variable that holds a list needs
