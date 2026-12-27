@@ -188,10 +188,11 @@ pub struct Config {
     #[serde(default)]
     pub only_labels: Vec<String>,
     /// Host labels whose jobs go first (`runs-on: [cf-2g, cf-ops]`): short, light jobs such as the plan and apply of
-    /// the hosts' infrastructure. Such a job goes before every other job that waits for room here, and may take one
-    /// machine of its size beyond `max_jobs`, `ci_memory_gb`, `ci_cpus` and the cap, never past the memory the host
-    /// keeps for itself; nothing that runs is stopped for it. Left out, `["cf-ops"]`, which changes nothing on a host
-    /// that serves no such job; `[]` puts no job first.
+    /// the hosts' infrastructure, or the seconds a whole CI run waits for (`cf-gate`). Such a job goes before every
+    /// other job that waits for room here, and may take one machine of its size beyond `max_jobs`, `ci_memory_gb`,
+    /// `ci_cpus` and the cap, never past the memory the host keeps for itself; nothing that runs is stopped for it.
+    /// Left out, `["cf-ops", "cf-gate"]`, which changes nothing on a host that serves no such job; `[]` puts no job
+    /// first.
     #[serde(default = "first_labels")]
     pub first_labels: Vec<String>,
     /// What jobs the host is for; left out, `shared`.
@@ -334,7 +335,7 @@ fn host_labels(key: &str, labels: &[String]) -> Result<(), String> {
 }
 
 fn first_labels() -> Vec<String> {
-    vec!["cf-ops".into()]
+    vec!["cf-ops".into(), "cf-gate".into()]
 }
 
 fn labels() -> Vec<String> {
@@ -1767,8 +1768,8 @@ mod tests {
     }
 
     #[test]
-    fn cf_ops_jobs_go_first_unless_the_file_names_other_labels_or_none() {
-        assert_eq!(with(|_| ()).expect("config").first_labels, ["cf-ops"]);
+    fn cf_ops_and_cf_gate_jobs_go_first_unless_the_file_names_other_labels_or_none() {
+        assert_eq!(with(|_| ()).expect("config").first_labels, ["cf-ops", "cf-gate"]);
         let set = |first: serde_json::Value| with(|v| v["first_labels"] = first);
         assert_eq!(
             set(serde_json::json!([])).expect("set").first_labels,
