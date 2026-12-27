@@ -72,6 +72,8 @@ struct Rig {
     tweak: Tweak,
     /// Whether the Runner starts with no console to report to ([`Rig::without_console`]).
     no_console: bool,
+    /// How long the console has to answer one call when not as long as in [`http`] ([`Rig::answered_within`]).
+    answer: Option<Duration>,
 }
 
 /// A change to the Runner's configuration that each of its starts makes.
@@ -109,13 +111,23 @@ impl Drop for Rig {
 }
 
 fn http() -> Http {
-    Http::new(Duration::from_secs(5), fast()).counting_into(GithubCalls::new())
+    http_within(Duration::from_secs(5))
+}
+
+/// [`http`], whose calls have `answer` to be answered.
+fn http_within(answer: Duration) -> Http {
+    Http::new(answer, fast()).counting_into(GithubCalls::new())
 }
 
 impl Rig {
     /// A rig whose scale set has its session, with the pump stopped: the tests pass the time.
     async fn with_session() -> Rig {
-        let mut rig = Rig::new(2).await;
+        Rig::new(2).await.opened().await
+    }
+
+    /// The rig once its scale set has its session, with the pump stopped.
+    async fn opened(self) -> Rig {
+        let mut rig = self;
         rig.service.discover().await;
         // Recorded just after GitHub opened it: a test that reads the record must not race the write.
         until("the scale set's session, open and recorded", || {
@@ -270,6 +282,7 @@ impl Rig {
             round_pause: ROUND_PAUSE,
             tweak: Arc::new(|_| {}),
             no_console: false,
+            answer: None,
         };
         rig.pump();
         rig
@@ -287,6 +300,14 @@ impl Rig {
     async fn without_console(&mut self) {
         self.stop_pump().await;
         self.no_console = true;
+        self.service = Arc::new(self.made_service());
+        self.pump();
+    }
+
+    /// The Runner starts again at once, giving the console `answer` for each call.
+    async fn answered_within(&mut self, answer: Duration) {
+        self.stop_pump().await;
+        self.answer = Some(answer);
         self.service = Arc::new(self.made_service());
         self.pump();
     }
@@ -320,6 +341,22 @@ impl Rig {
                 take_out: Arc::new(|| Err("no console to go through".into())),
             });
             parts.console = None;
+        }
+        if let Some(answer) = self.answer {
+            let token = Secret::new(self.token.expose().clone());
+            let client = Client::new(&self.console.url(), token, http_within(answer));
+            parts.app = app_on(
+                &self.github,
+                &client,
+                MACHINE,
+                http(),
+                self.parts.clock.clone(),
+                Arc::new(Ticks(self.parts.clock.clone())),
+            );
+            parts.console = Some(Console {
+                client,
+                outbox: self.outbox.clone(),
+            });
         }
         Service::new(parts)
     }
@@ -12057,7 +12094,11 @@ async fn a_stop_ends_within_its_bound_whatever_github_answers() {
         ),
     ];
     for (what, fault, ended) in rows {
-        let rig = Rig::with_session().await;
+        // As long as the program gives a call, well beyond the stop's bound. With both as long, a call that gave up
+        // just before the stop did was sent again.
+        let mut rig = Rig::new(2).await;
+        rig.answered_within(Duration::from_secs(30)).await;
+        let rig = rig.opened().await;
         let set = rig.github.scale_sets()[0].clone();
         let session = recorded_session(&rig, &set.name).expect("the open session is recorded");
         fault(&rig.github, set.id);
